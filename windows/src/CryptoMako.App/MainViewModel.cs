@@ -878,7 +878,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             // macOS parity: count + bytes found so far + current relative path.
             if (u.FilesScanned <= 0)
+            {
+                // Heartbeat while pruning excluded trees (AppData/node_modules) before first keep.
+                if (!string.IsNullOrWhiteSpace(u.CurrentPath)
+                    && !string.Equals(u.CurrentPath, ".", StringComparison.Ordinal))
+                    return "Counting local files... - " + u.CurrentPath;
                 return "Counting local files...";
+            }
             var pathBit = string.IsNullOrWhiteSpace(u.CurrentPath) ? "" : " - " + u.CurrentPath;
             return string.Format(
                 CultureInfo.InvariantCulture,

@@ -4,7 +4,7 @@ using System.Threading.Channels;
 namespace CryptoMako.Vault;
 
 /// <summary>
-/// Walk cleartext tree → encrypt → parallel put with size-tiered concurrency.
+/// Walk cleartext tree -> encrypt -> parallel put with size-tiered concurrency.
 /// Fail-closed: only counts durable after store put succeeds (HTTP 2xx on S3).
 /// </summary>
 public sealed class BackupSyncEngine
@@ -80,7 +80,7 @@ public sealed class BackupSyncEngine
         var filesScannedTotal = 0;
         long bytesScannedTotal = 0;
 
-        // Serialize EnsureDirectoryPathAsync — parallel workers otherwise race-create
+        // Serialize EnsureDirectoryPathAsync â€” parallel workers otherwise race-create
         // duplicate Cryptomator dirs for the same cleartext name (and can stall).
         var dirEnsureGate = new SemaphoreSlim(1, 1);
 
@@ -280,7 +280,7 @@ public sealed class BackupSyncEngine
         };
     }
 
-    private static (List<PendingUpload> Jobs, int Skipped, long SkippedBytes) CollectJobs(
+﻿    private static (List<PendingUpload> Jobs, int Skipped, long SkippedBytes) CollectJobs(
         string localRoot,
         BackupSyncExcludes excludes,
         BackupSyncState syncState,
@@ -296,53 +296,22 @@ public sealed class BackupSyncEngine
         var sinceUi = 0;
         var lastUi = System.Diagnostics.Stopwatch.StartNew();
         var rootFull = localRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        // Default SearchOption.AllDirectories follows dir junctions and aborts the whole
-        // walk on the first UnauthorizedAccessException (e.g. C:\Users\...\Application Data
-        // under a home-folder Backup source) � UI stuck at "Counting... 1 files".
-        // Keep default Hidden|System skip AND skip ReparsePoint so junctions are not entered.
+
+        // Non-recursive enum per directory so we can prune excluded / dot / reparse dirs
+        // instead of EnumerateFiles(AllDirectories) which silently walks AppData/node_modules
+        // for minutes with zero progress (UI stuck on "Counting local files...").
         var enumOpts = new EnumerationOptions
         {
-            RecurseSubdirectories = true,
+            RecurseSubdirectories = false,
             IgnoreInaccessible = true,
             AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint,
             ReturnSpecialDirectories = false,
         };
-        foreach (var path in Directory.EnumerateFiles(localRoot, "*", enumOpts))
+
+        void MaybeReport(string currentPath, bool force = false)
         {
-            ct.ThrowIfCancellationRequested();
-            var rel = Path.GetRelativePath(rootFull, path).Replace('\\', '/');
-            var parts = rel.Split('/');
-            var hide = false;
-            for (var i = 0; i < parts.Length; i++)
-            {
-                if (parts[i].StartsWith('.')) { hide = true; break; }
-                if (i < parts.Length - 1 && excludes.ShouldSkipDirectory(parts[i])) { hide = true; break; }
-            }
-            if (hide) continue;
-            if (excludes.ShouldSkipRelativePath(rel)) continue;
-
-            FileInfo info;
-            long length;
-            DateTimeOffset mtime;
-            try
-            {
-                info = new FileInfo(path);
-                if (!info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                    continue;
-                length = info.Length;
-                mtime = info.LastWriteTimeUtc;
-            }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException)
-            {
-                continue;
-            }
-
-            scanned++;
-            scannedBytes += length;
             sinceUi++;
-            // First file immediately; then ~10Hz or every 25 files (macOS live-name parity).
-            // Do not set FilesDone/BytesDone here - Percent would jump to 100% while counting.
-            if (scanned == 1 || sinceUi >= 25 || lastUi.ElapsedMilliseconds >= 100)
+            if (force || scanned == 1 || sinceUi >= 25 || lastUi.ElapsedMilliseconds >= 100)
             {
                 sinceUi = 0;
                 lastUi.Restart();
@@ -351,21 +320,107 @@ public sealed class BackupSyncEngine
                     Phase = "scanning",
                     FilesScanned = scanned,
                     BytesScanned = scannedBytes,
-                    CurrentPath = rel,
+                    CurrentPath = currentPath,
                 });
             }
+        }
 
-            var key = BackupSyncState.Key(vaultFolderName, rel);
-            if (syncState.Files.TryGetValue(key, out var fp) && fp.Matches(length, mtime))
+        // Immediate heartbeat so the Backup tab never sits on a blank Counting label.
+        MaybeReport(localRoot, force: true);
+
+        var dirs = new Stack<string>();
+        dirs.Push(localRoot);
+        while (dirs.Count > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            var dir = dirs.Pop();
+            var dirRel = dir.Length <= rootFull.Length
+                ? ""
+                : Path.GetRelativePath(rootFull, dir).Replace('\\', '/');
+            if (dirRel == ".") dirRel = "";
+            MaybeReport(string.IsNullOrEmpty(dirRel) ? "." : dirRel + "/");
+
+            IEnumerable<string> files;
+            try
             {
-                skipped++;
-                skippedBytes += length;
+                files = Directory.EnumerateFiles(dir, "*", enumOpts);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException)
+            {
                 continue;
             }
 
-            var parentRel = Path.GetDirectoryName(rel)?.Replace('\\', '/') ?? "";
-            if (parentRel == ".") parentRel = "";
-            jobs.Add(new PendingUpload(path, rel, parentRel, Path.GetFileName(path), length, mtime));
+            foreach (var path in files)
+            {
+                ct.ThrowIfCancellationRequested();
+                var rel = Path.GetRelativePath(rootFull, path).Replace('\\', '/');
+                var leaf = Path.GetFileName(path);
+                if (leaf.StartsWith('.')) continue;
+                if (excludes.ShouldSkipFile(leaf)) continue;
+
+                FileInfo info;
+                long length;
+                DateTimeOffset mtime;
+                try
+                {
+                    info = new FileInfo(path);
+                    if (!info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                        continue;
+                    length = info.Length;
+                    mtime = info.LastWriteTimeUtc;
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException)
+                {
+                    continue;
+                }
+
+                scanned++;
+                scannedBytes += length;
+                MaybeReport(rel);
+
+                var key = BackupSyncState.Key(vaultFolderName, rel);
+                if (syncState.Files.TryGetValue(key, out var fp) && fp.Matches(length, mtime))
+                {
+                    skipped++;
+                    skippedBytes += length;
+                    continue;
+                }
+
+                var parentRel = Path.GetDirectoryName(rel)?.Replace('\\', '/') ?? "";
+                if (parentRel == ".") parentRel = "";
+                jobs.Add(new PendingUpload(path, rel, parentRel, leaf, length, mtime));
+            }
+
+            IEnumerable<string> subdirs;
+            try
+            {
+                subdirs = Directory.EnumerateDirectories(dir, "*", enumOpts);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException)
+            {
+                continue;
+            }
+
+            foreach (var sub in subdirs)
+            {
+                var name = Path.GetFileName(sub);
+                // Prune: never descend into dot-dirs or BackupSyncExcludes directoryNames.
+                if (name.StartsWith('.')) continue;
+                if (excludes.ShouldSkipDirectory(name)) continue;
+                try
+                {
+                    var attrs = File.GetAttributes(sub);
+                    if (attrs.HasFlag(FileAttributes.ReparsePoint)
+                        || attrs.HasFlag(FileAttributes.Hidden)
+                        || attrs.HasFlag(FileAttributes.System))
+                        continue;
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException)
+                {
+                    continue;
+                }
+                dirs.Push(sub);
+            }
         }
 
         syncProgress?.Report(new BackupSyncProgressUpdate
