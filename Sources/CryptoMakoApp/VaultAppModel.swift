@@ -4,6 +4,7 @@ import CryptoMakoShared
 import CryptoMakoVault
 import FileProvider
 import Foundation
+import OSLog
 import SwiftUI
 
 /// Shared vault UI state for the main window and the menu-bar status item.
@@ -72,6 +73,9 @@ final class VaultAppModel: ObservableObject {
     /// Prevent overlapping unlock sessions (auto-reconnect + Unlock button).
     private var unlockInFlight = false
     @Published var detail = ""
+    /// Why the last Backup / Sync start request did not start, shown on the Backup
+    /// tab (`detail` only renders on the Vault tab). Empty once a run starts.
+    @Published var backupStartError = ""
     @Published var listingLines: [String] = []
     @Published var jti: String?
     @Published var busy = false
@@ -887,20 +891,32 @@ final class VaultAppModel: ObservableObject {
     }
 
     private func startBackupSync(sourceIDs: Set<String>?) {
+        let isSyncMode = AppPreferences.load().backupTransferMode == .sync
+        func refuse(_ reason: String) {
+            detail = reason
+            backupStartError = BackupStartGate.startFailedMessage(reason, isSyncMode: isSyncMode)
+            Self.backupStartLog.error("backup start refused: \(reason, privacy: .public)")
+        }
+        if backupSync.isRunning {
+            refuse(BackupStartGate.disabledReason(
+                isUnlocked: isUnlocked, hasSources: true, isRunning: true, isSyncMode: isSyncMode
+            ) ?? "A run is already in progress.")
+            return
+        }
         guard isUnlocked, let session = activeSession else {
-            detail = "Unlock the vault before syncing backups."
+            refuse("Unlock the vault before syncing backups.")
             return
         }
         let selected: [BackupSource]
         if let sourceIDs {
             selected = backupSources.filter { sourceIDs.contains($0.id) }
             guard !selected.isEmpty else {
-                detail = "The affected backup folders are no longer in the list."
+                refuse("The affected backup folders are no longer in the list.")
                 return
             }
         } else {
             guard !backupSources.isEmpty else {
-                detail = "Add at least one folder to back up."
+                refuse("Add at least one folder to back up.")
                 return
             }
             selected = backupSources
@@ -914,9 +930,11 @@ final class VaultAppModel: ObservableObject {
             // Soft-warn was at add time; Sync hard-fails on nested overlap (Windows parity).
             try BackupPathOverlap.throwIfOverlapping(sources)
         } catch {
-            detail = error.localizedDescription
+            refuse(error.localizedDescription)
             return
         }
+        backupStartError = ""
+        Self.backupStartLog.info("backup start sources=\(sources.count, privacy: .public) mode=\(isSyncMode ? "sync" : "backup", privacy: .public)")
         let mode = AppPreferences.load().backupTransferMode
         if sources.count == 1, let one = sources.first {
             detail = mode == .sync
@@ -931,6 +949,12 @@ final class VaultAppModel: ObservableObject {
             self?.markBackupSourceFullySynced(sourceID)
         }
         watchBackupSyncForFinderRefresh()
+    }
+
+    nonisolated private static let backupStartLog = Logger(subsystem: "net.gschimmel.cryptomako", category: "backup-start")
+
+    func clearBackupStartError() {
+        backupStartError = ""
     }
 
     func cancelBackupSync() {
