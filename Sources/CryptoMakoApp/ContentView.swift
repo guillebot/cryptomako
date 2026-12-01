@@ -603,6 +603,16 @@ struct BackupView: View {
         transferMode == .sync ? "Sync all" : "Backup all"
     }
 
+    /// Why Backup all / the per-folder buttons cannot start; shown next to them.
+    private var startBlockedReason: String? {
+        BackupStartGate.disabledReason(
+            isUnlocked: model.isUnlocked,
+            hasSources: !model.backupSources.isEmpty,
+            isRunning: syncEngine.isRunning,
+            isSyncMode: transferMode == .sync
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Backup")
@@ -736,9 +746,9 @@ struct BackupView: View {
                                     model.startBackupSync(sourceID: source.id)
                                 }
                                 .disabled(!model.isUnlocked || syncEngine.isRunning)
-                                .help(transferMode == .sync
+                                .help(startBlockedReason ?? (transferMode == .sync
                                       ? "Sync this folder into Backups/\(source.vaultFolderName)/ (puts + delete vault-only files under that folder)"
-                                      : "Backup this folder into Backups/\(source.vaultFolderName)/ (put/update only; no vault deletes)")
+                                      : "Backup this folder into Backups/\(source.vaultFolderName)/ (put/update only; no vault deletes)"))
                                 Button(role: .destructive) {
                                     model.removeBackupSource(source.id)
                                 } label: {
@@ -774,15 +784,20 @@ struct BackupView: View {
                                 .help("Stop the in-progress transfer (vault data already uploaded is kept; source is never deleted)")
                         }
                         Button(runAllLabel) { model.startBackupSync() }
-                            .disabled(!model.isUnlocked || model.backupSources.isEmpty || syncEngine.isRunning)
-                            .help(transferMode == .sync
+                            .disabled(startBlockedReason != nil)
+                            .help(startBlockedReason ?? (transferMode == .sync
                                   ? "Sync every listed folder: put/update then delete vault-only files under each Backups/<folder>/"
-                                  : "Backup every listed folder: put/update only (no vault deletes, no source deletes)")
+                                  : "Backup every listed folder: put/update only (no vault deletes, no source deletes)"))
                         Button("Sync via rclone+FUSE") { model.startRcloneBackupSync() }
                             .disabled(!model.isUnlocked || model.backupSources.isEmpty || syncEngine.isRunning || !RcloneDriver.isAvailable)
                             .keyboardShortcut(.defaultAction)
                             .help("rclone copy into /Volumes/CryptoMakoSync; FUSE flushes each file to MinIO")
                     }
+                    BackupStartFeedback(
+                        blockedReason: startBlockedReason,
+                        startError: model.backupStartError,
+                        onDismiss: { model.clearBackupStartError() }
+                    )
                 }
                 .padding(4)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -1011,6 +1026,39 @@ struct BackupView: View {
 }
 
 
+
+// MARK: - Backup start feedback
+
+/// Shown under the Backup buttons so a click never looks like it did nothing:
+/// the reason the buttons are disabled, or why the last start was refused.
+private struct BackupStartFeedback: View {
+    let blockedReason: String?
+    let startError: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        if !startError.isEmpty {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                Text(startError)
+                    .appFont(.caption)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button("Dismiss", action: onDismiss)
+                    .appFont(.caption)
+            }
+            .accessibilityElement(children: .combine)
+        } else if let blockedReason {
+            Text(blockedReason)
+                .appFont(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
 
 // MARK: - Free up space status
 
