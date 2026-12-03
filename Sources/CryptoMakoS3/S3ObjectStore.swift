@@ -46,14 +46,20 @@ public final class S3ObjectStore: ObjectStore {
     /// - Parameter configureSession: Optional mutator for each pooled
     ///   `URLSessionConfiguration` (e.g. apply app-group proxy preferences).
     ///   Invoked before the session is created; not used when `session` is injected.
-    /// - Parameter session: An injected session may use plain HTTP for unit tests.
-    ///   Production sessions require `https` and reject URL userinfo.
+    /// - Parameter session: In DEBUG builds only, an injected session may use plain
+    ///   HTTP for unit tests. Release builds always require `https` and reject URL
+    ///   userinfo.
     public init(
         settings: S3Settings,
         session: URLSession? = nil,
         configureSession: ((URLSessionConfiguration) -> Void)? = nil
     ) throws {
-        try Self.validateEndpoint(settings.endpoint, allowPlainHTTP: session != nil)
+        #if DEBUG
+        let allowPlainHTTP = session != nil
+        #else
+        let allowPlainHTTP = false
+        #endif
+        try Self.validateEndpoint(settings.endpoint, allowPlainHTTP: allowPlainHTTP)
         self.settings = settings
         if let session {
             self.sessions = [session]

@@ -1,9 +1,12 @@
 import CryptoMakoVault
+import CryptoMakoShared
 import Foundation
+import OSLog
 
 /// Cleartext vault filesystem for backup/sync tools (rclone).
 /// Implements CryptoMakoVaultFS (ObjC protocol); GM* types stay in CryptoMakoFuseHost.m.
 final class VaultFuseDelegate: NSObject, CryptoMakoVaultFS {
+    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "fuse")
     private let bridge: VaultFuseBridge
     private let openFiles = NSLock()
     private var states: [ObjectIdentifier: OpenState] = [:]
@@ -103,7 +106,9 @@ final class VaultFuseDelegate: NSObject, CryptoMakoVaultFS {
             try? FileManager.default.removeItem(at: state.tempURL)
         }
         do { try commitIfNeeded(state) }
-        catch { NSLog("CryptoMako FUSE flush failed for %@: %@", path, error.localizedDescription) }
+        catch {
+            Self.log.error("FUSE flush failed for \(path, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private(mask: .hash))")
+        }
     }
 
     func readFile(
@@ -262,14 +267,26 @@ final class OpenState: NSObject {
     }
 
     static func makeEmpty(path: String) throws -> OpenState {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("fuse-\(UUID().uuidString)")
-        FileManager.default.createFile(atPath: url.path, contents: Data(), attributes: nil)
+        let url = FuseTempFiles.newURL()
+        guard FuseTempFiles.createEmpty(at: url) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO), userInfo: nil)
+        }
         return OpenState(path: path, tempURL: url, size: 0)
     }
 
     static func makeFromRemote(path: String, node: VaultNode, bridge: VaultFuseBridge) throws -> OpenState {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("fuse-\(UUID().uuidString)")
-        try bridge.call { try await $0.fetch(node: node, to: url) }
+        let url = FuseTempFiles.newURL()
+        // Owner-only before any cleartext lands, and again after the decryptor writes.
+        guard FuseTempFiles.createEmpty(at: url) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO), userInfo: nil)
+        }
+        do {
+            try bridge.call { try await $0.fetch(node: node, to: url) }
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+        FuseTempFiles.restrict(url)
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? (node.size ?? 0)
         return OpenState(path: path, tempURL: url, size: size)
     }

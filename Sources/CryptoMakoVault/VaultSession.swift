@@ -109,6 +109,9 @@ public final class VaultSession: @unchecked Sendable {
             throw VaultError.missingMasterkey
         }
 
+        // Untrusted cost parameters: bound them before scrypt runs (fail closed).
+        try ScryptPolicy.check(masterkeyFileData: masterData)
+
         let masterkey: Masterkey
         do {
             let file = try MasterkeyFile.withContentFromData(data: masterData)
@@ -169,7 +172,7 @@ public final class VaultSession: @unchecked Sendable {
             guard name.hasSuffix(".c9r") else { continue }
             let cipherBare = String(name.dropLast(4))
             guard let clear = try? withCryptor({
-                try cryptor.decryptFileName(cipherBare, dirId: Data(dirId.utf8))
+                try Self.validated(cryptor.decryptFileName(cipherBare, dirId: Data(dirId.utf8)))
             }) else { continue }
             names.insert(clear)
         }
@@ -187,7 +190,7 @@ public final class VaultSession: @unchecked Sendable {
             // Only count as a file if contents exist (dirs also use .c9s).
             guard (try? await store.headObject(key: folderPrefix + "contents.c9r")) != nil else { continue }
             guard let clear = try? withCryptor({
-                try cryptor.decryptFileName(cipherBare, dirId: Data(dirId.utf8))
+                try Self.validated(cryptor.decryptFileName(cipherBare, dirId: Data(dirId.utf8)))
             }) else { continue }
             names.insert(clear)
         }
@@ -196,8 +199,9 @@ public final class VaultSession: @unchecked Sendable {
 
     /// O(1) lookup: encrypt expected cipher name and GET `dir.c9r` (no full LIST).
     public func existingDirectoryId(parentDirId: String, cleartextName: String) async throws -> String? {
+        guard VaultName.isValid(cleartextName) else { return nil }
         let name = cleartextName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !name.contains("/") else { return nil }
+        guard VaultName.isValid(name) else { return nil }
         let dirMarkerKey: String = try withCryptor {
             let encName = try cryptor.encryptFileName(name, dirId: Data(parentDirId.utf8)) + ".c9r"
             let parentPrefix = try DirLayout.ciphertextDirectoryPrefix(
@@ -361,11 +365,17 @@ public final class VaultSession: @unchecked Sendable {
         return node
     }
 
+    /// Decrypted names that break `VaultName` rules are dropped from listings.
+    static func validated(_ clear: String) throws -> String {
+        try VaultName.validate(clear)
+        return clear
+    }
+
     private func nodeForFileObject(name: String, parentDirId: String, object: ListedObject) async throws -> VaultNode? {
         let cipherBare = String(name.dropLast(4)) // strip .c9r
         let clear: String
         do {
-            clear = try withCryptor { try cryptor.decryptFileName(cipherBare, dirId: Data(parentDirId.utf8)) }
+            clear = try withCryptor { try Self.validated(cryptor.decryptFileName(cipherBare, dirId: Data(parentDirId.utf8))) }
         } catch {
             return nil
         }
@@ -392,7 +402,7 @@ public final class VaultSession: @unchecked Sendable {
         let cipherBare = String(cipherName.dropLast(4))
         let clear: String
         do {
-            clear = try withCryptor { try cryptor.decryptFileName(cipherBare, dirId: Data(parentDirId.utf8)) }
+            clear = try withCryptor { try Self.validated(cryptor.decryptFileName(cipherBare, dirId: Data(parentDirId.utf8))) }
         } catch {
             return nil
         }
@@ -442,7 +452,7 @@ public final class VaultSession: @unchecked Sendable {
         }
         let clear: String
         do {
-            clear = try withCryptor { try cryptor.decryptFileName(cipherBare, dirId: Data(parentDirId.utf8)) }
+            clear = try withCryptor { try Self.validated(cryptor.decryptFileName(cipherBare, dirId: Data(parentDirId.utf8))) }
         } catch {
             return nil
         }

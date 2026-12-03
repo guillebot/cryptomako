@@ -12,6 +12,8 @@ public enum VaultError: Error, LocalizedError {
     case notAFile(String)
     case notADirectory(String)
     case invalidPath(String)
+    case invalidName(name: String, reason: String)
+    case unsafeKeyDerivation(String)
     case alreadyExists(String)
     case directoryNotEmpty(String)
     case store(ObjectStoreError)
@@ -38,6 +40,11 @@ public enum VaultError: Error, LocalizedError {
             return "not a directory: \(path)"
         case .invalidPath(let path):
             return "invalid path: \(path)"
+        case .invalidName(let name, let reason):
+            let shown = name.unicodeScalars.map { $0.value < 0x20 || (0x7F...0x9F).contains($0.value) ? "?" : String($0) }.joined()
+            return "invalid name \"\(shown)\": \(reason)"
+        case .unsafeKeyDerivation(let detail):
+            return "refusing to unlock: \(detail)"
         case .alreadyExists(let path):
             return "already exists: \(path)"
         case .directoryNotEmpty(let path):

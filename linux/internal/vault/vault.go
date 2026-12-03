@@ -3,6 +3,7 @@ package vault
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -106,6 +107,9 @@ func unlockWithStore(cfg config.Config, store objectStore) (*Session, error) {
 	}
 	mk, err := UnlockMasterkey(bytes.NewReader(mkBytes), cfg.Passphrase)
 	if err != nil {
+		if errors.Is(err, ErrUnsafeKeyDerivation) {
+			return nil, err
+		}
 		return nil, errUnlockFailed
 	}
 	// Passphrase no longer needed after unwrap (Go strings are immutable;
