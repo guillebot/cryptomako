@@ -41,7 +41,10 @@ public sealed class Cryptor : IDisposable
 
     public string EncryptFileName(string cleartextName, ReadOnlySpan<byte> dirId)
     {
-        var clear = Encoding.UTF8.GetBytes(cleartextName.Normalize(NormalizationForm.FormC));
+        VaultName.Validate(cleartextName);
+        var normalized = cleartextName.Normalize(NormalizationForm.FormC);
+        VaultName.Validate(normalized);
+        var clear = Encoding.UTF8.GetBytes(normalized);
         var ciphertext = new byte[clear.Length + 16];
         _siv.Encrypt(clear, ciphertext, dirId.ToArray());
         return EncodingUtil.ToBase64Url(ciphertext);
@@ -54,7 +57,10 @@ public sealed class Cryptor : IDisposable
             throw new CryptographicException("ciphertext name too short");
         var plaintext = new byte[ciphertext.Length - 16];
         _siv.Decrypt(ciphertext, plaintext, dirId.ToArray());
-        return Encoding.UTF8.GetString(plaintext);
+        var name = Encoding.UTF8.GetString(plaintext);
+        // Authentic is not safe: refuse "..", separators and control characters.
+        VaultName.Validate(name);
+        return name;
     }
 
     public byte[] EncryptContent(ReadOnlySpan<byte> cleartext)

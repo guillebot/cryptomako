@@ -20,12 +20,19 @@ jobs:
         include:
           - language: go
             runner: ubuntu-latest
+          # The solution includes WinUI / Windows-targeted projects (NETSDK1100 on Linux).
           - language: csharp
-            runner: ubuntu-latest
+            runner: windows-latest
           - language: swift
             runner: macos-26
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up .NET
+        if: matrix.language == 'csharp'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v3

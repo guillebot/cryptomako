@@ -899,7 +899,10 @@ final class BackupSyncEngine: ObservableObject {
             if values.isDirectory == true {
                 let dirName = fileURL.lastPathComponent
                 let dirHidden = dirName.hasPrefix(".") || values.isHidden == true
+                // Names the vault refuses (control characters such as Finder's
+                // "Icon\r") are skipped, never uploaded.
                 let dirExcluded = excludes.shouldSkipDirectory(named: dirName)
+                    || !VaultName.isValid(dirName)
                 // Backup: skip excluded/hidden trees (no prune allow-set).
                 // Sync: keep walking so nested files are recorded as present (not uploaded).
                 if (dirHidden || dirExcluded) && !rememberLocalPaths {
@@ -919,6 +922,7 @@ final class BackupSyncEngine: ObservableObject {
             let isHidden = name.hasPrefix(".") || values.isHidden == true
             let isExcluded = excludes.shouldSkipFile(named: name)
                 || excludes.shouldSkipRelativePath(rel)
+                || rel.split(separator: "/").contains { !VaultName.isValid(String($0)) }
             let disposition = BackupSyncPresentSetPolicy.disposition(
                 isHidden: isHidden,
                 isExcluded: isExcluded

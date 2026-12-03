@@ -10,10 +10,10 @@ extension VaultSession {
         cleartextName: String,
         skipExistsCheck: Bool = false
     ) async throws -> VaultNode {
+        // Validate the raw name first: trimming would silently turn "Icon\r" into "Icon".
+        try VaultName.validate(cleartextName)
         let name = cleartextName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !name.contains("/") else {
-            throw VaultError.invalidPath(cleartextName)
-        }
+        try VaultName.validate(name)
         if !skipExistsCheck,
            try await list(dirId: parentDirId).contains(where: { $0.cleartextName == name }) {
             throw VaultError.alreadyExists(name)
@@ -90,10 +90,10 @@ extension VaultSession {
         diagnosticSourceID: String? = nil,
         diagnosticRunID: UUID? = nil
     ) async throws -> VaultNode {
+        // Validate the raw name first: trimming would silently turn "Icon\r" into "Icon".
+        try VaultName.validate(cleartextName)
         let name = cleartextName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !name.contains("/") else {
-            throw VaultError.invalidPath(cleartextName)
-        }
+        try VaultName.validate(name)
 
         let clearURL = contentsURL
         let cipherURL = FileManager.default.temporaryDirectory

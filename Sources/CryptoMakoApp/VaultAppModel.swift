@@ -256,6 +256,12 @@ final class VaultAppModel: ObservableObject {
             return
         }
         didLoadOnce = true
+        // Fail closed until this launch unlocks: the extension must not unlock on its own.
+        VaultLockState.markLocked()
+        FuseTempFiles.sweep()
+        if bundledApp && !settings.autoReconnect {
+            Task { await self.disconnectFinderForLock(waitForRemoteIdle: false) }
+        }
         Task { await refreshMountState() }
         refreshTransfers()
         startConnectivityMonitor()
@@ -300,12 +306,20 @@ final class VaultAppModel: ObservableObject {
         NSApp.keyWindow?.makeFirstResponder(nil)
     }
 
+    /// What Lock means for Finder, shown next to the Lock button and after locking.
+    static let lockFinderNote =
+        "Lock disconnects CryptoMako in Finder until you unlock. Files already downloaded stay on this Mac until you use Free up space."
+
     func lock() {
         userWantsUnlocked = false
         resignFields()
+        // Tell the File Provider extension first: from here on it refuses to unlock,
+        // list, decrypt, or upload (fail closed) and drops any cached session.
+        // Pending Finder uploads are refused, not lost — fileproviderd keeps them and
+        // retries after Unlock reconnects the domain.
+        VaultLockState.markLocked()
         // High: stop Backup Sync / rclone and drop cleartext FUSE before clearing
         // session so masterkey cannot survive UI Lock via the sync volume.
-        // Idempotent when already locked / no mount / no sync. Keychain untouched.
         cancelBackupSync()
         RcloneDriver.cancel()
         fuseMount.unmount()
@@ -317,19 +331,75 @@ final class VaultAppModel: ObservableObject {
         sessionUser = ""
         sessionLocation = ""
         listingLines = []
+        // Do not reload secrets into memory while locked; Unlock reads the Keychain.
         secretKey = ""
         password = ""
         settings = VaultSettings.load() ?? settings
-        secretKey = (try? CredentialStore.readSharedOrLocal(account: AppIdentifiers.secretKeyAccount)) ?? ""
-        password = (try? CredentialStore.readSharedOrLocal(account: AppIdentifiers.passwordAccount)) ?? ""
-        detail = "Locked. Sync cancelled; cleartext volume and Finder domain unmounting."
-        // Disconnect must kill the File Provider mount path — otherwise leftover CloudStorage fills.
+        detail = "Locked. " + Self.lockFinderNote
         Task {
-            await self.unmountAllDomains(cleanupLeftoverFolder: true)
+            // Disconnect (temporary), never remove: removing the domain deletes local
+            // copies and any change that has not reached the vault yet.
+            await self.disconnectFinderForLock(waitForRemoteIdle: true)
+            let swept = FuseTempFiles.sweep()
+            if swept > 0 {
+                Self.lockLog.notice("lock: removed \(swept, privacy: .public) FUSE temp file(s)")
+            }
             if let storeToClose, let s3 = storeToClose as? S3ObjectStore {
                 try? await s3.shutdown()
             }
         }
+    }
+
+    private static let lockLog = Logger(subsystem: "net.gschimmel.cryptomako", category: "lock")
+
+    /// Temporarily disconnect every CryptoMako File Provider domain. Waits (bounded)
+    /// for in-flight uploads first; the extension already refuses new work.
+    func disconnectFinderForLock(waitForRemoteIdle: Bool) async {
+        guard bundledApp else { return }
+        if waitForRemoteIdle {
+            let drained = await TransferMetrics.waitUntilIdle(timeoutSeconds: 45, quietSeconds: 0.75) { _ in }
+            if !drained {
+                Self.lockLog.notice("lock: uploads still in flight after 45s; disconnecting anyway (they resume after Unlock)")
+            }
+        }
+        guard let domains = try? await NSFileProviderManager.domains() else { return }
+        var failures: [String] = []
+        for domain in domains where Self.isCryptoMakoDomain(domain) && !domain.isDisconnected {
+            guard let manager = NSFileProviderManager(for: domain) else { continue }
+            do {
+                try await manager.disconnect(
+                    reason: "CryptoMako is locked. Unlock CryptoMako to use these files.",
+                    options: .temporary
+                )
+            } catch {
+                failures.append(error.localizedDescription)
+            }
+        }
+        if !failures.isEmpty {
+            Self.lockLog.error("lock: Finder disconnect failed: \(failures.joined(separator: "; "), privacy: .public)")
+            if status == .locked {
+                detail = "Locked, but Finder did not disconnect (\(failures.joined(separator: "; "))). CryptoMako still refuses to open files until you unlock."
+            }
+        }
+        await refreshMountState()
+    }
+
+    /// Reconnect domains that Lock disconnected. Returns true when one was reconnected.
+    @discardableResult
+    func reconnectFinderAfterUnlock() async -> Bool {
+        guard bundledApp, isUnlocked,
+              let domains = try? await NSFileProviderManager.domains() else { return false }
+        var reconnected = false
+        for domain in domains where Self.isCryptoMakoDomain(domain) && domain.isDisconnected {
+            guard let manager = NSFileProviderManager(for: domain) else { continue }
+            do {
+                try await manager.reconnect()
+                reconnected = true
+            } catch {
+                Self.lockLog.error("unlock: Finder reconnect failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        return reconnected
     }
 
     /// Refresh the listing using the already-unlocked session (no passphrase prompt).
@@ -543,6 +613,11 @@ final class VaultAppModel: ObservableObject {
             let previousStore = activeStore
             activeSession = session
             activeStore = store
+            // Let the File Provider extension serve again (new token: it re-unlocks
+            // instead of reusing anything cached before a Lock).
+            if VaultLockState.markUnlocked() == nil {
+                Self.lockLog.error("unlock: could not write the app-group lock state; Finder stays locked")
+            }
             if let previousStore {
                 if let s3 = previousStore as? S3ObjectStore {
                     try? await s3.shutdown()
@@ -1055,6 +1130,7 @@ final class VaultAppModel: ObservableObject {
     /// Default UX: unlocked vault should appear in Finder without an extra click.
     func mountAfterUnlock() async {
         guard bundledApp, isUnlocked else { return }
+        await reconnectFinderAfterUnlock()
         await refreshMountState()
         if isMounted {
             await signalFinderRefresh()
@@ -1082,6 +1158,19 @@ final class VaultAppModel: ObservableObject {
             let pluginNote = ensureFileProviderExtensionEnabled()
             // Remove domain first so CloudStorage leftovers are not FP-locked (.Trash Permission denied).
             if let existing = try? await NSFileProviderManager.domains() {
+                // A domain Lock disconnected may hold changes not yet uploaded: reconnect
+                // it instead of removing it.
+                if let mine = existing.first(where: { $0.identifier == domain.identifier && $0.isDisconnected }),
+                   let manager = NSFileProviderManager(for: mine)
+                {
+                    try await manager.reconnect()
+                    isMounted = true
+                    detail = "Finder reconnected. Finder → Locations → CryptoMako. (\(pluginNote))"
+                    await refreshMountState()
+                    await signalFinderRefresh()
+                    startCapabilityRefreshWatch()
+                    return
+                }
                 for d in existing where Self.isCryptoMakoDomain(d) {
                     try? await NSFileProviderManager.remove(d)
                 }
@@ -1298,11 +1387,12 @@ final class VaultAppModel: ObservableObject {
         }
         if let jti {
             let want = AppIdentifiers.domainIdentifier(jti: jti)
-            isMounted = domains.contains { $0.identifier.rawValue == want }
+            isMounted = domains.contains { $0.identifier.rawValue == want && !$0.isDisconnected }
         } else {
             isMounted = domains.contains {
-                $0.displayName == "CryptoMako"
-                    || $0.identifier.rawValue.lowercased().contains("cryptomako")
+                ($0.displayName == "CryptoMako"
+                    || $0.identifier.rawValue.lowercased().contains("cryptomako"))
+                    && !$0.isDisconnected
             }
         }
     }

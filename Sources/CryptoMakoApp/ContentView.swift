@@ -142,6 +142,7 @@ struct VaultTabView: View {
                     if model.isUnlocked {
                         Button("Lock") { model.lock() }
                             .disabled(model.busy)
+                            .help(VaultAppModel.lockFinderNote)
                     } else {
                         Button("Unlock") { Task { await model.unlock(listMode: .root) } }
                             .disabled(model.busy)
@@ -151,6 +152,9 @@ struct VaultTabView: View {
                 if model.isUnlocked {
                     Text("Signed in as \(model.sessionUser)")
                         .appFont(.subheadline, weight: .medium)
+                    Text(VaultAppModel.lockFinderNote)
+                        .appFont(.caption)
+                        .foregroundStyle(.secondary)
                 } else {
                     Text("A Cryptomator format-8 vault, decrypted in-process.")
                         .foregroundStyle(.secondary)
