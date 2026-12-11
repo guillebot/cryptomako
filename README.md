@@ -27,13 +27,13 @@ One vault format, one security model, across:
 
 Not a Cryptomator fork — ciphertext stays on the bucket; decryption is in‑process. Licensed **AGPLv3** (including paid distribution).
 
-## Release ([v1.0.0](https://github.com/guillebot/cryptomako/releases/tag/v1.0.0))
+## Release ([v1.0.11](https://github.com/guillebot/cryptomako/releases/tag/v1.0.11))
 
 | Platform | Status |
 |----------|--------|
-| **Linux** | `.deb` attached (`cryptomako_1.0.0_amd64.deb`) — CLI + FUSE + Backup Sync |
-| **macOS** | Notarized DMG on the release (`CryptoMako-1.0.0.dmg`) — install via [Homebrew](https://github.com/guillebot/homebrew-cryptomako) or download the DMG |
-| **Windows** | In‑repo under `windows/` (.NET 8 CLI, Avalonia desktop, CfAPI); **no installer** in this release |
+| **Linux** | `.deb` attached (`cryptomako_1.0.11_amd64.deb`) — CLI + FUSE + Backup Sync |
+| **macOS** | Notarized DMG on the release (`CryptoMako-1.0.11.dmg`) — install via [Homebrew](https://github.com/guillebot/homebrew-cryptomako) or download the DMG |
+| **Windows** | CLI and desktop zips on the release (`CryptoMako-1.0.11-win-x64-cli.zip`, `CryptoMako-1.0.11-win-x64-desktop.zip`) |
 
 ### Install via Homebrew (macOS)
 
@@ -46,7 +46,7 @@ Tap: [guillebot/homebrew-cryptomako](https://github.com/guillebot/homebrew-crypt
 
 ```bash
 # Linux
-sudo dpkg -i cryptomako_1.0.0_amd64.deb
+sudo dpkg -i cryptomako_1.0.11_amd64.deb
 ```
 
 ## What it does
@@ -147,7 +147,8 @@ swift build
 swift run cryptomako --help
 swift test
 make ci
-make security   # Trivy + Grype
+make security   # Trivy, Grype, OSV, govulncheck, Gitleaks, Gosec
+git config core.hooksPath .githooks   # once per clone; pre-push runs the gate
 
 # Local vault, no S3:
 swift run cryptomako fixture
@@ -218,7 +219,7 @@ Details: [`linux/README.md`](linux/README.md).
 
 ## Windows (`windows/`)
 
-.NET 8 CLI, Avalonia desktop (Vault / Backup / Settings + tray), and Explorer **CfAPI** viewer mount, plus Backup Sync. HTTPS‑only S3; secrets via env / Credential Manager — never JSON. Build from that tree with the .NET 8 SDK (`dotnet build` / `dotnet test`). No Windows installer ships in [v1.0.0](https://github.com/guillebot/cryptomako/releases/tag/v1.0.0).
+.NET 8 CLI, Avalonia desktop (Vault / Backup / Settings + tray), and Explorer **CfAPI** viewer mount, plus Backup Sync. HTTPS‑only S3; secrets via env / Credential Manager — never JSON. Build from that tree with the .NET 8 SDK (`dotnet build` / `dotnet test`). Windows CLI and desktop zips ship on [v1.0.11](https://github.com/guillebot/cryptomako/releases/tag/v1.0.11).
 
 
 ## Brand

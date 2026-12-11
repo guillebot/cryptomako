@@ -90,13 +90,16 @@ enum RcloneDriver {
 
         let proc = Process()
         proc.executableURL = url
+        // Flags first, then "--" so a path starting with "-" is never read as a flag.
         proc.arguments = [
-            "copy", source, dest,
+            "copy",
             "-P",
             "--inplace",
             "--transfers", "2",
             "--checkers", "4",
             "--stats", "1s",
+            "--",
+            source, dest,
         ]
         let out = Pipe()
         let err = Pipe()

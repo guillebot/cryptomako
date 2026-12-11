@@ -319,6 +319,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
+    /// <summary>Live limiter for the in-flight Sync (null when idle).</summary>
+    private UploadBandwidthLimiter? _liveBandwidthLimiter;
+
     public void SaveSettings()
     {
         Settings.NormalizeForSave();
@@ -327,6 +330,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(AppPaths.PreferencesPath)!);
         File.WriteAllText(AppPaths.PreferencesPath, Preferences.Serialize());
         AppendLog($"saved settings → {AppPaths.SettingsPath}");
+        // Bandwidth cap applies live to a running Sync; workers/excludes need the next Sync.
+        var live = Volatile.Read(ref _liveBandwidthLimiter);
+        if (live is not null)
+        {
+            live.ApplyPreferences(Preferences);
+            AppendLog(live.BytesPerSecond > 0
+                ? $"bandwidth cap updated live: {Preferences.SyncUploadCapMbps:0.#} Mbps"
+                : "bandwidth cap updated live: unlimited");
+        }
     }
 
     public void SavePasswordToStore()
@@ -703,6 +715,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         try
         {
             var engine = new BackupSyncEngine();
+            // One live limiter for the whole run (all sources); SaveSettings hot-reloads it.
+            var bandwidthLimiter = UploadBandwidthLimiter.Live(Preferences);
+            Volatile.Write(ref _liveBandwidthLimiter, bandwidthLimiter);
             var progress = new Progress<string>(p => AppendLog(p));
             var syncProgress = new Progress<BackupSyncProgressUpdate>(ApplyBackupProgress);
             var mode = AppPreferences.NormalizeBackupTransferMode(Preferences.BackupTransferMode);
@@ -731,7 +746,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                     progress: progress,
                     syncProgress: syncProgress,
                     isSMB: src.IsSMB,
-                    ct: linked.Token);
+                    ct: linked.Token,
+                    bandwidthLimiter: bandwidthLimiter);
                 uploaded += result.FilesUploaded;
                 skipped += result.FilesSkipped;
                 scanned += result.FilesScanned;
@@ -786,7 +802,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         finally
         {
             if (ReferenceEquals(_backupSyncCts, linked))
+            {
                 _backupSyncCts = null;
+                Volatile.Write(ref _liveBandwidthLimiter, null);
+            }
             linked.Dispose();
             BackupCurrentSourceName = "";
             OnPropertyChanged(nameof(IsBackupSyncRunning));
@@ -1056,15 +1075,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         if (u.Phase is "done" or "pruning")
             return 100;
-        var p = u.Percent;
-        if (p >= 100)
+        if (u.Phase == "scanning" || !u.WalkFinished)
+            return 0;
+        var label = BackupUploadProgress.PercentLabel(
+            walkFinished: u.WalkFinished,
+            bytesUploaded: u.BytesDone,
+            bytesToUpload: u.BytesTotal,
+            jobFinished: false);
+        if (label == "Scanning")
+            return 0;
+        if (label.EndsWith('%') && int.TryParse(label.AsSpan(0, label.Length - 1), out var pct))
         {
-            var filesRemain = Math.Max(u.FilesScanned, u.FilesTotal) > u.FilesDone;
-            var bytesRemain = u.BytesTotal > 0 && u.BytesDone < u.BytesTotal;
-            if (filesRemain || bytesRemain)
+            // Floor already applied; keep below 100 while bytes remain.
+            if (pct >= 100 && u.BytesTotal > 0 && u.BytesDone < u.BytesTotal)
                 return 99;
+            return Math.Min(100, pct);
         }
-        return Math.Min(99, Math.Floor(p));
+        return Math.Min(99, Math.Floor(u.Percent));
     }
     /// <summary>Pure label builder (unit-tested). Scanning checked before percent format.</summary>
     public static string BuildBackupProgressLabel(BackupSyncProgressUpdate u)
@@ -1072,6 +1099,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         if (u.Phase == "scanning")
         {
             // macOS parity: count + bytes found so far + current relative path.
+            // Never show a stuck upload percent during the scan.
             if (u.FilesScanned <= 0)
                 return "Counting local files...";
             var pathBit = string.IsNullOrWhiteSpace(u.CurrentPath) ? "" : " - " + u.CurrentPath;
@@ -1091,18 +1119,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 : $"Removing vault-only files...{pathBit}";
         }
 
-        var totalFiles = Math.Max(u.FilesScanned, Math.Max(u.FilesTotal, u.FilesDone));
-        if (totalFiles > 0 || u.BytesTotal > 0 || u.BytesScanned > 0)
+        // After scan: uploaded / to-upload (skips do not inflate the denominator).
+        if (u.WalkFinished && (u.FilesTotal > 0 || u.BytesTotal > 0 || u.FilesSkipped > 0))
         {
-            var bytesTot = Math.Max(u.BytesScanned, u.BytesTotal);
+            if (u.FilesTotal == 0 && u.BytesTotal == 0)
+            {
+                return u.FilesSkipped > 0
+                    ? $"All {u.FilesSkipped} files up-to-date - {FormatBytes(u.BytesScanned)}"
+                    : "Scan complete — nothing to upload.";
+            }
             return string.Format(
                 CultureInfo.InvariantCulture,
                 "{0:0}% - {1}/{2} files - {3}/{4}",
                 DisplayProgressPercent(u),
                 u.FilesDone,
-                totalFiles,
+                u.FilesTotal,
                 FormatBytes(u.BytesDone),
-                FormatBytes(bytesTot > 0 ? bytesTot : u.BytesTotal));
+                FormatBytes(u.BytesTotal));
         }
 
         if (u.FilesScanned > 0)
@@ -1126,10 +1159,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         return string.Format(CultureInfo.InvariantCulture, "{0:0.##} {1}", v, units[u]);
     }
 
+    /// <summary>
+    /// Bandwidth label. Product rule: sizes = bytes (<see cref="FormatBytes"/>);
+    /// rates = decimal bits/s (<c>bps</c>/<c>kbps</c>/<c>Mbps</c>/<c>Gbps</c>).
+    /// Input is cleartext bytes/s.
+    /// </summary>
     public static string FormatRate(double bytesPerSecond)
     {
         if (bytesPerSecond <= 0) return "";
-        return FormatBytes((long)bytesPerSecond) + "/s";
+        var bits = bytesPerSecond * 8;
+        if (bits < 1_000) return string.Format(CultureInfo.InvariantCulture, "{0:0} bps", bits);
+        if (bits < 1_000_000) return string.Format(CultureInfo.InvariantCulture, "{0:0.0} kbps", bits / 1_000);
+        if (bits < 1_000_000_000) return string.Format(CultureInfo.InvariantCulture, "{0:0.0} Mbps", bits / 1_000_000);
+        return string.Format(CultureInfo.InvariantCulture, "{0:0.00} Gbps", bits / 1_000_000_000);
     }
 
     public static string FormatEta(long bytesDone, long bytesTotal, double bytesPerSecond)

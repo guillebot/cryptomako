@@ -1,5 +1,6 @@
 import AppKit
 import CryptoMakoShared
+import Darwin
 import Foundation
 import NetFS
 import OSLog
@@ -73,17 +74,22 @@ enum SMBBackupMount {
         )
         // Prefer keeping a deeper previously-picked path when it still exists under the remounted volume.
         if source.path.hasPrefix("/Volumes/"),
-           isReachableDirectory(URL(fileURLWithPath: source.path, isDirectory: true)) {
+           isReachableDirectory(URL(fileURLWithPath: source.path, isDirectory: true)),
+           mountIdentityMatchesSource(
+               url: URL(fileURLWithPath: source.path, isDirectory: true),
+               source: source
+           )
+        {
             let kept = URL(fileURLWithPath: source.path, isDirectory: true)
             source.bookmarkData = makeBookmark(for: kept) ?? source.bookmarkData
             source.smbURL = smb
-            log.info("SMB remounted \(smb, privacy: .public); kept path \(kept.path, privacy: .public)")
+            log.info("SMB remounted \(smb, privacy: .private(mask: .hash)); kept path \(kept.path, privacy: .private(mask: .hash))")
             return kept
         }
         source.path = mounted.path
         source.smbURL = smb
         source.bookmarkData = makeBookmark(for: mounted) ?? source.bookmarkData
-        log.info("SMB mounted \(smb, privacy: .public) → \(mounted.path, privacy: .public)")
+        log.info("SMB mounted \(smb, privacy: .private(mask: .hash)) → \(mounted.path, privacy: .private(mask: .hash))")
         return mounted
     }
 
@@ -98,7 +104,7 @@ enum SMBBackupMount {
         let normalized = try SMBSourceURL.normalize(smbURLString)
 
         if let existing = findExistingMount(forSMBURL: normalized) {
-            log.info("SMB already mounted \(normalized, privacy: .public) → \(existing.path, privacy: .public)")
+            log.info("SMB already mounted \(normalized, privacy: .private(mask: .hash)) → \(existing.path, privacy: .private(mask: .hash))")
             return existing
         }
 
@@ -115,7 +121,7 @@ enum SMBBackupMount {
             )
         } catch {
             lastError = error
-            log.info("NetFS NoUI mount failed: \(error.localizedDescription, privacy: .public)")
+            log.info("NetFS NoUI mount failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
         }
 
         if allowSystemUI {
@@ -129,7 +135,7 @@ enum SMBBackupMount {
                 )
             } catch {
                 lastError = error
-                log.info("NetFS AllowUI mount failed: \(error.localizedDescription, privacy: .public)")
+                log.info("NetFS AllowUI mount failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
             }
 
             // 3) Open smb:// via Finder/system Connect UI, then poll /Volumes (bounded timeout).
@@ -140,7 +146,7 @@ enum SMBBackupMount {
                 )
             } catch {
                 lastError = error
-                log.info("System connect poll failed: \(error.localizedDescription, privacy: .public)")
+                log.info("System connect poll failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
             }
         }
 
@@ -173,7 +179,7 @@ enum SMBBackupMount {
     }
 
     /// Fail-closed probe used during Sync (start + mid-run).
-    static func assertSourceReachable(path: String, isSMB: Bool) throws {
+    static func assertSourceReachable(path: String, isSMB: Bool, expectedSMBURL: String? = nil) throws {
         let url = URL(fileURLWithPath: path, isDirectory: true)
         guard isReachableDirectory(url) else {
             if isSMB || path.hasPrefix("/Volumes/") {
@@ -181,7 +187,19 @@ enum SMBBackupMount {
             }
             throw MountError.volumeUnavailable(path)
         }
-        if isSMB || looksLikeNetworkVolume(url) {
+        if isSMB {
+            guard let expectedSMBURL,
+                  let identity = mountIdentity(at: url),
+                  SMBVolumeNameMatch.mountMatches(
+                      volumeLeaf: identity.volumeLeaf,
+                      isLocal: identity.isLocal,
+                      mountedFrom: identity.mountedFrom,
+                      expectedSMBURL: expectedSMBURL
+                  )
+            else {
+                throw MountError.volumeLost(path)
+            }
+        } else if looksLikeNetworkVolume(url) {
             // Touch volume metadata — if the share dropped, this fails even if the path string lingers briefly.
             let keys: Set<URLResourceKey> = [.volumeNameKey, .volumeIsLocalKey, .volumeUUIDStringKey]
             do {
@@ -221,7 +239,9 @@ enum SMBBackupMount {
         }
     }
 
-    /// Present an in-app folder picker rooted at the mounted volume. Returns nil if the user cancels (caller may use share root).
+    /// Present an in-app folder picker rooted at the mounted volume.
+    /// Returns nil if the user cancels or picks a path outside the mounted volume
+    /// (including via symlink escape). Caller must not add an outside path.
     static func pickFolderUnderMountedShare(
         startingAt mounted: URL,
         message: String = "Choose the share root or a subfolder to sync."
@@ -236,7 +256,14 @@ enum SMBBackupMount {
         panel.prompt = "Use this folder"
         panel.title = "SMB folder"
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        // Soft-guard: prefer paths under the mounted volume (user can navigate elsewhere; we still accept).
+        guard MountedSharePathGuard.isInsideMountedVolume(
+            candidatePath: url.path,
+            volumeRootPath: mounted.path,
+            resolveSymlinks: true
+        ) else {
+            log.error("SMB folder picker rejected path outside mounted volume")
+            return nil
+        }
         return url
     }
 
@@ -250,11 +277,15 @@ enum SMBBackupMount {
     }
 
     private static func tryResolveExisting(source: BackupSource) -> URL? {
-        if let data = source.bookmarkData, let url = resolveBookmark(data), isReachableDirectory(url) {
+        if let data = source.bookmarkData,
+           let url = resolveBookmark(data),
+           isReachableDirectory(url),
+           mountIdentityMatchesSource(url: url, source: source)
+        {
             return url
         }
         let pathURL = URL(fileURLWithPath: source.path, isDirectory: true)
-        if isReachableDirectory(pathURL) {
+        if isReachableDirectory(pathURL), mountIdentityMatchesSource(url: pathURL, source: source) {
             return pathURL
         }
         if let smb = source.smbURL, let existing = try? findExistingMount(forSMBURL: SMBSourceURL.normalize(smb)) {
@@ -269,6 +300,40 @@ enum SMBBackupMount {
             return false
         }
         return true
+    }
+
+    private static func mountIdentityMatchesSource(url: URL, source: BackupSource) -> Bool {
+        guard source.isSMB else { return true }
+        guard let expected = source.smbURL,
+              let identity = mountIdentity(at: url)
+        else {
+            return false
+        }
+        return SMBVolumeNameMatch.mountMatches(
+            volumeLeaf: identity.volumeLeaf,
+            isLocal: identity.isLocal,
+            mountedFrom: identity.mountedFrom,
+            expectedSMBURL: expected
+        )
+    }
+
+    private static func mountIdentity(
+        at url: URL
+    ) -> (volumeLeaf: String, isLocal: Bool, mountedFrom: String)? {
+        var info = statfs()
+        guard statfs(url.path, &info) == 0 else { return nil }
+        let mountedFrom = withUnsafePointer(to: &info.f_mntfromname) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MNAMELEN)) {
+                String(cString: $0)
+            }
+        }
+        let mountedOn = withUnsafePointer(to: &info.f_mntonname) {
+            $0.withMemoryRebound(to: CChar.self, capacity: Int(MNAMELEN)) {
+                String(cString: $0)
+            }
+        }
+        let isLocal = (info.f_flags & UInt32(MNT_LOCAL)) != 0
+        return (URL(fileURLWithPath: mountedOn).lastPathComponent, isLocal, mountedFrom)
     }
 
     /// Best-effort match of an already-mounted share under `/Volumes`.
@@ -288,8 +353,14 @@ enum SMBBackupMount {
                 continue
             }
             if let share {
-                let leaf = item.lastPathComponent.lowercased()
-                if leaf == share || leaf.hasPrefix(share + "-") {
+                let leaf = item.lastPathComponent
+                guard let identity = mountIdentity(at: item) else { continue }
+                if SMBVolumeNameMatch.mountMatches(
+                    volumeLeaf: leaf,
+                    isLocal: identity.isLocal,
+                    mountedFrom: identity.mountedFrom,
+                    expectedSMBURL: smb
+                ) {
                     return item
                 }
             }
@@ -329,7 +400,18 @@ enum SMBBackupMount {
             if let array = mountpoints?.takeRetainedValue() as? [String],
                let first = array.first,
                !first.isEmpty {
-                return URL(fileURLWithPath: first, isDirectory: true)
+                let mounted = URL(fileURLWithPath: first, isDirectory: true)
+                guard let identity = mountIdentity(at: mounted),
+                      SMBVolumeNameMatch.mountMatches(
+                          volumeLeaf: identity.volumeLeaf,
+                          isLocal: identity.isLocal,
+                          mountedFrom: identity.mountedFrom,
+                          expectedSMBURL: normalized
+                      )
+                else {
+                    throw MountError.mountFailed("Mounted volume identity did not match the requested SMB share.")
+                }
+                return mounted
             }
             if let existing = findExistingMount(forSMBURL: normalized) {
                 return existing
@@ -354,7 +436,7 @@ enum SMBBackupMount {
         }
 
         let openURL = connectURL(normalized: normalized, username: username)
-        log.info("Opening system SMB connect UI for \(openURL.absoluteString, privacy: .public)")
+        log.info("Opening system SMB connect UI for \(openURL.absoluteString, privacy: .private(mask: .hash))")
         let opened = NSWorkspace.shared.open(openURL)
         if !opened {
             throw MountError.mountFailed(
@@ -365,7 +447,7 @@ enum SMBBackupMount {
         let deadline = Date().addingTimeInterval(systemConnectPollTimeout)
         while Date() < deadline {
             if let existing = findExistingMount(forSMBURL: normalized) {
-                log.info("System connect mounted \(normalized, privacy: .public) → \(existing.path, privacy: .public)")
+                log.info("System connect mounted \(normalized, privacy: .private(mask: .hash)) → \(existing.path, privacy: .private(mask: .hash))")
                 return existing
             }
             Thread.sleep(forTimeInterval: systemConnectPollInterval)

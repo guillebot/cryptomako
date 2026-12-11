@@ -61,8 +61,28 @@ public sealed class MasterkeyFile
             EncodingUtil.Base64(dto.VersionMac));
     }
 
+    /// <summary>Scrypt bounds shared with the macOS, Linux and iOS clients.</summary>
+    public const int MaxScryptCostParam = 1 << 20;
+    public const int MaxScryptBlockSize = 16;
+
+    /// <summary>
+    /// The masterkey file lives in the bucket, so its cost parameters are untrusted:
+    /// a huge N or r makes unlock allocate gigabytes (128*r*N bytes) and hang.
+    /// Requires N to be a power of two in 2..2^20 and r in 1..16.
+    /// </summary>
+    public static void CheckScryptParams(int costParam, int blockSize)
+    {
+        if (costParam <= 1 || (costParam & (costParam - 1)) != 0)
+            throw new UnsafeKeyDerivationException($"scryptCostParam {costParam} is not a power of two above 1");
+        if (costParam > MaxScryptCostParam)
+            throw new UnsafeKeyDerivationException($"scryptCostParam {costParam} is above the limit {MaxScryptCostParam}");
+        if (blockSize < 1 || blockSize > MaxScryptBlockSize)
+            throw new UnsafeKeyDerivationException($"scryptBlockSize {blockSize} is outside 1..{MaxScryptBlockSize}");
+    }
+
     public Masterkey Unlock(string passphrase)
     {
+        CheckScryptParams(ScryptCostParam, ScryptBlockSize);
         var pw = Encoding.UTF8.GetBytes(passphrase.Normalize(NormalizationForm.FormC));
         try
         {
@@ -134,4 +154,10 @@ public sealed class MasterkeyFile
         [JsonPropertyName("versionMac")]
         public string? VersionMac { get; set; }
     }
+}
+
+/// <summary>Refusing to unlock because masterkey scrypt parameters are out of bounds.</summary>
+public sealed class UnsafeKeyDerivationException : IOException
+{
+    public UnsafeKeyDerivationException(string detail) : base("refusing to unlock: " + detail) { }
 }

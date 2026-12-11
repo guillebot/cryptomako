@@ -13,16 +13,45 @@ let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "fileprovider"
 /// Owns the unlocked `VaultSession` and a `DirectoryIndex`.
 actor VaultIndex {
     private var cachedSession: VaultSession?
+    /// `VaultLockState.token` the cached session was unlocked under.
+    private var cachedToken: String?
     private var index: DirectoryIndex?
 
+    /// Every content, listing, and write path goes through here. While the app is
+    /// locked (or the lock file is missing/unreadable) the extension refuses before
+    /// touching the Keychain or decrypting anything, and drops any cached session.
     func session() async throws -> VaultSession {
-        if let cachedSession {
+        let state = try requireAppUnlocked()
+        if let cachedSession, cachedToken == state.token {
             return cachedSession
         }
+        cachedSession = nil
+        cachedToken = nil
+        index = nil
         let unlocked = try await unlock()
+        // The app may have locked while we were unlocking: re-check before caching.
+        guard VaultLockState.cachedSessionValid(cachedToken: state.token, current: VaultLockState.load()) else {
+            log.notice("vault locked in the app during extension unlock; refusing")
+            throw NSFileProviderError(.notAuthenticated)
+        }
         cachedSession = unlocked
+        cachedToken = state.token
         index = DirectoryIndex(session: unlocked)
         return unlocked
+    }
+
+    private func requireAppUnlocked() throws -> VaultLockState {
+        let state = VaultLockState.load()
+        guard VaultLockState.extensionMayServe(state), let state else {
+            if cachedSession != nil {
+                log.notice("vault locked in the app; dropping cached extension session")
+            }
+            cachedSession = nil
+            cachedToken = nil
+            index = nil
+            throw NSFileProviderError(.notAuthenticated)
+        }
+        return state
     }
 
     /// Drop listing cache only. Keep the unlocked session so we do not re-hit
@@ -34,6 +63,7 @@ actor VaultIndex {
     /// Full teardown (domain tear-down / lock). Clears session and listings.
     func invalidate() {
         cachedSession = nil
+        cachedToken = nil
         index = nil
     }
 
@@ -72,7 +102,7 @@ actor VaultIndex {
 
     private func unlock() async throws -> VaultSession {
         guard let settings = VaultSettings.load() else {
-            log.error("no settings at \(VaultSettings.cliConfigURL.path, privacy: .public)")
+            log.error("no settings at \(VaultSettings.cliConfigURL.path, privacy: .private(mask: .hash))")
             throw NSFileProviderError(.notAuthenticated)
         }
         let password = try vaultPassword()
@@ -99,7 +129,7 @@ actor VaultIndex {
         let proxyPassword = try? CredentialStore.readSharedOrLocal(
             account: AppIdentifiers.proxyPasswordAccount
         )
-        let store = S3ObjectStore(
+        let store = try S3ObjectStore(
             settings: S3Settings(
                 endpoint: endpoint,
                 region: settings.region,
@@ -120,7 +150,7 @@ actor VaultIndex {
         do {
             return try await VaultSession.unlock(location: location, passphrase: password, store: store)
         } catch {
-            log.error("S3 unlock failed: \(error.localizedDescription, privacy: .public)")
+            log.error("S3 unlock failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
             throw NSFileProviderError(.notAuthenticated)
         }
     }

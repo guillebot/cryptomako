@@ -25,14 +25,15 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("Settings")
-                        .font(.title2.weight(.semibold))
-                    Text("Network, Backup/Sync mode, Sync workers & bandwidth, path excludes, and About. Vault endpoint / bucket / password stay on the Vault tab. Changes save automatically.")
-                        .font(.callout)
+                        .appFont(.title2, weight: .semibold)
+                    Text("Text size, network, Backup/Sync mode, Sync workers & bandwidth, path excludes, and About. Vault endpoint / bucket / password stay on the Vault tab. Changes save automatically.")
+                        .appFont(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
                     aboutSection
                         .id(VaultAppModel.SettingsSection.about)
+                    appearanceSection
                     networkSection
                         .id(VaultAppModel.SettingsSection.network)
                     transferModeSection
@@ -43,16 +44,17 @@ struct SettingsView: View {
                         .id(VaultAppModel.SettingsSection.syncWorkers)
                     excludesSection
                         .id(VaultAppModel.SettingsSection.excludes)
+                    finderStorageSection
 
                     if !statusMessage.isEmpty {
                         Text(statusMessage)
-                            .font(.caption)
+                            .appFont(.caption)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                     }
 
-                    Text("Proxy changes apply after Unlock / reconnect (URLSession pools are built at unlock). Bandwidth, workers, and excludes apply to the next Sync run.")
-                        .font(.caption2)
+                    Text("Proxy changes apply after Unlock / reconnect (URLSession pools are built at unlock). Bandwidth cap applies live to a running Sync; workers and excludes apply to the next Sync run.")
+                        .appFont(.caption2)
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -87,6 +89,28 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: - Appearance
+
+    private var appearanceSection: some View {
+        GroupBox("Appearance") {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("Text size", selection: $prefs.textSize) {
+                    Text("Compact").tag(AppPreferences.TextSize.compact)
+                    Text("Standard").tag(AppPreferences.TextSize.standard)
+                    Text("Large").tag(AppPreferences.TextSize.large)
+                    Text("Extra Large").tag(AppPreferences.TextSize.extraLarge)
+                }
+                .pickerStyle(.segmented)
+                Text("Standard is 2 points larger than Compact. Large and Extra Large add 2 points more each. The window updates as soon as you choose.")
+                    .appFont(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     // MARK: - About
 
     private var aboutSection: some View {
@@ -99,13 +123,13 @@ struct SettingsView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     VStack(alignment: .leading, spacing: 2) {
                         Text("CryptoMako")
-                            .font(.headline)
+                            .appFont(.headline)
                         Text("Version \(AppVersion.displayString)")
-                            .font(.callout)
+                            .appFont(.callout)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                         Text("AGPLv3 · github.com/guillebot/cryptomako")
-                            .font(.caption2)
+                            .appFont(.caption2)
                             .foregroundStyle(.tertiary)
                     }
                     Spacer(minLength: 0)
@@ -137,7 +161,7 @@ struct SettingsView: View {
                 }
 
                 Text("Update checks use the public GitHub Releases API. Private repos or no published release show a clear message — never crashes.")
-                    .font(.caption2)
+                    .appFont(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -154,7 +178,7 @@ struct SettingsView: View {
             // proposes unbounded widths and clips/scatters controls off-screen.
             VStack(alignment: .leading, spacing: 10) {
                 Text("Proxy mode")
-                    .font(.caption.weight(.semibold))
+                    .appFont(.caption, weight: .semibold)
                 Picker("Proxy mode", selection: $prefs.proxyMode) {
                     Text("System").tag(AppPreferences.ProxyMode.system)
                     Text("Direct").tag(AppPreferences.ProxyMode.direct)
@@ -177,7 +201,7 @@ struct SettingsView: View {
                 }
 
                 Text(proxyHelp)
-                    .font(.caption2)
+                    .appFont(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -212,17 +236,17 @@ struct SettingsView: View {
 
                 if prefs.backupTransferMode == .backup {
                     Text("Backup (default): copy/update source → vault. Never deletes the local source. Does not remove vault files missing from source.")
-                        .font(.caption)
+                        .appFont(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("Sync: copy/update, then delete vault ciphertext under Backups/<folder>/ that is missing from the local source. Never deletes the local source. Prefer Backup unless you want vault orphans removed.")
-                        .font(.caption)
+                        .appFont(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Text("Prefs key backupTransferMode (\"backup\" | \"sync\"). Applies on the next run.")
-                    .font(.caption2)
+                    .appFont(.caption2)
                     .foregroundStyle(.tertiary)
             }
             .padding(4)
@@ -248,8 +272,47 @@ struct SettingsView: View {
                             .labelsHidden()
                     }
                 }
-                Text("Applies only to Backup Sync puts (token-bucket pacing). Finder File Provider transfers are unchanged. Takes effect on the next Sync run.")
-                    .font(.caption2)
+                Text("Applies only to Backup Sync puts (token-bucket pacing). Finder File Provider transfers are unchanged. Cap changes apply to a running Sync after each in-flight put finishes (next post-put charge); Job bandwidth uses a short sliding average so the new regime shows within a few seconds. Worker counts still need the next Sync.")
+                    .appFont(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: - Finder storage (eviction)
+
+    private var finderStorageSection: some View {
+        GroupBox("Finder storage") {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("Automatically free up space", isOn: $prefs.autoEviction.enabled)
+                if prefs.autoEviction.enabled {
+                    HStack {
+                        Text("Files not opened for")
+                        TextField("days", value: $prefs.autoEviction.minDaysSinceAccess, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 60)
+                        Text("days")
+                            .foregroundStyle(.secondary)
+                        Stepper("", value: $prefs.autoEviction.minDaysSinceAccess, in: 0...3650, step: 1)
+                            .labelsHidden()
+                    }
+                    HStack {
+                        Text("and at least")
+                        TextField("MB", value: $prefs.autoEviction.minFileSizeMB, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 72)
+                        Text("MB (0 = any size)")
+                            .foregroundStyle(.secondary)
+                        Stepper("", value: $prefs.autoEviction.minFileSizeMB, in: 0...100_000, step: 5)
+                            .labelsHidden()
+                    }
+                }
+                Text("Downloaded vault files take local disk space. Freeing space makes them online-only again (Finder: right-click → Remove Download). Nothing is deleted from the vault, and files that are still uploading, not on the vault yet, or in conflict are kept. When on, CryptoMako checks every \(Int(AutoEvictionPolicy.intervalHours)) hours while the vault is unlocked and mounted. Manual: Vault → Finder → Free up space.")
+                    .appFont(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -290,9 +353,15 @@ struct SettingsView: View {
                     prefs.syncMediumPutConcurrency = 32
                     prefs.syncLargePutConcurrency = 4
                 }
-                .font(.caption)
-                Text("Surfaces the BackupSyncEngine put pools. Higher small/medium counts fill a home uplink; keep large low to avoid multi-GB streams. Applies on the next Sync run.")
-                    .font(.caption2)
+                .appFont(.caption)
+                Toggle("Cap workers for network sources (SMB / NFS / AFP mounts)", isOn: $prefs.capSMBPutWorkers)
+                Text(networkWorkersCaption)
+                    .appFont(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Surfaces the BackupSyncEngine put pools. Higher small/medium counts fill a home uplink; keep large low to avoid multi-GB streams. Network sources (smb:// shares and folders on an SMB/NFS/AFP/WebDAV mount) cap at \(SyncPutWorkerCounts.networkSourceCap.summary) when the toggle is on, so the share is not thrashed. Applies on the next Sync run.")
+                    .appFont(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -300,6 +369,16 @@ struct SettingsView: View {
             .padding(4)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    /// Effective worker counts for local vs. network sources with the current values.
+    private var networkWorkersCaption: String {
+        let local = prefs.effectivePutWorkers(isNetworkSource: false)
+        let network = prefs.effectivePutWorkers(isNetworkSource: true)
+        if network.summary == local.summary {
+            return "Effective workers: \(local.summary) for all sources."
+        }
+        return "Effective workers: local \(local.summary) · network sources \(network.summary)."
     }
 
     private func workerRow(
@@ -320,7 +399,7 @@ struct SettingsView: View {
                     .labelsHidden()
             }
             Text(help)
-                .font(.caption2)
+                .appFont(.caption2)
                 .foregroundStyle(.tertiary)
         }
     }
@@ -331,7 +410,7 @@ struct SettingsView: View {
         GroupBox("Backup Sync excludes") {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Directory names (skip entire trees)")
-                    .font(.caption.weight(.semibold))
+                    .appFont(.caption, weight: .semibold)
                 FlowChips(
                     items: defaultDirCatalog,
                     isOn: { enabledDefaultDirs.contains($0) },
@@ -349,7 +428,7 @@ struct SettingsView: View {
                 let customDirs = excludes.directoryNames.subtracting(BackupSyncExcludes.defaultDirectoryNames).sorted()
                 if !customDirs.isEmpty {
                     Text("Custom directories")
-                        .font(.caption.weight(.semibold))
+                        .appFont(.caption, weight: .semibold)
                     ForEach(customDirs, id: \.self) { name in
                         HStack {
                             Text(name)
@@ -374,7 +453,7 @@ struct SettingsView: View {
                 Divider()
 
                 Text("File names")
-                    .font(.caption.weight(.semibold))
+                    .appFont(.caption, weight: .semibold)
                 FlowChips(
                     items: defaultFileCatalog,
                     isOn: { excludes.fileNames.contains($0) },
@@ -388,7 +467,7 @@ struct SettingsView: View {
                 )
 
                 Text("Extensions (no dot)")
-                    .font(.caption.weight(.semibold))
+                    .appFont(.caption, weight: .semibold)
                 FlowChips(
                     items: defaultExtCatalog,
                     isOn: { excludes.fileExtensions.contains($0) },
@@ -402,7 +481,7 @@ struct SettingsView: View {
                 )
 
                 Text("Applies to the next Sync run (scan + upload). Already-queued Sync keeps its snapshot.")
-                    .font(.caption2)
+                    .appFont(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -431,6 +510,7 @@ struct SettingsView: View {
 
     private func reloadFromDisk() {
         prefs = AppPreferences.load()
+        model.textSize = prefs.textSize
         excludes = BackupSyncExcludesStore.load()
         enabledDefaultDirs = Set(excludes.directoryNames).intersection(BackupSyncExcludes.defaultDirectoryNames)
         proxyPassword = (try? CredentialStore.readSharedOrLocal(
@@ -452,13 +532,14 @@ struct SettingsView: View {
 
     private func persistPrefs() {
         prefs.clampSyncWorkers()
+        model.textSize = prefs.textSize
         do {
             try prefs.save()
             if prefs.proxyMode != .custom {
                 CredentialStore.delete(account: AppIdentifiers.proxyPasswordAccount, useAccessGroup: true)
                 CredentialStore.delete(account: AppIdentifiers.proxyPasswordAccount, useAccessGroup: false)
             }
-            statusMessage = "Saved. Reconnect/Unlock for proxy; next Sync for bandwidth & workers."
+            statusMessage = "Saved. Bandwidth applies live to a running Sync; workers need the next Sync; proxy needs Reconnect/Unlock."
         } catch {
             statusMessage = "Save failed: \(error.localizedDescription)"
         }
@@ -511,7 +592,7 @@ private struct FlowChips: View {
                     set: { _ in toggle(item) }
                 ))
                 .toggleStyle(.checkbox)
-                .font(.caption)
+                .appFont(.caption)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .lineLimit(1)
             }

@@ -31,7 +31,7 @@ final class ConnectionConfigLoaderTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
         let configURL = dir.appendingPathComponent("poc.json")
         let json = """
-        {"endpoint":"http://file:9000","region":"eu-west-1","bucket":"from-file","prefix":"p/","accessKey":"file-key"}
+        {"endpoint":"https://file:9000","region":"eu-west-1","bucket":"from-file","prefix":"p/","accessKey":"file-key"}
         """
         try json.write(to: configURL, atomically: true, encoding: .utf8)
 
@@ -45,7 +45,7 @@ final class ConnectionConfigLoaderTests: XCTestCase {
                 "CRYPTOMAKO_SECRET_KEY": "secret",
             ]
         )
-        XCTAssertEqual(config.endpoint.absoluteString, "http://file:9000")
+        XCTAssertEqual(config.endpoint.absoluteString, "https://file:9000")
         XCTAssertEqual(config.region, "eu-west-1")
         XCTAssertEqual(config.bucket, "override-bucket")
         XCTAssertEqual(config.prefix, "p/")
@@ -57,7 +57,7 @@ final class ConnectionConfigLoaderTests: XCTestCase {
     func testVirtualHostedDisablesPathStyle() throws {
         let config = try ConnectionConfigLoader.resolve(
             ConnectionRequest(
-                endpoint: "http://127.0.0.1:9000",
+                endpoint: "https://127.0.0.1:9000",
                 bucket: "b",
                 accessKey: "k",
                 virtualHosted: true
@@ -68,6 +68,34 @@ final class ConnectionConfigLoaderTests: XCTestCase {
             ]
         )
         XCTAssertFalse(config.pathStyle)
+    }
+
+    func testRejectsPlainHTTP() {
+        XCTAssertThrowsError(
+            try ConnectionConfigLoader.resolve(
+                ConnectionRequest(endpoint: "http://127.0.0.1:9000", bucket: "b", accessKey: "k"),
+                environment: [
+                    "CRYPTOMAKO_PASSWORD": "pass",
+                    "CRYPTOMAKO_SECRET_KEY": "secret",
+                ]
+            )
+        ) { error in
+            XCTAssertEqual(error as? ConnectionConfigError, .invalid("endpoint must be HTTPS"))
+        }
+    }
+
+    func testRejectsEndpointUserinfo() {
+        XCTAssertThrowsError(
+            try ConnectionConfigLoader.resolve(
+                ConnectionRequest(endpoint: "https://key:secret@minio.example", bucket: "b", accessKey: "k"),
+                environment: [
+                    "CRYPTOMAKO_PASSWORD": "pass",
+                    "CRYPTOMAKO_SECRET_KEY": "secret",
+                ]
+            )
+        ) { error in
+            XCTAssertEqual(error as? ConnectionConfigError, .invalid("endpoint must not include userinfo"))
+        }
     }
 }
 
@@ -113,5 +141,55 @@ final class SafePathTests: XCTestCase {
         let root = URL(fileURLWithPath: "/tmp/vault")
         let url = try SafePath.resolve(root: root, key: "d/ab/file.c9r")
         XCTAssertTrue(url.path.hasSuffix("d/ab/file.c9r"))
+    }
+
+    func testRejectsSymlinkThatEscapesRoot() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("cm-safepath-\(UUID().uuidString)")
+        let root = base.appendingPathComponent("vault", isDirectory: true)
+        let outside = base.appendingPathComponent("outside", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        try Data("secret".utf8).write(to: outside.appendingPathComponent("leak.txt"))
+        let link = root.appendingPathComponent("escape")
+        try fm.createSymbolicLink(at: link, withDestinationURL: outside)
+
+        XCTAssertThrowsError(try SafePath.resolve(root: root, key: "escape/leak.txt")) { error in
+            guard case ObjectStoreError.transport(let message) = error else {
+                return XCTFail("expected transport error, got \(error)")
+            }
+            XCTAssertEqual(message, "invalid object key")
+        }
+
+        // Existing ".." rejection must remain.
+        XCTAssertThrowsError(try SafePath.resolve(root: root, key: "../outside/leak.txt")) { error in
+            guard case ObjectStoreError.transport = error else {
+                return XCTFail("expected transport error, got \(error)")
+            }
+        }
+    }
+
+    func testDirectoryObjectStoreRejectsSymlinkEscape() async throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("cm-dirstore-\(UUID().uuidString)")
+        let root = base.appendingPathComponent("vault", isDirectory: true)
+        let outside = base.appendingPathComponent("outside", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        try Data("secret".utf8).write(to: outside.appendingPathComponent("leak.txt"))
+        let link = root.appendingPathComponent("escape")
+        try fm.createSymbolicLink(at: link, withDestinationURL: outside)
+
+        let store = DirectoryObjectStore(root: root)
+        do {
+            _ = try await store.getObject(key: "escape/leak.txt")
+            XCTFail("expected transport error")
+        } catch ObjectStoreError.transport(let message) {
+            XCTAssertEqual(message, "invalid object key")
+        }
     }
 }

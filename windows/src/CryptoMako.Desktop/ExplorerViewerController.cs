@@ -272,16 +272,22 @@ internal sealed class ExplorerViewerController : IDisposable
         var path = AppPaths.SyncRootPath;
         try
         {
-            // Prefer cmd.exe ? nested PowerShell -Command quoting is fragile under WinUI.
+            // This probe must list from ANOTHER process: CfAPI treats the provider's own
+            // process differently, and the in-process probe already covers that side.
+            // The path never goes into the command line: cmd reads it from an env var.
+            // The expansion is quoted, so & | < > ^ stay literal; a "%" in the value is
+            // not expanded again; delayed expansion is off; Windows paths cannot
+            // contain the quote character.
             var psi = new ProcessStartInfo
             {
-                FileName = "cmd.exe",
-                Arguments = "/d /c dir /b \"" + path + "\"",
+                FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                Arguments = "/d /v:off /c dir /b \"%CRYPTOMAKO_PROBE_PATH%\"",
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true,
             };
+            psi.Environment["CRYPTOMAKO_PROBE_PATH"] = path;
             using var proc = Process.Start(psi);
             if (proc is null)
                 return "CfAPI sync root LIST FAIL (cross-process): failed to start cmd";

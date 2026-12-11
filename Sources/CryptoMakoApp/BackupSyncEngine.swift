@@ -8,16 +8,31 @@ import OSLog
 /// (encrypt + remote put per file). Directories stay ordered; file puts run with
 /// bounded parallelism (many small files, few large) to fill the network pipe.
 ///
-/// Single local walk per source: discover → exclude → skip unchanged / already-in-vault
-/// → enqueue puts. Progress denominator grows with discovery; numerator is
-/// skipped + uploaded (no separate pre-scan enumeration).
+/// Two strict phases per source, never overlapping:
+///
+/// 1. **Scan** — enumerate the local (or SMB) tree with prefetched size/mtime,
+///    apply excludes and `BackupWalkSkipPolicy`, and record what must upload in a
+///    `BackupScanPlan` (relative path, size, mtime only). No S3/vault LIST, no
+///    `dir.c9r`, no put, no waiting on the network. The scan finishes even when
+///    nothing has uploaded yet, and when it finishes the UI shows how many files
+///    and bytes still have to be transferred.
+/// 2. **Upload** — only after the scan completed (and the source is still
+///    reachable) do the small/medium/large worker pools consume the frozen plan.
+///    Remaining = to-upload − uploaded keeps updating while puts run.
+///
+/// Earlier builds let the enumerator feed puts while it walked, either parking the
+/// walk on a 512-slot semaphore (so unchanged files could not be skipped until SMB
+/// reads and vault lookups returned) or overlapping scan and upload with unbounded
+/// streams. Both were rejected: the scan must complete first, then uploads start.
 ///
 /// Transfer mode (`AppPreferences.backupTransferMode`):
 /// - **backup** (default): put/update only. Never deletes the local source. Never
-///   deletes vault extras missing from source.
+///   deletes vault extras missing from source. Does not retain skipped paths.
 /// - **sync**: same puts, then delete remote ciphertext under `Backups/<folder>/`
 ///   that is missing from the local tree (ObjectStore delete, fail-closed). Never
-///   deletes the local source. Scope is that source’s vault folder only.
+///   deletes the local source. Scope is that source’s vault folder only. The local
+///   file set for orphan prune is collected during the scan.
+
 @MainActor
 final class BackupSyncEngine: ObservableObject {
     enum State: Equatable {
@@ -27,15 +42,13 @@ final class BackupSyncEngine: ObservableObject {
         case failed(String)
     }
 
-    /// Coarse UI phase for Backup Sync (walk and upload can overlap briefly).
-    /// While the enumerator runs we keep `.walking` (counters still show skipped/queued);
-    /// `.skipping` / `.queuing` remain for label compatibility but are not flipped per file.
+    /// Coarse UI phase for Backup Sync.
+    /// `.walking` is local enumeration only (size/mtime + fingerprint skip); no put
+    /// runs during it. `.uploading` starts only after the scan completed.
     enum Phase: String, Equatable {
         case idle = ""
         case preparing = "Preparing sources…"
-        case walking = "Walking local tree…"
-        case skipping = "Skipping unchanged…"
-        case queuing = "Queuing uploads…"
+        case walking = "Scanning local tree…"
         case uploading = "Uploading to vault…"
         case pruning = "Removing vault-only files…"
         case finishing = "Finishing…"
@@ -43,70 +56,133 @@ final class BackupSyncEngine: ObservableObject {
 
     @Published private(set) var state: State = .idle
     @Published private(set) var phase: Phase = .idle
-    @Published private(set) var currentPath: String = ""
     @Published private(set) var currentSourceName: String = ""
-    /// Skipped + uploaded (progress numerator).
-    @Published private(set) var filesDone: Int = 0
-    @Published private(set) var bytesDone: Int64 = 0
-    /// Files discovered so far (progress denominator; freezes when walk finishes).
-    @Published private(set) var filesTotal: Int = 0
-    @Published private(set) var bytesTotal: Int64 = 0
-    /// Eligible files seen during the single walk (same as `filesTotal` while running).
-    @Published private(set) var filesDiscovered: Int = 0
-    @Published private(set) var bytesDiscovered: Int64 = 0
-    /// Files enqueued for remote put (not skipped).
-    @Published private(set) var filesQueued: Int = 0
-    /// Files skipped because unchanged (local index) or already present in the vault.
-    @Published private(set) var filesSkipped: Int = 0
-    /// Completed remote puts (cleartext bytes also in `bytesUploaded`).
-    @Published private(set) var filesUploaded: Int = 0
-    @Published private(set) var bytesUploaded: Int64 = 0
-    /// Vault ciphertext files removed in Sync mode (orphan prune). Always 0 in Backup mode.
-    @Published private(set) var filesDeleted: Int = 0
     /// True after the local enumerator finishes feeding the put streams for the
     /// current source (totals for that source stop growing; queue drains).
     @Published private(set) var walkFinished: Bool = false
+    /// Bumped once per coalesced progress publish so SwiftUI/menu observers
+    /// refresh without one `objectWillChange` per counter field.
+    @Published private(set) var progressEpoch: UInt64 = 0
+
+    /// High-churn Sync metrics — mutated in batches then published via `progressEpoch`.
+    private(set) var currentPath: String = ""
+    /// Skipped + uploaded (processed count for captions; not the upload % numerator).
+    private(set) var filesDone: Int = 0
+    private(set) var bytesDone: Int64 = 0
+    /// Files discovered so far (freezes when walk finishes). Not the upload % denominator.
+    private(set) var filesTotal: Int = 0
+    private(set) var bytesTotal: Int64 = 0
+    /// Eligible files seen during the single walk (same as `filesTotal` while running).
+    private(set) var filesDiscovered: Int = 0
+    private(set) var bytesDiscovered: Int64 = 0
+    /// Files the scan decided must upload (not skipped). Grows during the scan and
+    /// is final once `walkFinished` — that is the "still to transfer" figure the
+    /// user sees before the first put starts. Accumulates across sources.
+    private(set) var filesToUpload: Int = 0
+    private(set) var bytesToUpload: Int64 = 0
+    /// Files skipped because unchanged (local index) or already present in the vault.
+    private(set) var filesSkipped: Int = 0
+    private(set) var bytesSkipped: Int64 = 0
+    /// Completed remote puts (cleartext bytes also in `bytesUploaded`).
+    private(set) var filesUploaded: Int = 0
+    private(set) var bytesUploaded: Int64 = 0
+    /// Vault ciphertext files removed in Sync mode (orphan prune). Always 0 in Backup mode.
+    private(set) var filesDeleted: Int = 0
     /// Job upload rate (cleartext bytes committed in the put phase only; skips excluded).
-    @Published private(set) var uploadBytesPerSecond: Double = 0
+    private(set) var uploadBytesPerSecond: Double = 0
+    /// Non-empty when the network-source cap lowered this source's put workers,
+    /// e.g. "Put workers 16 / 6 / 2 (network source cap)".
+    @Published private(set) var putWorkersLabel: String = ""
 
     /// Primary status line for the Backup UI.
     var phaseLabel: String { phase.rawValue }
 
+    /// Files / bytes still to transfer: to-upload minus uploaded. Exact once the
+    /// scan finished; while scanning it is "found so far".
+    var filesRemaining: Int { max(0, filesToUpload - filesUploaded) }
+    var bytesRemaining: Int64 { max(0, bytesToUpload - bytesUploaded) }
+
+    /// Human line for the Backup UI and menu tooltip (provisional mid-scan;
+    /// settled "left to upload" after the walk). Copy lives in BackupUploadProgress.
+    var remainingLabel: String {
+        BackupUploadProgress.remainingLabel(
+            isRunning: isRunning,
+            walkFinished: walkFinished,
+            filesRemaining: filesRemaining,
+            bytesRemaining: bytesRemaining,
+            filesUploaded: filesUploaded
+        )
+    }
+
+    /// Compact Discovered = Skipped + To upload · Uploaded counter line.
+    var counterBreakdown: String {
+        BackupUploadProgress.counterBreakdown(
+            filesDiscovered: filesDiscovered,
+            filesSkipped: filesSkipped,
+            bytesSkipped: bytesSkipped,
+            filesToUpload: filesToUpload,
+            bytesToUpload: bytesToUpload,
+            filesUploaded: filesUploaded,
+            bytesUploaded: bytesUploaded
+        )
+    }
+
     nonisolated private static let syncLog = Logger(subsystem: "net.gschimmel.cryptomako", category: "backup-sync")
 
     private var task: Task<Void, Never>?
-    private var putRateWindowStartedAt: Date?
-    private var putRateWindowBytes: Int64 = 0
+    /// Identifies the in-flight run so a cancelled previous task cannot mark the new one failed.
+    private var runToken: UInt64 = 0
+    /// True from the moment a run starts until the click that started it has finished.
+    /// The Backup button is removed and a Cancel button appears in that same click;
+    /// AppKit delivers that as cancel, which would stop the run immediately.
+    private var suppressCancel = false
+    /// Job BW sliding window over cleartext `bytesUploaded` (see SlidingByteRateMeter).
+    /// Must not reset on live Mbps-cap changes — in-flight put completions would
+    /// dump a large byte delta into a short window and invent multi-Gbps.
+    private var uploadRateMeter = SlidingByteRateMeter()
 
     var isRunning: Bool {
         if case .running = state { return true }
         return false
     }
 
-    /// 0…1 based on (skipped+uploaded) / discovered. Totals grow during the walk.
+    /// True when the ProgressView should be determinate (post-scan upload %).
+    var hasDeterminateUploadProgress: Bool {
+        switch state {
+        case .running:
+            return walkFinished
+        case .finished:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// After scan: uploadedBytes / bytesToUpload (skips excluded). During scan: 0
+    /// (UI should use an indeterminate bar via `hasDeterminateUploadProgress`).
     var progressFraction: Double {
         switch state {
-        case .running, .finished:
-            if bytesTotal > 0 {
-                return min(1, Double(bytesDone) / Double(bytesTotal))
-            }
-            if filesTotal > 0 {
-                return min(1, Double(filesDone) / Double(filesTotal))
-            }
-            return 0
+        case .finished:
+            return 1
+        case .running:
+            return BackupUploadProgress.fraction(
+                walkFinished: walkFinished,
+                bytesUploaded: bytesUploaded,
+                bytesToUpload: bytesToUpload
+            ) ?? 0
         default:
             return 0
         }
     }
 
     var progressPercentLabel: String {
-        let pct = Int((progressFraction * 100).rounded(.down))
         switch state {
         case .running:
-            if filesTotal > 0 || bytesTotal > 0 {
-                return "\(pct)%"
-            }
-            return "…"
+            return BackupUploadProgress.percentLabel(
+                walkFinished: walkFinished,
+                bytesUploaded: bytesUploaded,
+                bytesToUpload: bytesToUpload
+            )
         case .finished:
             return "100%"
         default:
@@ -114,7 +190,14 @@ final class BackupSyncEngine: ObservableObject {
         }
     }
 
+    /// Single `objectWillChange` for batched counter/path/rate updates.
+    private func publishProgress() {
+        progressEpoch &+= 1
+    }
+
     func cancel() {
+        // The click that starts a run also synthesizes a cancel. Ignore that one.
+        guard !suppressCancel else { return }
         task?.cancel()
         task = nil
         if isRunning {
@@ -128,7 +211,11 @@ final class BackupSyncEngine: ObservableObject {
     ///   Multi-source jobs fire once per completed source; earlier sources keep their stamp if a
     ///   later source fails or the job is cancelled.
     func sync(sources: [BackupSource], session: VaultSession, onSourceCompleted: ((String) -> Void)? = nil) {
-        cancel()
+        task?.cancel()
+        task = nil
+        runToken &+= 1
+        let token = runToken
+        suppressCancel = true
         state = .running
         phase = .preparing
         filesDone = 0
@@ -137,26 +224,63 @@ final class BackupSyncEngine: ObservableObject {
         bytesTotal = 0
         filesDiscovered = 0
         bytesDiscovered = 0
-        filesQueued = 0
+        filesToUpload = 0
+        bytesToUpload = 0
         filesSkipped = 0
+        bytesSkipped = 0
         filesUploaded = 0
         bytesUploaded = 0
         filesDeleted = 0
         walkFinished = false
         uploadBytesPerSecond = 0
-        putRateWindowStartedAt = nil
-        putRateWindowBytes = 0
+        putWorkersLabel = ""
+        progressEpoch = 0
+        uploadRateMeter.reset()
         currentPath = ""
         currentSourceName = sources.first?.vaultFolderName ?? ""
+        let transferRunID = TransferMetrics.beginRun()
 
         // Detached: do not inherit @MainActor for the long upload pipeline
         // (MainActor inheritance serialized prep LIST/UI hops and starved PUT scheduling).
         task = Task.detached { [weak self] in
             guard let self else { return }
+            let activity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .suddenTerminationDisabled, .automaticTerminationDisabled],
+                reason: "CryptoMako backup sync"
+            )
+            defer {
+                ProcessInfo.processInfo.endActivity(activity)
+                TransferMetrics.endRun(transferRunID)
+            }
             do {
                 let excludes = BackupSyncExcludesStore.load()
-                let bandwidthLimiter = UploadBandwidthLimiter.fromPreferences(AppPreferences.load())
+                // Always live so Settings can toggle Mbps / unlimited mid-Sync.
+                let bandwidthLimiter = UploadBandwidthLimiter.live(from: AppPreferences.load())
+                let prefsObserver = NotificationCenter.default.addObserver(
+                    forName: AppPreferences.didSaveNotification,
+                    object: nil,
+                    queue: nil
+                ) { note in
+                    let before = bandwidthLimiter.bytesPerSecond
+                    if let rate = note.userInfo?[AppPreferences.uploadBytesPerSecondUserInfoKey] as? Double {
+                        bandwidthLimiter.setBytesPerSecond(rate)
+                    } else {
+                        bandwidthLimiter.applyPreferences()
+                    }
+                    let after = bandwidthLimiter.bytesPerSecond
+                    Self.syncLog.info("bandwidth cap live-reload before=\(before) after=\(after) B/s")
+                    // Do not reset job-BW / strip meters on cap change. In-flight puts
+                    // that finish right after unlimited dump a large byte batch into a
+                    // short window and invent multi-Gbps; SlidingByteRateMeter adapts
+                    // within one window without a reset.
+                }
+                defer { NotificationCenter.default.removeObserver(prefsObserver) }
                 try Task.checkCancellation()
+                // Best-effort reclaim of orphaned encrypt temps from prior killed runs.
+                // Age-gated so an in-flight upload (this or another instance) is never deleted.
+                // Failures are logged only — never abort a backup. Not in CryptoMakoApp
+                // launch hooks (owned by another change); sync-start is the engine-owned site.
+                _ = EncryptionTempCleanup.removeStaleOrphans()
                 await MainActor.run {
                     self.phase = .preparing
                     self.currentPath = sources.isEmpty
@@ -169,7 +293,7 @@ final class BackupSyncEngine: ObservableObject {
 
                 var files = 0
                 var bytes: Int64 = 0
-                var syncState = BackupSyncState.load()
+                var syncState = try BackupSyncState.load()
                 for source in sources {
                     try Task.checkCancellation()
                     let vaultRoot = "Backups/\(source.vaultFolderName)"
@@ -186,23 +310,30 @@ final class BackupSyncEngine: ObservableObject {
                     guard FileManager.default.fileExists(atPath: root.path) else {
                         throw SyncError.missingSource(source.path)
                     }
-                    try self.assertSourceStillPresent(path: root.path, isSMB: isSMB)
-                    Self.syncLog.info("ensureDirectoryPath start path=\(vaultRoot, privacy: .public)")
+                    try self.assertSourceStillPresent(
+                        path: root.path,
+                        isSMB: isSMB,
+                        expectedSMBURL: source.smbURL
+                    )
+                    Self.syncLog.info("ensureDirectoryPath start path=\(vaultRoot, privacy: .private(mask: .hash))")
                     let leafDirId = try await session.ensureDirectoryPath(vaultRoot)
-                    Self.syncLog.info("ensureDirectoryPath done path=\(vaultRoot, privacy: .public)")
+                    Self.syncLog.info("ensureDirectoryPath done path=\(vaultRoot, privacy: .private(mask: .hash))")
                     let transferMode = AppPreferences.load().backupTransferMode
                     let result = try await self.uploadTree(
                         localRoot: root,
                         parentDirId: leafDirId,
                         session: session,
+                        sourceID: source.id,
+                        transferRunID: transferRunID,
                         vaultFolderName: source.vaultFolderName,
                         syncState: &syncState,
                         excludes: excludes,
                         bandwidthLimiter: bandwidthLimiter,
                         isSMB: isSMB,
+                        expectedSMBURL: source.smbURL,
                         transferMode: transferMode
                     )
-                    syncState.save()
+                    try syncState.save()
                     files += result.files
                     bytes += result.bytes
                     let completedID = source.id
@@ -212,6 +343,7 @@ final class BackupSyncEngine: ObservableObject {
                     }
                 }
                 await MainActor.run {
+                    guard self.runToken == token else { return }
                     self.phase = .finishing
                     self.filesDone = self.filesSkipped + self.filesUploaded
                     self.currentPath = ""
@@ -221,15 +353,22 @@ final class BackupSyncEngine: ObservableObject {
                 }
             } catch is CancellationError {
                 await MainActor.run {
+                    guard self.runToken == token else { return }
                     self.state = .failed("Cancelled")
                     self.phase = .idle
                 }
             } catch {
                 await MainActor.run {
+                    guard self.runToken == token else { return }
                     self.state = .failed(error.localizedDescription)
                     self.phase = .idle
                 }
             }
+        }
+        Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self, self.runToken == token else { return }
+            self.suppressCancel = false
         }
     }
 
@@ -244,63 +383,8 @@ final class BackupSyncEngine: ObservableObject {
     /// Prefer medium+ files on a dedicated pool so millions of tiny puts cannot
     /// monopolize every worker (was burying useful MB-scale uploads).
     nonisolated private static let mediumFileBytes: Int64 = 256 * 1024
-    private struct PendingUpload: Sendable {
-        /// Relative folder under the source root ("" = vault source root). Resolved
-        /// in put workers — never on the walk thread — so dir.c9r GETs cannot starve
-        /// the job stream.
-        let parentRel: String
-        let fileURL: URL
-        let relativePath: String
-        let size: Int64
-        let contentModification: Date
-    }
-
-    /// Shared vault-dir cache. Actor-serialized so parallel put workers never
-    /// race `createDirectory` for the same cleartext path (duplicate dirIds).
-    private actor DirIdCache {
-        private var dirIds: [String: String]
-        private let rootDirId: String
-        private let session: VaultSession
-
-        init(rootDirId: String, session: VaultSession) {
-            self.rootDirId = rootDirId
-            self.session = session
-            self.dirIds = ["": rootDirId]
-        }
-
-        func resolve(_ relFolder: String) async throws -> String {
-            let key = relFolder == "." ? "" : relFolder
-            if let hit = dirIds[key] { return hit }
-            if key.isEmpty { return rootDirId }
-            let parts = key.split(separator: "/").map(String.init).filter { !$0.isEmpty }
-            var parentId = rootDirId
-            var built = ""
-            for part in parts {
-                built = built.isEmpty ? part : built + "/" + part
-                if let hit = dirIds[built] {
-                    parentId = hit
-                    continue
-                }
-                let dirId: String
-                if let existing = try await session.existingDirectoryId(
-                    parentDirId: parentId,
-                    cleartextName: part
-                ) {
-                    dirId = existing
-                } else {
-                    let created = try await session.createDirectory(
-                        parentDirId: parentId,
-                        cleartextName: part,
-                        skipExistsCheck: true
-                    )
-                    dirId = created.dirId ?? ""
-                }
-                dirIds[built] = dirId
-                parentId = dirId
-            }
-            return parentId
-        }
-    }
+    /// Compact per-file upload record produced by the scan; see `BackupScanPlan`.
+    private typealias PendingUpload = BackupPendingUpload
 
     /// Accumulates walk discovery/skip/queue counters without awaiting MainActor.
     /// A timer task publishes snapshots ~0.75s so SMB walks are not starved by
@@ -312,12 +396,13 @@ final class BackupSyncEngine: ObservableObject {
         private var skipped = 0
         private var skippedBytes: Int64 = 0
         private var queued = 0
+        private var queuedBytes: Int64 = 0
         private var pendingPath: String?
         private var lastPathAt = Date.distantPast
         /// How often currentPath may change (walk hot path).
         private let pathInterval: TimeInterval = 1.0
-        /// MainActor publish cadence for counters.
-        private let publishInterval: TimeInterval = 0.75
+        /// MainActor publish cadence for counters (coalesced via progressEpoch).
+        private let publishInterval: TimeInterval = 1.5
 
         struct Snapshot: Sendable {
             let discovered: Int
@@ -325,6 +410,7 @@ final class BackupSyncEngine: ObservableObject {
             let skipped: Int
             let skippedBytes: Int64
             let queued: Int
+            let queuedBytes: Int64
             let path: String?
         }
 
@@ -342,9 +428,10 @@ final class BackupSyncEngine: ObservableObject {
             lock.unlock()
         }
 
-        func noteQueued() {
+        func noteQueued(bytes: Int64) {
             lock.lock()
             queued += 1
+            queuedBytes += bytes
             lock.unlock()
         }
 
@@ -371,6 +458,7 @@ final class BackupSyncEngine: ObservableObject {
                 skipped: skipped,
                 skippedBytes: skippedBytes,
                 queued: queued,
+                queuedBytes: queuedBytes,
                 path: pendingPath
             )
             discovered = 0
@@ -378,6 +466,7 @@ final class BackupSyncEngine: ObservableObject {
             skipped = 0
             skippedBytes = 0
             queued = 0
+            queuedBytes = 0
             pendingPath = nil
             return snap
         }
@@ -396,8 +485,9 @@ final class BackupSyncEngine: ObservableObject {
         private var path: String?
         private var lastFlush = Date.distantPast
         /// Flush every N puts or this many seconds (whichever first).
-        private let putThreshold = 48
-        private let interval: TimeInterval = 0.35
+        /// Paired with progressEpoch so one publish covers the whole batch.
+        private let putThreshold = 96
+        private let interval: TimeInterval = 1.0
 
         struct Batch: Sendable {
             let files: Int
@@ -438,11 +528,14 @@ final class BackupSyncEngine: ObservableObject {
         localRoot: URL,
         parentDirId: String,
         session: VaultSession,
+        sourceID: String,
+        transferRunID: UUID,
         vaultFolderName: String,
         syncState: inout BackupSyncState,
         excludes: BackupSyncExcludes,
-        bandwidthLimiter: UploadBandwidthLimiter?,
+        bandwidthLimiter: UploadBandwidthLimiter,
         isSMB: Bool,
+        expectedSMBURL: String?,
         transferMode: AppPreferences.BackupTransferMode
     ) async throws -> Count {
         let fm = FileManager.default
@@ -451,13 +544,52 @@ final class BackupSyncEngine: ObservableObject {
             .isRegularFileKey,
             .fileSizeKey,
             .isSymbolicLinkKey,
+            .isHiddenKey,
             .contentModificationDateKey,
         ]
-        try assertSourceStillPresent(path: localRoot.path, isSMB: isSMB)
+        try assertSourceStillPresent(
+            path: localRoot.path,
+            isSMB: isSMB,
+            expectedSMBURL: expectedSMBURL
+        )
+        // Mid-walk probes are wall-clock throttled — per-N-file volume metadata on SMB
+        // turned multi-million-file walks into hour-long probe storms.
+        var reachabilityGate = BackupWalkReachabilityGate()
+        reachabilityGate.markProbed()
+        /// Fail-closed: enumerator I/O errors (SMB disconnect, etc.) must not produce
+        /// a silent partial tree — Sync prune would then delete vault orphans incorrectly.
+        final class EnumerationErrorBox: @unchecked Sendable {
+            let lock = NSLock()
+            var firstError: Error?
+            var count = 0
+            func note(_ error: Error) {
+                lock.lock()
+                if firstError == nil { firstError = error }
+                count += 1
+                lock.unlock()
+            }
+            func snapshot() -> (count: Int, first: Error?) {
+                lock.lock(); defer { lock.unlock() }
+                return (count, firstError)
+            }
+        }
+        let enumerationErrors = EnumerationErrorBox()
+        // Sync: never skip hidden entries — prune allow-set is "present on disk"
+        // (1.0.9 H1). Backup: skip hidden at the enumerator so SMB does not
+        // attribute-fetch .DS_Store / AppleDouble sidecars that are discarded later.
+        let rememberLocalPaths = transferMode == .sync
+        let enumOptions = BackupScanEnumeratorPolicy.directoryEnumerationOptions(
+            isSyncMode: rememberLocalPaths
+        )
         guard let enumerator = fm.enumerator(
             at: localRoot,
             includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            options: enumOptions,
+            errorHandler: { _, error in
+                enumerationErrors.note(error)
+                // Stop immediately — continuing after a disconnect can yield an empty/partial tree.
+                return false
+            }
         ) else {
             if isSMB || SMBBackupMount.looksLikeNetworkVolume(localRoot) {
                 throw SyncError.volumeLost(localRoot.path)
@@ -465,19 +597,31 @@ final class BackupSyncEngine: ObservableObject {
             return Count(files: 0, bytes: 0)
         }
 
-        var fileNameCache: [String: Set<String>] = [:]
-        /// Eligible local relative paths (post-exclude). Used by Sync-mode orphan prune.
+        /// Sync-mode orphan prune only ("present on disk", including excluded/hidden).
+        /// Backup mode must not retain every relative path of a multi-million-file tree.
         var localFiles = Set<String>()
-        var skipped = Count(files: 0, bytes: 0)
-        var sinceSave = 0
-        let dirCache = DirIdCache(rootDirId: parentDirId, session: session)
-
-        func cachedFileNames(_ dirId: String) async throws -> Set<String> {
-            if let hit = fileNameCache[dirId] { return hit }
-            let names = try await session.listFileNames(dirId: dirId)
-            fileNameCache[dirId] = names
-            return names
-        }
+        var scanCompleted = false
+        let dirCache = BackupDirectoryResolutionCache(
+            rootDirectoryID: parentDirId,
+            lookup: { parentID, name in
+                try await session.existingDirectoryId(parentDirId: parentID, cleartextName: name)
+            },
+            create: { parentID, name in
+                let created = try await session.createDirectory(
+                    parentDirId: parentID,
+                    cleartextName: name,
+                    skipExistsCheck: true
+                )
+                return created.dirId ?? ""
+            }
+        )
+        /// Scan output: compact to-upload records + counts. Filled during the scan,
+        /// frozen before the first put. Large to-upload sets are retained on purpose
+        /// (that is the price of knowing the remaining bytes up front).
+        var plan = BackupScanPlan(
+            mediumThreshold: Self.mediumFileBytes,
+            largeThreshold: Self.largeFileBytes
+        )
 
         let walkUI = WalkUIPublisher()
 
@@ -489,26 +633,26 @@ final class BackupSyncEngine: ObservableObject {
                     self.filesTotal = self.filesDiscovered
                     self.bytesTotal = self.bytesDiscovered
                 }
-                if snap.queued > 0 { self.filesQueued += snap.queued }
+                if snap.queued > 0 {
+                    self.filesToUpload += snap.queued
+                    self.bytesToUpload += snap.queuedBytes
+                }
                 if snap.skipped > 0 {
                     self.filesSkipped += snap.skipped
+                    self.bytesSkipped += snap.skippedBytes
                     self.filesDone = self.filesSkipped + self.filesUploaded
                     self.bytesDone += snap.skippedBytes
                 }
                 if let p = snap.path { self.currentPath = p }
-                // Keep a stable Walking label until the enumerator finishes —
-                // flipping skipping/queuing every flush starved SMB walks via MainActor.
-                if !self.walkFinished {
-                    self.phase = .walking
-                }
+                self.publishProgress()
             }
         }
 
-        // First moment we claim Walking — vault ensureDirectoryPath already done.
+        // First moment we claim Scanning — vault ensureDirectoryPath already done.
         await MainActor.run {
             self.walkFinished = false
             self.phase = .walking
-            self.currentPath = "Walking \(localRoot.path)…"
+            self.currentPath = "Scanning \(localRoot.path)…"
         }
 
         // Publish counters on a timer without suspending the walk on MainActor.
@@ -523,70 +667,34 @@ final class BackupSyncEngine: ObservableObject {
         }
         defer { walkPublishTask.cancel() }
 
-        // Three priority streams: large / medium / small. Walk yields without
-        // awaiting MinIO so the buffers fill from local disk; put drainers
-        // resolve vault dirs and PUT. Each stream has exactly ONE consumer that
-        // spawns a bounded TaskGroup (limit = Settings workers for that tier).
-        // Previous design ran N `for await` workers on the same AsyncStream —
-        // AsyncStream is single-consumer, so put concurrency collapsed (~1)
-        // despite small/medium/large worker knobs.
-        let (largeStream, largeCont) = AsyncStream.makeStream(
-            of: PendingUpload.self,
-            bufferingPolicy: .unbounded
-        )
-        let (mediumStream, mediumCont) = AsyncStream.makeStream(
-            of: PendingUpload.self,
-            bufferingPolicy: .unbounded
-        )
-        let (smallStream, smallCont) = AsyncStream.makeStream(
-            of: PendingUpload.self,
-            bufferingPolicy: .unbounded
-        )
+        // Three priority tiers: large / medium / small. Each tier is one bounded
+        // TaskGroup (limit = Settings workers for that tier) over its slice of the
+        // frozen scan plan. Nothing here starts until the scan has completed.
         let vaultFolder = vaultFolderName
-        let largeThreshold = Self.largeFileBytes
-        let mediumThreshold = Self.mediumFileBytes
         // Worker counts come from Settings (AppPreferences); clamp fail-closed.
+        // SMB: each put reads the cleartext from the share before encrypt+PUT.
+        // Default medium=32 turns ~25 MB RAWs into dozens of concurrent SMB
+        // reads, thrashing the mount while MinIO idles (~low MB/s on a fat uplink).
+        // Also applies to a plain local folder that lives on a network mount
+        // (e.g. /Volumes/Share added as a folder): statfs smbfs/nfs/afpfs/webdav.
         let syncPrefs = AppPreferences.load()
-        let smallWorkers = syncPrefs.clampedSmallPutConcurrency
-        let mediumWorkers = syncPrefs.clampedMediumPutConcurrency
-        let largeWorkers = syncPrefs.clampedLargePutConcurrency
-        let workerCount = smallWorkers + mediumWorkers + largeWorkers
+        let isNetworkSource = isSMB || NetworkFilesystem.isOnNetworkFilesystem(path: localRoot.path)
+        let workers = syncPrefs.effectivePutWorkers(isNetworkSource: isNetworkSource)
+        let smallWorkers = workers.small
+        let mediumWorkers = workers.medium
+        let largeWorkers = workers.large
+        let workerCount = workers.total
         Self.syncLog.info(
-            "put workers small=\(smallWorkers) medium=\(mediumWorkers) large=\(largeWorkers)"
+            "put workers small=\(smallWorkers) medium=\(mediumWorkers) large=\(largeWorkers) smb=\(isSMB) network=\(isNetworkSource) capped=\(workers.isCapped)"
         )
+        let workersLabel = workers.isCapped
+            ? "Put workers \(workers.summary) (network source cap)"
+            : ""
+        await MainActor.run { self.putWorkersLabel = workersLabel }
 
-        final class StateBox: @unchecked Sendable {
-            let lock = NSLock()
-            var files: [String: BackupFileFingerprint]
-            /// Puts since last persist (skip path has its own counter).
-            var putsSinceSave = 0
-            init(_ state: BackupSyncState) { self.files = state.files }
-            func snapshot() -> BackupSyncState {
-                lock.lock(); defer { lock.unlock() }
-                return BackupSyncState(files: files)
-            }
-            func set(_ key: String, _ fp: BackupFileFingerprint) {
-                lock.lock(); files[key] = fp; lock.unlock()
-            }
-            func get(_ key: String) -> BackupFileFingerprint? {
-                lock.lock(); defer { lock.unlock() }
-                return files[key]
-            }
-            func save() { snapshot().save() }
-            /// Persist after successful puts so a crash mid-drain does not
-            /// re-upload everything already committed. Returns true when a
-            /// save should run (caller saves outside the lock).
-            func notePutCommittedForPersist(every: Int = 64) -> Bool {
-                lock.lock()
-                putsSinceSave += 1
-                let should = putsSinceSave >= every
-                if should { putsSinceSave = 0 }
-                lock.unlock()
-                return should
-            }
-        }
-        let box = StateBox(syncState)
-        let bootstrapRemoteSkip = syncState.files.isEmpty
+        // Fingerprint index: set/get under a short lock; JSON encode + atomic write
+        // run off-lock on a background queue (coalesced). Forced saves are synchronous.
+        let box = BackupFingerprintStore(syncState)
 
         final class UploadCounter: @unchecked Sendable {
             let lock = NSLock()
@@ -627,29 +735,37 @@ final class BackupSyncEngine: ObservableObject {
                 self.filesDone = self.filesSkipped + self.filesUploaded
                 self.bytesDone += batch.bytes
                 if let p = batch.path { self.currentPath = p }
-                if self.walkFinished {
-                    self.phase = .uploading
-                }
-                self.notePutCommitted(bytes: batch.bytes)
+                self.refreshJobBandwidth()
+                self.publishProgress()
             }
+        }
+
+        // The scan stores only the relative path; rebuild the local URL per put.
+        let rootPath = localRoot.path
+        func localURL(for job: PendingUpload) -> URL {
+            URL(fileURLWithPath: rootPath + "/" + job.relativePath, isDirectory: false)
         }
 
         func putOne(_ job: PendingUpload) async throws {
             try Task.checkCancellation()
             do {
-                let parentId = try await dirCache.resolve(job.parentRel)
+                // Vault dir resolve (dir.c9r) happens here, in the upload phase only.
+                let parentId = try await dirCache.resolve(job.parentRelativePath)
+                let fileURL = localURL(for: job)
                 // Start the put without waiting for full-file bandwidth tokens (bucket
                 // holds only ~1s of rate). Charge after so large files proceed and
                 // TransferMetrics.inFlight reflects live createOrOverwrite work.
                 _ = try await session.createOrOverwriteFile(
                     parentDirId: parentId,
-                    cleartextName: job.fileURL.lastPathComponent,
-                    contentsURL: job.fileURL
+                    cleartextName: fileURL.lastPathComponent,
+                    contentsURL: fileURL,
+                    diagnosticPath: job.relativePath,
+                    diagnosticSourceID: sourceID,
+                    diagnosticRunID: transferRunID
                 )
                 // Pace Sync puts only (Finder File Provider uses a different path).
-                if let limiter = bandwidthLimiter {
-                    await limiter.acquire(job.size)
-                }
+                // No-op when unlimited; rate can change mid-Sync via Settings save.
+                await bandwidthLimiter.acquire(job.size)
                 let key = BackupSyncState.key(
                     vaultFolder: vaultFolder,
                     relativePath: job.relativePath
@@ -661,7 +777,7 @@ final class BackupSyncEngine: ObservableObject {
                 box.set(key, fp)
                 counter.add(fileBytes: job.size)
                 if box.notePutCommittedForPersist() {
-                    box.save()
+                    try box.save()
                 }
                 if let batch = uiBatcher.note(path: job.relativePath, bytes: job.size) {
                     await applyUIBatch(batch)
@@ -675,7 +791,7 @@ final class BackupSyncEngine: ObservableObject {
                 if Self.isIsolatablePutTransportFailure(error) {
                     let detail = error.localizedDescription
                     Self.syncLog.error(
-                        "put isolated transport failure path=\(job.relativePath, privacy: .public) err=\(detail, privacy: .public)"
+                        "put isolated transport failure path=\(job.relativePath, privacy: .private(mask: .hash)) err=\(detail, privacy: .private(mask: .hash))"
                     )
                     putFailures.note(path: job.relativePath, detail: detail)
                     return
@@ -686,16 +802,17 @@ final class BackupSyncEngine: ObservableObject {
             }
         }
 
-        /// Single AsyncStream consumer + bounded TaskGroup. Spawning N
-        /// `for await` on one stream does not fan out (single-consumer API).
+        /// One tier: bounded TaskGroup over that tier's slice of the frozen plan
+        /// (limit = Settings workers for the tier). Called only after the scan.
         func drainTier(
-            stream: AsyncStream<PendingUpload>,
+            jobs: [PendingUpload],
             limit: Int,
             label: String
         ) async throws {
+            guard !jobs.isEmpty else { return }
             try await withThrowingTaskGroup(of: Void.self) { group in
                 var inFlight = 0
-                for await job in stream {
+                for job in jobs {
                     try Task.checkCancellation()
                     if inFlight >= limit {
                         try await group.next()
@@ -708,23 +825,31 @@ final class BackupSyncEngine: ObservableObject {
                 }
                 try await group.waitForAll()
             }
-            Self.syncLog.info("drainTier done tier=\(label) limit=\(limit)")
+            Self.syncLog.info("drainTier done tier=\(label) limit=\(limit) jobs=\(jobs.count)")
         }
 
-        async let uploadResult: Count = {
+        /// Upload phase. Precondition: `plan.isFinished` — the scan completed and the
+        /// source was still reachable. Never runs concurrently with the enumerator.
+        func uploadPlanned(_ plan: BackupScanPlan) async throws -> Count {
+            precondition(plan.isFinished, "upload phase started before the scan finished")
+            Self.syncLog.info(
+                "upload phase start toUploadFiles=\(plan.toUpload.files) toUploadBytes=\(plan.toUpload.bytes) small=\(plan.small.count)/\(smallWorkers) medium=\(plan.medium.count)/\(mediumWorkers) large=\(plan.large.count)/\(largeWorkers) workers=\(workerCount)"
+            )
+            await MainActor.run {
+                self.uploadRateMeter.reset()
+                _ = self.uploadRateMeter.observe(cumulativeBytes: self.bytesUploaded)
+                self.uploadBytesPerSecond = 0
+            }
             try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask {
-                    try await drainTier(stream: smallStream, limit: smallWorkers, label: "small")
+                    try await drainTier(jobs: plan.small, limit: smallWorkers, label: "small")
                 }
                 group.addTask {
-                    try await drainTier(stream: mediumStream, limit: mediumWorkers, label: "medium")
+                    try await drainTier(jobs: plan.medium, limit: mediumWorkers, label: "medium")
                 }
                 group.addTask {
-                    try await drainTier(stream: largeStream, limit: largeWorkers, label: "large")
+                    try await drainTier(jobs: plan.large, limit: largeWorkers, label: "large")
                 }
-                Self.syncLog.info(
-                    "uploadPending tier drainers start small=\(smallWorkers) medium=\(mediumWorkers) large=\(largeWorkers) total=\(workerCount)"
-                )
                 try await group.waitForAll()
             }
             if let batch = uiBatcher.flush() {
@@ -733,36 +858,54 @@ final class BackupSyncEngine: ObservableObject {
             let snap = counter.snapshot()
             let failures = putFailures.snapshot()
             Self.syncLog.info(
-                "uploadPending done files=\(snap.files) bytes=\(snap.bytes) failedPuts=\(failures.count)"
+                "upload phase done files=\(snap.files) bytes=\(snap.bytes) failedPuts=\(failures.count)"
             )
             if failures.count > 0 {
                 throw SyncError.putFailures(count: failures.count, detail: failures.lastDetail)
             }
             return snap
-        }()
+        }
 
-        // Single local walk: disk only. Unchanged → skip. New/changed → enqueue
-        // without waiting for MinIO (dir resolve happens in put workers).
-        var sinceVolumeCheck = 0
-        // Cache root path once — avoid per-file standardizedFileURL (SMB-expensive).
-        let rootPath = localRoot.path
+        // ---- Phase 1: scan -------------------------------------------------------
+        // Local enumeration only: prefetched size/mtime + fingerprint index.
+        // Never LIST the vault, resolve dir.c9r, save the index, start a put, or
+        // wait on anything network-bound on this thread. Unchanged → skip (not
+        // retained). New or changed → compact record in `plan`.
+        // `resourceValues` reads the cache filled by `includingPropertiesForKeys`
+        // (same keys as the fast walk). Do not allocate that set per entry, and no
+        // per-file standardizedFileURL (SMB-expensive).
+        let prefetchedKeys = Set(keys)
         for case let fileURL as URL in enumerator {
             try Task.checkCancellation()
-            sinceVolumeCheck += 1
-            if sinceVolumeCheck >= 200 {
-                sinceVolumeCheck = 0
-                try assertSourceStillPresent(path: localRoot.path, isSMB: isSMB)
+            if reachabilityGate.shouldProbe() {
+                try assertSourceStillPresent(
+                    path: localRoot.path,
+                    isSMB: isSMB,
+                    expectedSMBURL: expectedSMBURL
+                )
             }
             let values: URLResourceValues
             do {
-                values = try fileURL.resourceValues(forKeys: Set(keys))
+                values = try fileURL.resourceValues(forKeys: prefetchedKeys)
             } catch {
-                try assertSourceStillPresent(path: localRoot.path, isSMB: isSMB)
+                try assertSourceStillPresent(
+                    path: localRoot.path,
+                    isSMB: isSMB,
+                    expectedSMBURL: expectedSMBURL
+                )
                 throw SyncError.volumeLost(localRoot.path)
             }
             if values.isSymbolicLink == true { continue }
             if values.isDirectory == true {
-                if excludes.shouldSkipDirectory(named: fileURL.lastPathComponent) {
+                let dirName = fileURL.lastPathComponent
+                let dirHidden = dirName.hasPrefix(".") || values.isHidden == true
+                // Names the vault refuses (control characters such as Finder's
+                // "Icon\r") are skipped, never uploaded.
+                let dirExcluded = excludes.shouldSkipDirectory(named: dirName)
+                    || !VaultName.isValid(dirName)
+                // Backup: skip excluded/hidden trees (no prune allow-set).
+                // Sync: keep walking so nested files are recorded as present (not uploaded).
+                if (dirHidden || dirExcluded) && !rememberLocalPaths {
                     enumerator.skipDescendants()
                 }
                 continue
@@ -770,98 +913,134 @@ final class BackupSyncEngine: ObservableObject {
             guard values.isRegularFile == true else { continue }
 
             let name = fileURL.lastPathComponent
-            if excludes.shouldSkipFile(named: name) { continue }
-            let rel = relativePath(fileURL, underRootPath: rootPath)
-            if excludes.shouldSkipRelativePath(rel) { continue }
-
-            localFiles.insert(rel)
+            let rel: String
+            do {
+                rel = try BackupRelativePath.make(filePath: fileURL.path, rootPath: rootPath)
+            } catch {
+                throw SyncError.pathOutsideSource(fileURL.path)
+            }
+            let isHidden = name.hasPrefix(".") || values.isHidden == true
+            let isExcluded = excludes.shouldSkipFile(named: name)
+                || excludes.shouldSkipRelativePath(rel)
+                || rel.split(separator: "/").contains { !VaultName.isValid(String($0)) }
+            let disposition = BackupSyncPresentSetPolicy.disposition(
+                isHidden: isHidden,
+                isExcluded: isExcluded
+            )
+            if BackupSyncPresentSetPolicy.retainInPruneAllowSet(
+                isSyncMode: rememberLocalPaths,
+                pathPresentOnDisk: true
+            ) {
+                localFiles.insert(rel)
+            }
+            // Excluded / hidden: present for prune, never uploaded.
+            guard disposition == .presentUploadEligible else { continue }
 
             let size = Int64(values.fileSize ?? 0)
             let mtime = values.contentModificationDate ?? Date.distantPast
             let stateKey = BackupSyncState.key(vaultFolder: vaultFolderName, relativePath: rel)
-            let fingerprint = BackupFileFingerprint(size: size, contentModification: mtime)
 
             walkUI.noteDiscovered(bytes: size)
             walkUI.notePath(rel)
 
-            if box.get(stateKey)?.matches(size: size, contentModification: mtime) == true {
-                skipped.files += 1
-                skipped.bytes += size
-                sinceSave += 1
-                walkUI.noteSkipped(bytes: size)
-                if sinceSave >= 500 {
-                    box.save()
-                    sinceSave = 0
-                }
-                continue
-            }
-
-            // Bootstrap LIST only when the local index is empty (first sync).
-            // Needs a dirId — resolve here only on cold index (rare after first run).
-            if box.get(stateKey) == nil, bootstrapRemoteSkip {
-                let parentRel = (rel as NSString).deletingLastPathComponent
-                let parentKey = parentRel == "." ? "" : parentRel
-                let parentId = try await dirCache.resolve(parentKey)
-                let remoteNames = try await cachedFileNames(parentId)
-                if remoteNames.contains(name) {
-                    box.set(stateKey, fingerprint)
-                    skipped.files += 1
-                    skipped.bytes += size
-                    sinceSave += 1
-                    walkUI.noteSkipped(bytes: size)
-                    if sinceSave >= 500 {
-                        box.save()
-                        sinceSave = 0
-                    }
-                    continue
-                }
-            }
-
-            let parentRelRaw = (rel as NSString).deletingLastPathComponent
-            let parentRel = parentRelRaw == "." ? "" : parentRelRaw
-            let job = PendingUpload(
-                parentRel: parentRel,
-                fileURL: fileURL,
+            // Pure decision + compact record. Skip does not probe, list, or save.
+            switch plan.record(
                 relativePath: rel,
                 size: size,
-                contentModification: mtime
-            )
-            if size >= largeThreshold {
-                largeCont.yield(job)
-            } else if size >= mediumThreshold {
-                mediumCont.yield(job)
-            } else {
-                smallCont.yield(job)
+                contentModification: mtime,
+                indexed: box.get(stateKey)
+            ) {
+            case .skipUnchanged:
+                walkUI.noteSkipped(bytes: size)
+            case .enqueueUpload:
+                walkUI.noteQueued(bytes: size)
             }
-            walkUI.noteQueued()
         }
+        plan.finish()
 
-        largeCont.finish()
-        mediumCont.finish()
-        smallCont.finish()
         walkPublishTask.cancel()
         if let snap = walkUI.take() {
             await applyWalkSnapshot(snap)
         }
-        box.save()
-        try assertSourceStillPresent(path: localRoot.path, isSMB: isSMB)
+        // Mandatory post-scan probe (not gated) — never treat a disconnected share
+        // as an empty-tree success before uploads start or Sync prune runs.
+        try assertSourceStillPresent(
+            path: localRoot.path,
+            isSMB: isSMB,
+            expectedSMBURL: expectedSMBURL
+        )
+        let enumSnap = enumerationErrors.snapshot()
+        if enumSnap.count > 0 {
+            let detail = enumSnap.first.map { $0.localizedDescription } ?? "unknown"
+            Self.syncLog.error(
+                "scan aborted errors=\(enumSnap.count) detail=\(detail, privacy: .private(mask: .hash))"
+            )
+            // Failed scan: no uploads, no prune.
+            throw SyncError.enumerationFailed(localRoot.path)
+        }
+        scanCompleted = true
+        let skipped = Count(files: plan.skipped.files, bytes: plan.skipped.bytes)
+        let toUpload = plan.toUpload
+        Self.syncLog.info(
+            "scan done discovered=\(plan.discovered.files) skipped=\(skipped.files) toUploadFiles=\(toUpload.files) toUploadBytes=\(toUpload.bytes) localFilesRetained=\(localFiles.count)"
+        )
+        // Scan complete: the UI now shows the exact files/bytes still to transfer
+        // before the first put starts.
         await MainActor.run {
             self.walkFinished = true
             self.phase = .uploading
-            self.currentPath = "Uploading remaining files to vault…"
+            self.currentPath = toUpload.files == 0
+                ? "Scan complete — nothing to upload."
+                : "Scan complete — \(toUpload.files.formatted()) files, \(TransferSnapshot.formatBytes(toUpload.bytes)) to upload…"
+            self.publishProgress()
         }
 
-        let uploaded = try await uploadResult
-        try assertSourceStillPresent(path: localRoot.path, isSMB: isSMB)
+        // ---- Phase 2: upload -----------------------------------------------------
+        let uploaded: Count
+        do {
+            uploaded = try await uploadPlanned(plan)
+            try box.save(force: true)
+        } catch let primary {
+            // A cancellation or put failure still gets one synchronous durability
+            // attempt. If that save also fails, surface BOTH (combined error) so
+            // index corruption is never silently dropped behind the upload error.
+            var saveFailure: Error?
+            do {
+                try box.save(force: true)
+            } catch {
+                saveFailure = error
+                Self.syncLog.error(
+                    "backup index durability save failed after sync error save=\(error.localizedDescription, privacy: .private(mask: .hash))"
+                )
+            }
+            throw BackupPostFailureSavePolicy.errorToThrow(
+                primary: primary,
+                saveFailure: saveFailure
+            )
+        }
+        try assertSourceStillPresent(
+            path: localRoot.path,
+            isSMB: isSMB,
+            expectedSMBURL: expectedSMBURL
+        )
         syncState = box.snapshot()
 
         if transferMode == .sync {
+            guard BackupPruneIndex.shouldPrune(scanCompleted: scanCompleted) else {
+                throw SyncError.enumerationFailed(localRoot.path)
+            }
+            // Mandatory pre-prune probe — fail closed before deleting vault orphans.
+            try assertSourceStillPresent(
+                path: localRoot.path,
+                isSMB: isSMB,
+                expectedSMBURL: expectedSMBURL
+            )
             await MainActor.run {
                 self.phase = .pruning
                 self.currentPath = "Comparing vault Backups/\(vaultFolderName)/ to local tree…"
             }
             Self.syncLog.info(
-                "sync orphan prune start vaultFolder=\(vaultFolderName, privacy: .public) localFiles=\(localFiles.count)"
+                "sync orphan prune start vaultFolder=\(vaultFolderName, privacy: .private(mask: .hash)) localFiles=\(localFiles.count)"
             )
             let deleted = try await deleteVaultOrphans(
                 session: session,
@@ -870,23 +1049,24 @@ final class BackupSyncEngine: ObservableObject {
                 vaultFolderName: vaultFolderName,
                 syncState: &syncState
             )
-            syncState.save()
+            try syncState.save()
             await MainActor.run {
                 self.filesDeleted += deleted
+                self.publishProgress()
             }
             Self.syncLog.info(
-                "sync orphan prune done vaultFolder=\(vaultFolderName, privacy: .public) deleted=\(deleted)"
+                "sync orphan prune done vaultFolder=\(vaultFolderName, privacy: .private(mask: .hash)) deleted=\(deleted)"
             )
-            try assertSourceStillPresent(path: localRoot.path, isSMB: isSMB)
         } else {
-            syncState.save()
+            try syncState.save()
         }
 
         return Count(files: skipped.files + uploaded.files, bytes: skipped.bytes + uploaded.bytes)
     }
 
     /// Sync mode only: delete remote ciphertext under this source’s vault folder that
-    /// has no matching eligible local file. Never touches the local source tree.
+    /// has no matching local path present on disk (including excluded/hidden locals).
+    /// Never touches the local source tree.
     /// Fail-closed: ObjectStore/`VaultSession` delete errors abort the run.
     nonisolated private func deleteVaultOrphans(
         session: VaultSession,
@@ -895,28 +1075,23 @@ final class BackupSyncEngine: ObservableObject {
         vaultFolderName: String,
         syncState: inout BackupSyncState
     ) async throws -> Int {
-        func hasLocalUnder(_ relDir: String) -> Bool {
-            // Source vault root always stays; only prune children.
-            if relDir.isEmpty { return true }
-            let prefix = relDir + "/"
-            for path in localFiles where path == relDir || path.hasPrefix(prefix) {
+        let pruneIndex = BackupPruneIndex(localFiles: localFiles)
+        var deletedFiles = Set<String>()
+        var deletedDirectories = Set<String>()
+
+        final class PathPublishGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var lastPublish = Date.distantPast
+
+            func shouldPublish(now: Date = Date()) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard now.timeIntervalSince(lastPublish) >= 0.1 else { return false }
+                lastPublish = now
                 return true
             }
-            return false
         }
-
-        func removeStateKeys(underRel rel: String, isDirectory: Bool) {
-            let base = BackupSyncState.key(vaultFolder: vaultFolderName, relativePath: rel)
-            if isDirectory {
-                let prefix = base + "/"
-                let victims = syncState.files.keys.filter { $0 == base || $0.hasPrefix(prefix) }
-                for key in victims {
-                    syncState.files.removeValue(forKey: key)
-                }
-            } else {
-                syncState.files.removeValue(forKey: base)
-            }
-        }
+        let pathPublishGate = PathPublishGate()
 
         func prune(dirId: String, relPrefix: String) async throws -> Int {
             try Task.checkCancellation()
@@ -927,23 +1102,25 @@ final class BackupSyncEngine: ObservableObject {
                 let childRel = relPrefix.isEmpty
                     ? child.cleartextName
                     : relPrefix + "/" + child.cleartextName
-                await MainActor.run {
-                    self.currentPath = childRel
+                if pathPublishGate.shouldPublish() {
+                    await MainActor.run {
+                        self.currentPath = childRel
+                    }
                 }
                 switch child.kind {
                 case .file, .symlink:
-                    if !localFiles.contains(childRel) {
+                    if !pruneIndex.containsFile(childRel) {
                         // Remote ObjectStore ciphertext delete only — never local source.
                         try await session.deleteFile(node: child)
-                        removeStateKeys(underRel: childRel, isDirectory: false)
+                        deletedFiles.insert(childRel)
                         deleted += 1
                     }
                 case .directory:
                     guard let childDirId = child.dirId else { continue }
-                    if !hasLocalUnder(childRel) {
+                    if !pruneIndex.hasLocalUnder(childRel) {
                         // Entire subtree is vault-only under this source folder.
                         try await session.deleteDirectory(node: child, recursive: true)
-                        removeStateKeys(underRel: childRel, isDirectory: true)
+                        deletedDirectories.insert(childRel)
                         deleted += 1
                     } else {
                         deleted += try await prune(dirId: childDirId, relPrefix: childRel)
@@ -953,46 +1130,37 @@ final class BackupSyncEngine: ObservableObject {
             return deleted
         }
 
-        return try await prune(dirId: rootDirId, relPrefix: "")
+        let deleted = try await prune(dirId: rootDirId, relPrefix: "")
+        let victims = BackupPruneStateRemoval.keysToRemove(
+            from: syncState.files.keys,
+            vaultFolderName: vaultFolderName,
+            deletedFiles: deletedFiles,
+            deletedDirectories: deletedDirectories
+        )
+        for key in victims {
+            syncState.files.removeValue(forKey: key)
+        }
+        return deleted
     }
 
-    /// Update job BW from cleartext bytes just committed via remote put (not skips).
-    private func notePutCommitted(bytes: Int64) {
-        let now = Date()
-        if putRateWindowStartedAt == nil {
-            putRateWindowStartedAt = now
-            putRateWindowBytes = 0
+    /// Job BW from a sliding wall-clock window over cleartext `bytesUploaded`.
+    /// Completion-driven UI batches must not divide a large byte dump by a short
+    /// inter-flush gap (that invented multi-Gbps after a mid-Sync cap removal).
+    private func refreshJobBandwidth(now: Date = Date()) {
+        if let rate = uploadRateMeter.observe(cumulativeBytes: bytesUploaded, at: now) {
+            uploadBytesPerSecond = rate
         }
-        putRateWindowBytes += max(0, bytes)
-        if let started = putRateWindowStartedAt {
-            let dt = now.timeIntervalSince(started)
-            if dt >= 0.35, putRateWindowBytes > 0 {
-                let rate = Double(putRateWindowBytes) / max(dt, 0.001)
-                uploadBytesPerSecond = uploadBytesPerSecond == 0
-                    ? rate
-                    : (uploadBytesPerSecond * 0.7 + rate * 0.3)
-                putRateWindowStartedAt = now
-                putRateWindowBytes = 0
-            }
-        }
-    }
-
-    /// Relative path under `rootPath` without per-file `standardizedFileURL`
-    /// (that call is disproportionately expensive on SMB volumes).
-    nonisolated private func relativePath(_ url: URL, underRootPath rootPath: String) -> String {
-        let path = url.path
-        if path.hasPrefix(rootPath) {
-            var rel = String(path.dropFirst(rootPath.count))
-            if rel.hasPrefix("/") { rel.removeFirst() }
-            return rel
-        }
-        return url.lastPathComponent
     }
 
     enum SyncError: LocalizedError {
         case missingSource(String)
         case missingParent(String)
         case volumeLost(String)
+        /// Enumerator reported I/O errors (e.g. SMB disconnect). Tree may be partial —
+        /// abort before Sync prune can treat unseen locals as vault orphans.
+        case enumerationFailed(String)
+        /// File URL is not under the source root — fail closed (no lastPathComponent fallback).
+        case pathOutsideSource(String)
         /// One or more file puts failed after S3 retries; siblings were not cancelled.
         case putFailures(count: Int, detail: String?)
         var errorDescription: String? {
@@ -1003,6 +1171,10 @@ final class BackupSyncEngine: ObservableObject {
                 return "Parent folder not registered for \(p)"
             case .volumeLost(let p):
                 return "Backup source volume disappeared during Sync: \(p). Sync stopped fail-closed (no wipe / no silent empty-tree success)."
+            case .enumerationFailed(let p):
+                return "Could not finish reading backup source \(p). Sync stopped fail-closed (incomplete tree — nothing pruned)."
+            case .pathOutsideSource(let p):
+                return "Backup scan found a path outside the source root: \(p). Sync stopped fail-closed."
             case .putFailures(let count, let detail):
                 let suffix = detail.map { " Last: \($0)" } ?? ""
                 return "\(count) file(s) failed to upload after retries (network). Other files completed; retry Sync for the rest.\(suffix)"
@@ -1052,9 +1224,17 @@ final class BackupSyncEngine: ObservableObject {
     }
 
     /// Fail-closed: SMB / network volumes must stay mounted for the whole Sync.
-    nonisolated private func assertSourceStillPresent(path: String, isSMB: Bool) throws {
+    nonisolated private func assertSourceStillPresent(
+        path: String,
+        isSMB: Bool,
+        expectedSMBURL: String?
+    ) throws {
         do {
-            try SMBBackupMount.assertSourceReachable(path: path, isSMB: isSMB)
+            try SMBBackupMount.assertSourceReachable(
+                path: path,
+                isSMB: isSMB,
+                expectedSMBURL: expectedSMBURL
+            )
         } catch {
             throw SyncError.volumeLost(path)
         }

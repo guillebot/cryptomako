@@ -96,17 +96,32 @@ public sealed class FileSecretStore : ISecretStore
     {
         var dir = Path.GetDirectoryName(_path);
         if (!string.IsNullOrEmpty(dir))
-            Directory.CreateDirectory(dir);
-        var json = JsonSerializer.Serialize(map, new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(_path, json);
-        try
         {
-            if (!OperatingSystem.IsWindows())
-                File.SetUnixFileMode(_path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            if (OperatingSystem.IsWindows())
+                Directory.CreateDirectory(dir);
+            else
+                Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
-        catch
+        var json = JsonSerializer.Serialize(map, new JsonSerializerOptions { WriteIndented = true });
+        // Owner-only from the first byte: never write secrets into a file that is
+        // briefly readable by others and chmod it afterwards.
+        var options = new FileStreamOptions
         {
-            // Best-effort permissions.
+            Mode = FileMode.Create,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+        };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        if (!OperatingSystem.IsWindows() && File.Exists(_path))
+        {
+            // UnixCreateMode only applies to new files: tighten an existing one first.
+            File.SetUnixFileMode(_path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        using (var stream = new FileStream(_path, options))
+        using (var writer = new StreamWriter(stream))
+        {
+            writer.Write(json);
         }
     }
 }

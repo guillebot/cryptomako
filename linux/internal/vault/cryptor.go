@@ -68,12 +68,18 @@ func (c *Cryptor) DecryptFileName(cipherBare, dirID string) (string, error) {
 	if !utf8.Valid(clear) {
 		return "", errCorrupt
 	}
+	if err := ValidateName(string(clear)); err != nil {
+		return "", err
+	}
 	return string(clear), nil
 }
 
 // EncryptFileName returns ciphertextBare + ".c9r" (NFC-normalized cleartext).
 func (c *Cryptor) EncryptFileName(clearName, dirID string) (string, error) {
 	nfc := norm.NFC.String(clearName)
+	if err := ValidateName(nfc); err != nil {
+		return "", err
+	}
 	enc, err := siv.Encrypt(nil, c.mk.SivKey(), []byte(nfc), [][]byte{[]byte(dirID)})
 	if err != nil {
 		return "", errCorrupt
