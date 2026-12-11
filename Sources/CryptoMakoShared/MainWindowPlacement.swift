@@ -109,3 +109,14 @@ public enum MainWindowFrame {
         )
     }
 }
+
+/// When the main window keeps its SwiftUI content mounted.
+public enum MainWindowContentPolicy {
+    /// The content tree is swapped for a placeholder while the window is hidden or
+    /// fully covered (no SwiftUI work during Sync), but never while a sheet is
+    /// attached: tearing the tree down dismissed Add Vault / Edit Connection and lost
+    /// the typed input whenever another app covered the window (fixed in 1.2.1).
+    public static func keepsContent(isVisible: Bool, occludedVisible: Bool, hasSheet: Bool) -> Bool {
+        hasSheet || (isVisible && occludedVisible)
+    }
+}
