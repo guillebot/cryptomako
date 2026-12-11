@@ -49,6 +49,7 @@ public sealed class BackupSyncEngine
         string? syncStatePath = null,
         IProgress<string>? progress = null,
         IProgress<BackupSyncProgressUpdate>? syncProgress = null,
+        bool isSMB = false,
         CancellationToken ct = default,
         UploadBandwidthLimiter? bandwidthLimiter = null)
     {
@@ -60,9 +61,21 @@ public sealed class BackupSyncEngine
             ? new BackupSyncState()
             : BackupSyncState.LoadFromFile(syncStatePath);
 
-        localRoot = Path.GetFullPath(localRoot);
+        // Preserve UNC roots (do not GetFullPath-mangle \\server\share).
+        if (!(localRoot.StartsWith(@"\\", StringComparison.Ordinal) || localRoot.StartsWith("//", StringComparison.Ordinal)))
+            localRoot = Path.GetFullPath(localRoot);
+        try
+        {
+            SMBBackupMount.AssertSourceReachable(localRoot, isSMB);
+        }
+        catch (SMBBackupMount.MountException ex)
+        {
+            throw new InvalidOperationException(ex.Message, ex);
+        }
         if (!Directory.Exists(localRoot))
-            throw new DirectoryNotFoundException(localRoot);
+            throw new InvalidOperationException(
+                "Source folder missing: " + localRoot +
+                ". Sync stopped fail-closed (not treated as an empty tree).");
 
         vaultFolderName = vaultFolderName.Trim().Trim('/');
         if (string.IsNullOrEmpty(vaultFolderName))
@@ -228,7 +241,7 @@ public sealed class BackupSyncEngine
         });
         // Offload the sync walk so Progress<T> callbacks can marshal to the UI thread.
         var (jobs, skipped, skippedBytes, localFiles) = await Task.Run(
-            () => CollectJobs(localRoot, excludes, syncState, vaultFolderName, isSyncMode, syncProgress, ct),
+            () => CollectJobs(localRoot, excludes, syncState, vaultFolderName, isSyncMode, syncProgress, isSMB, ct),
             ct).ConfigureAwait(false);
         filesTotal = jobs.Count;
         bytesTotal = jobs.Sum(j => j.Size);
@@ -448,6 +461,7 @@ public sealed class BackupSyncEngine
         string vaultFolderName,
         bool isSyncMode,
         IProgress<BackupSyncProgressUpdate>? syncProgress = null,
+        bool isSMB = false,
         CancellationToken ct = default)
     {
         var jobs = new List<PendingUpload>();
@@ -458,9 +472,21 @@ public sealed class BackupSyncEngine
         long scannedBytes = 0;
         var presentRegularFiles = 0;
         var sinceUi = 0;
+        var sinceVolumeCheck = 0;
         var lastUi = System.Diagnostics.Stopwatch.StartNew();
-        var rootFull = Path.GetFullPath(localRoot)
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var rootFull = (
+                localRoot.StartsWith(@"\\", StringComparison.Ordinal) || localRoot.StartsWith("//", StringComparison.Ordinal)
+                    ? localRoot
+                    : Path.GetFullPath(localRoot)
+            ).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        try
+        {
+            SMBBackupMount.AssertSourceReachable(localRoot, isSMB);
+        }
+        catch (SMBBackupMount.MountException ex)
+        {
+            throw new InvalidOperationException(ex.Message, ex);
+        }
         // IgnoreInaccessible + skip ReparsePoint: home-folder junctions must not abort
         // the walk. Sync mode includes Hidden so present excluded/hidden files are
         // retained for orphan prune (not uploaded). Backup skips Hidden at enum time.
@@ -474,9 +500,30 @@ public sealed class BackupSyncEngine
             AttributesToSkip = attrsToSkip,
             ReturnSpecialDirectories = false,
         };
-        foreach (var path in Directory.EnumerateFiles(localRoot, "*", enumOpts))
+        IEnumerable<string> entries;
+        try
+        {
+            entries = Directory.EnumerateFiles(localRoot, "*", enumOpts);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DirectoryNotFoundException)
+        {
+            if (isSMB || SMBBackupMount.LooksLikeNetworkPath(localRoot))
+                throw new InvalidOperationException(SMBBackupMount.VolumeLostMessage(localRoot), ex);
+            throw;
+        }
+        foreach (var path in entries)
         {
             ct.ThrowIfCancellationRequested();
+            sinceVolumeCheck++;
+            if (sinceVolumeCheck >= 200)
+            {
+                sinceVolumeCheck = 0;
+                try { SMBBackupMount.AssertSourceReachable(localRoot, isSMB); }
+                catch (SMBBackupMount.MountException ex)
+                {
+                    throw new InvalidOperationException(ex.Message, ex);
+                }
+            }
             string rel;
             try
             {
@@ -487,6 +534,15 @@ public sealed class BackupSyncEngine
                 // Fail closed: a path outside the source root aborts the scan
                 // (no lastPathComponent fallback) so prune keys stay honest.
                 throw;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                try { SMBBackupMount.AssertSourceReachable(localRoot, isSMB); }
+                catch (SMBBackupMount.MountException mex)
+                {
+                    throw new InvalidOperationException(mex.Message, mex);
+                }
+                throw new InvalidOperationException(SMBBackupMount.VolumeLostMessage(localRoot), ex);
             }
 
             FileInfo info;
