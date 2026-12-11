@@ -7,7 +7,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/guillebot/cryptomako/linux/internal/config"
 	"github.com/guillebot/cryptomako/linux/internal/fusefs"
 	"github.com/guillebot/cryptomako/linux/internal/vault"
 	"github.com/spf13/cobra"
@@ -34,17 +33,7 @@ Requires Linux with /dev/fuse (libfuse userspace). Ctrl-C unmounts.`,
 		if flagMountPoint == "" {
 			return fmt.Errorf("missing --mountpoint")
 		}
-		cfg, err := config.Resolve(config.Request{
-			LocalPath:    flagLocal,
-			ConfigPath:   flagConfig,
-			Endpoint:     flagEndpoint,
-			Region:       flagRegion,
-			Bucket:       flagBucket,
-			Prefix:       flagPrefix,
-			AccessKey:    flagAccessKey,
-			PasswordEnv:  flagPasswordEnv,
-			SecretKeyEnv: flagSecretKeyEnv,
-		})
+		cfg, err := resolveConnection()
 		if err != nil {
 			return err
 		}

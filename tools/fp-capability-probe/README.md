@@ -28,3 +28,12 @@ log show --last 5m --predicate 'subsystem == "net.gschimmel.cryptomako.probe"'
 fileproviderctl evaluate ~/Library/CloudStorage/CMProbe-CMProbe/dir/a.txt   # expect +64 / 'e'
 $P remove
 ```
+
+## Rename check (real contents)
+
+The extension serves a real backing store (`<group>/fp-probe/store/`, seeded with
+`dir/a.txt`, `dir/b.txt`): Finder creates/edits upload into it and `fetchContents`
+returns the stored bytes. `./rename-check.sh` re-adds the domain with a new
+display name (what CryptoMako's vault rename does) and checks that the folder
+inode, downloaded copies, contents, and a pending upload all survive. Requires
+CMProbe to be enabled once in System Settings › File Providers.

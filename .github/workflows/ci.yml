@@ -112,8 +112,26 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
+      - name: Set up Go (fixture generator)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: linux/go.sum
+
+      # fixtures/vault and fixtures/PASSWORD are gitignored (the passphrase is a
+      # secret on dev machines), so CI builds the same golden tree fresh.
+      - name: Generate golden fixture vault
+        working-directory: linux
+        run: go run ./tools/mkfixture -output ../fixtures/vault -password-file ../fixtures/PASSWORD
+
       - name: Restore, audit, and test
         working-directory: windows
         run: |
           dotnet restore CryptoMako.sln
           dotnet test tests/CryptoMako.Vault.Tests/CryptoMako.Vault.Tests.csproj --configuration Release --no-restore
+
+      # The WinUI Desktop app is otherwise only compiled by the release workflow;
+      # build it on every PR so XAML/code-behind breaks surface before a tag.
+      - name: Build Desktop (x64)
+        working-directory: windows
+        run: dotnet build src/CryptoMako.Desktop/CryptoMako.Desktop.csproj --configuration Release -p:Platform=x64

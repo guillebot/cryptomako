@@ -46,7 +46,8 @@ extension VaultSession {
         let idData = Data(childDirId.utf8)
         let transferToken = TransferMetrics.beginPut(
             name: name + "/",
-            operation: "Create directory"
+            operation: "Create directory",
+            vaultID: metricsVaultID
         )
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
@@ -105,7 +106,8 @@ extension VaultSession {
         let transferToken = TransferMetrics.beginPut(
             name: diagnosticPath ?? name,
             sourceID: diagnosticSourceID,
-            runID: diagnosticRunID
+            runID: diagnosticRunID,
+            vaultID: metricsVaultID
         )
         do {
             // Fast name/dir-id work on the shared cryptor; content encrypt on a private
@@ -174,7 +176,7 @@ extension VaultSession {
         } else {
             try await store.deleteObject(key: node.ciphertextKey)
         }
-        TransferMetrics.recordDeleteSuccess()
+        TransferMetrics.recordDeleteSuccess(vaultID: metricsVaultID)
     }
 
     /// Deletes a directory marker. Refuses if the directory still has children
@@ -240,7 +242,7 @@ extension VaultSession {
             )
         }
         try? await store.deleteObject(key: childPrefix + "dirid.c9r")
-        TransferMetrics.recordDeleteSuccess()
+        TransferMetrics.recordDeleteSuccess(vaultID: metricsVaultID)
         onProgress?()
     }
 

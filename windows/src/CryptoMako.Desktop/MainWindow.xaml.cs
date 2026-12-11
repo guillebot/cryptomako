@@ -167,11 +167,133 @@ public sealed partial class MainWindow : Window
         });
     }
 
+    // ---- vault profiles ------------------------------------------------------
+
+    private void RefreshVaultPicker()
+    {
+        var wasSyncing = _syncingUi;
+        _syncingUi = true;
+        try
+        {
+            VaultPicker.Items.Clear();
+            foreach (var p in _vm.VaultProfiles)
+                VaultPicker.Items.Add(new ComboBoxItem { Content = p.Name, Tag = p.Id });
+            var activeId = _vm.ActiveVault?.Id;
+            VaultPicker.SelectedIndex = _vm.VaultProfiles.ToList().FindIndex(p => p.Id == activeId);
+            VaultPicker.PlaceholderText = _vm.VaultProfiles.Count == 0 ? "Save settings to add vault #1" : "";
+        }
+        finally
+        {
+            _syncingUi = wasSyncing;
+        }
+    }
+
+    private async void OnVaultPickerChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingUi || VaultPicker.SelectedItem is not ComboBoxItem { Tag: string id }) return;
+        try
+        {
+            await _vm.SelectVaultAsync(id);
+            LoadFromVm();
+            UiNote($"Vault: {_vm.ActiveVaultName}");
+        }
+        catch (Exception ex)
+        {
+            UiNote(ex.Message);
+            RefreshVaultPicker();
+        }
+    }
+
+    private async Task<string?> AskTextAsync(string title, string help, string initial, string primary)
+    {
+        var box = new TextBox { Text = initial, PlaceholderText = "letters, numbers, spaces, - _ . ( )", MaxLength = VaultProfilesStore.MaxNameLength };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(new TextBlock { Text = help, TextWrapping = TextWrapping.Wrap, Opacity = 0.8 });
+        panel.Children.Add(box);
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content = panel,
+            PrimaryButtonText = primary,
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Content.XamlRoot,
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary ? box.Text ?? "" : null;
+    }
+
+    private async void OnNewVault(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            PushToVm();
+            var settings = _vm.Settings.Clone();
+            var suggested = VaultProfilesStore.SuggestName(settings, _vm.VaultProfiles.Select(p => p.Name));
+            var name = await AskTextAsync("New vault",
+                "Saves the connection fields as a new vault. Then save its password with \"Save password\" (and its S3 secret key via CRYPTOMAKO_SECRET_KEY or cryptomako cred set secret-key --vault NAME).",
+                suggested, "Add vault");
+            if (name is null) return;
+            var p = _vm.AddVault(name, settings);
+            await _vm.SelectVaultAsync(p.Id);
+            LoadFromVm();
+            UiNote($"Added vault \"{p.Name}\".");
+        }
+        catch (Exception ex)
+        {
+            UiNote(ex.Message);
+        }
+    }
+
+    private async void OnRenameVault(object sender, RoutedEventArgs e)
+    {
+        if (_vm.ActiveVault is not { } active) { UiNote("No vault yet."); return; }
+        try
+        {
+            var name = await AskTextAsync("Rename vault", "1–40 characters, unique ignoring case and spaces.", active.Name, "Rename");
+            if (name is null) return;
+            _vm.RenameVault(active.Id, name);
+            RefreshVaultPicker();
+        }
+        catch (Exception ex)
+        {
+            UiNote(ex.Message);
+        }
+    }
+
+    private async void OnRemoveVault(object sender, RoutedEventArgs e)
+    {
+        if (_vm.ActiveVault is not { } active) { UiNote("No vault yet."); return; }
+        var dialog = new ContentDialog
+        {
+            Title = $"Remove \"{active.Name}\"?",
+            Content = new TextBlock
+            {
+                Text = "CryptoMako forgets this vault and its saved password and secret key. Nothing on the storage is deleted; you can add the vault again later.",
+                TextWrapping = TextWrapping.Wrap,
+            },
+            PrimaryButtonText = "Remove",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = Content.XamlRoot,
+        };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        try
+        {
+            await _vm.RemoveVaultAsync(active.Id);
+            LoadFromVm();
+        }
+        catch (Exception ex)
+        {
+            UiNote(ex.Message);
+        }
+    }
+
     private void LoadFromVm()
     {
         _syncingUi = true;
         try
         {
+            RefreshVaultPicker();
             LocalVaultPathBox.Text = _vm.Settings.LocalVaultPath ?? "";
             EndpointBox.Text = _vm.Settings.Endpoint ?? "";
             RegionBox.Text = _vm.Settings.Region ?? "";

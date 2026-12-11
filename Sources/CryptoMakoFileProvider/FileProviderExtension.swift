@@ -124,7 +124,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             try await session.fetch(node: node, to: destination)
             // Cleartext size on disk — not ciphertext `node.size`.
             let size = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? (node.size ?? 0)
-            TransferMetrics.recordDownload(bytes: size)
+            TransferMetrics.recordDownload(bytes: size, vaultID: session.metricsVaultID)
             // Mirror item(for:): full d:<grandparent>/<parent> — short d:/<parent>
             // desyncs FPFS (parentItemNotYetPropagated → materializationFailed).
             let parentItem = try await Self.fullDirectoryIdentifier(

@@ -56,6 +56,8 @@ actor VaultIndex {
         var files: VaultStateFiles
         /// False for an orphan domain (no vault claims it): never serve.
         var known: Bool
+        /// Vault profile ID for per-vault transfer metrics (nil before vaults.json exists).
+        var vaultID: String? = nil
     }
 
     private func resolve() -> Resolved {
@@ -66,7 +68,7 @@ actor VaultIndex {
         guard let profile = store.profile(forDomainIdentifier: domainIdentifier) else {
             return Resolved(settings: nil, files: .orphan(domainIdentifier: domainIdentifier), known: false)
         }
-        return Resolved(settings: profile.settings, files: profile.stateFiles(), known: true)
+        return Resolved(settings: profile.settings, files: profile.stateFiles(), known: true, vaultID: profile.id)
     }
 
     private func requireAppUnlocked() throws -> VaultLockState {
@@ -195,6 +197,7 @@ actor VaultIndex {
             try? await store.shutdown()
             throw NSFileProviderError(.notAuthenticated)
         }
+        session.metricsVaultID = resolved.vaultID
         return session
     }
 }

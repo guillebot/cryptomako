@@ -12,38 +12,85 @@ final class ProbeItem: NSObject, NSFileProviderItem {
     let itemVersion: NSFileProviderItemVersion
     let documentSize: NSNumber?
 
-    init(_ id: NSFileProviderItemIdentifier, _ parent: NSFileProviderItemIdentifier, _ name: String, folder: Bool, phase: Int) {
+    init(_ id: NSFileProviderItemIdentifier, _ parent: NSFileProviderItemIdentifier, _ name: String, folder: Bool, phase: Int,
+         size: Int = 0, contentVersion: String = "dir") {
         itemIdentifier = id
         parentItemIdentifier = parent
         filename = name
-        contentType = folder ? .folder : .plainText
+        contentType = folder ? .folder : .data
         var caps: NSFileProviderItemCapabilities = folder
             ? [.allowsReading, .allowsWriting, .allowsAddingSubItems, .allowsContentEnumerating, .allowsDeleting, .allowsRenaming, .allowsReparenting]
             : [.allowsReading, .allowsWriting, .allowsDeleting, .allowsRenaming, .allowsReparenting]
         if phase >= 2 { caps.insert(.allowsEvicting) }
         capabilities = caps
         itemVersion = NSFileProviderItemVersion(
-            contentVersion: Data((folder ? "dir" : "c1-\(name)").utf8),
+            contentVersion: Data(contentVersion.utf8),
             metadataVersion: Data("m\(phase)".utf8)
         )
-        documentSize = folder ? nil : NSNumber(value: ProbeStore.content(name).count)
+        documentSize = folder ? nil : NSNumber(value: size)
     }
 }
 
+/// Real backing store: a plain directory under <group>/fp-probe/store/ ("the
+/// server"). Item identifier = path relative to the store ("" = root). Files
+/// created in Finder are uploaded here; fetchContents serves the stored bytes.
 enum ProbeStore {
-    static func content(_ name: String) -> Data { Data("probe file \(name)\n".utf8) }
+    static var root: URL {
+        let base = ProbeControl.dir ?? FileManager.default.temporaryDirectory.appendingPathComponent("fp-probe")
+        let r = base.appendingPathComponent("store", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: r.path) {
+            try? FileManager.default.createDirectory(at: r.appendingPathComponent("dir"), withIntermediateDirectories: true)
+            try? Data("probe file a.txt\n".utf8).write(to: r.appendingPathComponent("dir/a.txt"))
+            try? Data("probe file b.txt\n".utf8).write(to: r.appendingPathComponent("dir/b.txt"))
+        }
+        return r
+    }
 
-    static func all(phase: Int) -> [ProbeItem] {
-        [
-            ProbeItem(.rootContainer, .rootContainer, "CMProbe", folder: true, phase: phase),
-            ProbeItem(NSFileProviderItemIdentifier("d1"), .rootContainer, "dir", folder: true, phase: phase),
-            ProbeItem(NSFileProviderItemIdentifier("f1"), NSFileProviderItemIdentifier("d1"), "a.txt", folder: false, phase: phase),
-            ProbeItem(NSFileProviderItemIdentifier("f2"), NSFileProviderItemIdentifier("d1"), "b.txt", folder: false, phase: phase),
-        ]
+    static func rel(_ id: NSFileProviderItemIdentifier) -> String {
+        id == .rootContainer ? "" : id.rawValue
+    }
+
+    static func url(_ id: NSFileProviderItemIdentifier) -> URL {
+        let r = rel(id)
+        return r.isEmpty ? root : root.appendingPathComponent(r)
+    }
+
+    static func id(forRel r: String) -> NSFileProviderItemIdentifier {
+        r.isEmpty ? .rootContainer : NSFileProviderItemIdentifier(r)
     }
 
     static func item(_ id: NSFileProviderItemIdentifier, phase: Int) -> ProbeItem? {
-        all(phase: phase).first { $0.itemIdentifier == id }
+        let u = url(id)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir) else { return nil }
+        if id == .rootContainer { return ProbeItem(.rootContainer, .rootContainer, "CMProbe", folder: true, phase: phase) }
+        let r = rel(id)
+        let parentRel = (r as NSString).deletingLastPathComponent
+        let attrs = try? FileManager.default.attributesOfItem(atPath: u.path)
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return ProbeItem(id, self.id(forRel: parentRel), (r as NSString).lastPathComponent, folder: isDir.boolValue, phase: phase,
+                         size: size, contentVersion: isDir.boolValue ? "dir" : "c-\(size)-\(mtime)")
+    }
+
+    static func children(of parent: NSFileProviderItemIdentifier, phase: Int) -> [ProbeItem] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: url(parent).path)) ?? []
+        let base = rel(parent)
+        return names.filter { !$0.hasPrefix(".") }.sorted().compactMap {
+            item(id(forRel: base.isEmpty ? $0 : base + "/" + $0), phase: phase)
+        }
+    }
+
+    static func all(phase: Int) -> [ProbeItem] {
+        var out: [ProbeItem] = []
+        var queue: [NSFileProviderItemIdentifier] = [.rootContainer]
+        while let next = queue.popLast() {
+            for kid in children(of: next, phase: phase) {
+                out.append(kid)
+                if kid.contentType == .folder { queue.append(kid.itemIdentifier) }
+            }
+        }
+        return out
     }
 }
 
@@ -82,7 +129,8 @@ final class ProbeExtension: NSObject, NSFileProviderReplicatedExtension {
             completionHandler(nil, nil, NSFileProviderError(.noSuchItem)); return Progress()
         }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try? ProbeStore.content(i.filename).write(to: url)
+        do { try FileManager.default.copyItem(at: ProbeStore.url(itemIdentifier), to: url) }
+        catch { completionHandler(nil, nil, error); return Progress() }
         plog.notice("fetchContents \(itemIdentifier.rawValue, privacy: .public) phase=\(phase, privacy: .public)")
         completionHandler(url, i, nil)
         return Progress()
@@ -91,7 +139,21 @@ final class ProbeExtension: NSObject, NSFileProviderReplicatedExtension {
     func createItem(basedOn itemTemplate: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?,
                     options: NSFileProviderCreateItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
-        completionHandler(nil, [], false, NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError))
+        let parentRel = ProbeStore.rel(itemTemplate.parentItemIdentifier)
+        let r = parentRel.isEmpty ? itemTemplate.filename : parentRel + "/" + itemTemplate.filename
+        let dest = ProbeStore.root.appendingPathComponent(r)
+        do {
+            if itemTemplate.contentType == .folder {
+                try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+            } else {
+                try? FileManager.default.removeItem(at: dest)
+                if let url { try FileManager.default.copyItem(at: url, to: dest) } else { try Data().write(to: dest) }
+            }
+            plog.notice("createItem \(r, privacy: .public)")
+            completionHandler(ProbeStore.item(ProbeStore.id(forRel: r), phase: ProbeControl.phase), [], false, nil)
+        } catch {
+            completionHandler(nil, [], false, error)
+        }
         return Progress()
     }
 
@@ -99,6 +161,16 @@ final class ProbeExtension: NSObject, NSFileProviderReplicatedExtension {
                     contents newContents: URL?, options: NSFileProviderModifyItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         plog.notice("modifyItem \(item.itemIdentifier.rawValue, privacy: .public) fields=\(changedFields.rawValue, privacy: .public)")
+        if changedFields.contains(.contents), let newContents {
+            let dest = ProbeStore.url(item.itemIdentifier)
+            do {
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.copyItem(at: newContents, to: dest)
+            } catch {
+                completionHandler(nil, [], false, error); return Progress()
+            }
+        }
+        // Renames/moves are not mirrored (ids are paths); the probe only needs contents.
         completionHandler(ProbeStore.item(item.itemIdentifier, phase: ProbeControl.phase), [], false, nil)
         return Progress()
     }
@@ -106,7 +178,8 @@ final class ProbeExtension: NSObject, NSFileProviderReplicatedExtension {
     func deleteItem(identifier: NSFileProviderItemIdentifier, baseVersion version: NSFileProviderItemVersion,
                     options: NSFileProviderDeleteItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (Error?) -> Void) -> Progress {
-        completionHandler(NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError))
+        do { try FileManager.default.removeItem(at: ProbeStore.url(identifier)); completionHandler(nil) }
+        catch { completionHandler(error) }
         return Progress()
     }
 
@@ -123,7 +196,7 @@ final class FolderEnum: NSObject, NSFileProviderEnumerator {
     init(parent: NSFileProviderItemIdentifier) { self.parent = parent }
     func invalidate() {}
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
-        let kids = ProbeStore.all(phase: ProbeControl.phase).filter { $0.parentItemIdentifier == parent && $0.itemIdentifier != .rootContainer }
+        let kids = parent == .trashContainer ? [] : ProbeStore.children(of: parent, phase: ProbeControl.phase)
         observer.didEnumerate(kids)
         observer.finishEnumerating(upTo: nil)
     }

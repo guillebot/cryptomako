@@ -4,7 +4,6 @@ import (
 	"io"
 	"os"
 
-	"github.com/guillebot/cryptomako/linux/internal/config"
 	"github.com/guillebot/cryptomako/linux/internal/vault"
 	"github.com/spf13/cobra"
 )
@@ -14,17 +13,7 @@ var catCmd = &cobra.Command{
 	Short: "Decrypt a vault file and write plaintext to stdout",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, err := config.Resolve(config.Request{
-			LocalPath:    flagLocal,
-			ConfigPath:   flagConfig,
-			Endpoint:     flagEndpoint,
-			Region:       flagRegion,
-			Bucket:       flagBucket,
-			Prefix:       flagPrefix,
-			AccessKey:    flagAccessKey,
-			PasswordEnv:  flagPasswordEnv,
-			SecretKeyEnv: flagSecretKeyEnv,
-		})
+		cfg, err := resolveConnection()
 		if err != nil {
 			return err
 		}

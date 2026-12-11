@@ -32,6 +32,8 @@ final class VaultAppModel: ObservableObject {
     @Published var rcloneLog: String = ""
     /// Vault the running Backup writes into (nil when idle).
     @Published private(set) var backupVaultID: String?
+    /// Destination vault name of the current / last backup group (status lines).
+    @Published private(set) var lastBackupVaultName: String?
     /// Remaining destination groups of a multi-vault "Backup all".
     private var pendingBackupGroups: [(vaultID: String, sources: [BackupSource])] = []
     private var backupRunToken = 0
@@ -255,7 +257,7 @@ final class VaultAppModel: ObservableObject {
     /// Why a vault cannot be removed right now (nil = can remove).
     func removeBlockedReason(_ vault: VaultController) -> String? {
         if isBackupRunning(into: vault.id) { return "A backup into \(vault.name) is running." }
-        if TransferMetrics.load().inFlight > 0 { return "Uploads are in flight. Wait until Remote idle." }
+        if TransferMetrics.load(vaultID: vault.id).inFlight > 0 { return "Uploads into this vault are in flight. Wait until they finish." }
         return nil
     }
 
@@ -267,15 +269,12 @@ final class VaultAppModel: ObservableObject {
         await vault.removeDomain(cleanupLeftoverFolder: true, waitForRemoteIdle: true)
         vault.stopBackgroundWork()
         vault.deleteStoredSecretsAndState()
+        TransferMetrics.forget(vaultID: vault.id)
         vaults.removeAll { $0.id == vault.id }
         observeVaults()
-        // Sources that pointed there fall back to the first vault.
-        var changed = false
-        for i in backupSources.indices where backupSources[i].destinationVaultID == vault.id {
-            backupSources[i].destinationVaultID = nil
-            changed = true
-        }
-        if changed { persistBackupSources() }
+        // Sources that pointed there keep the removed vault's ID: the Backup tab
+        // flags them ("destination removed") and they don't run until another
+        // vault is picked, instead of silently going to a different vault.
         do {
             try persistProfiles()
         } catch {
@@ -657,9 +656,39 @@ final class VaultAppModel: ObservableObject {
         (backupSync.isRunning && backupVaultID == vaultID) || pendingBackupGroups.contains { $0.vaultID == vaultID }
     }
 
-    /// Destination vault for a source (its pick, else vault #1).
+    /// Destination vault for a source (its pick, else vault #1; nil when removed).
     func destinationVault(for source: BackupSource) -> VaultController? {
         vault(id: BackupDestinations.effectiveVaultID(for: source, store: currentStore))
+    }
+
+    /// What the Backup tab shows next to a source.
+    func destinationState(for source: BackupSource) -> BackupDestinationState {
+        switch BackupDestinations.resolve(source, store: currentStore) {
+        case .noVaults:
+            return .noVaults
+        case .missing:
+            return .removed
+        case .vault(let id):
+            guard let v = vault(id: id) else { return .removed }
+            let bucket = v.settings.isLocal ? v.settings.localVaultPath : v.profile.locationSummary
+            return v.isUnlocked ? .ready(name: v.name, detail: bucket) : .locked(name: v.name, detail: bucket)
+        }
+    }
+
+    /// One line per destination for the Backup all confirmation / status.
+    func backupPlanSummary(sourceIDs: Set<String>? = nil) -> [String] {
+        let selected = sourceIDs.map { ids in backupSources.filter { ids.contains($0.id) } } ?? backupSources
+        var lines = BackupDestinations.grouped(selected, store: currentStore).map { g -> String in
+            let v = vault(id: g.vaultID)
+            let name = v?.name ?? "?"
+            let state = v?.isUnlocked == true ? "" : " (locked, will be skipped)"
+            return "\(g.sources.map(\.vaultFolderName).joined(separator: ", ")) → \(name)\(state)"
+        }
+        let missing = BackupDestinations.missingDestination(selected, store: currentStore)
+        if !missing.isEmpty {
+            lines.append("\(missing.map(\.vaultFolderName).joined(separator: ", ")) → destination removed (will be skipped)")
+        }
+        return lines
     }
 
     func setDestination(_ vaultID: String, for sourceID: String) {
@@ -713,7 +742,12 @@ final class VaultAppModel: ObservableObject {
             }
             selected = backupSources
         }
+        let missing = BackupDestinations.missingDestination(selected, store: currentStore)
         let groups = BackupDestinations.grouped(selected, store: currentStore)
+        if groups.isEmpty, !missing.isEmpty {
+            refuse("The destination vault of \(missing.map(\.vaultFolderName).joined(separator: ", ")) was removed. Pick a destination vault first.")
+            return
+        }
         let runnable = groups.filter { vault(id: $0.vaultID)?.isUnlocked == true }
         let skipped = groups.filter { vault(id: $0.vaultID)?.isUnlocked != true }.compactMap { vault(id: $0.vaultID)?.name }
         guard !runnable.isEmpty else {
@@ -734,8 +768,15 @@ final class VaultAppModel: ObservableObject {
             return
         }
         backupStartError = ""
+        var skipNotes: [String] = []
         if !skipped.isEmpty {
-            detail = "Skipping locked vault\(skipped.count == 1 ? "" : "s"): \(skipped.joined(separator: ", "))."
+            skipNotes.append("skipping locked vault\(skipped.count == 1 ? "" : "s") \(skipped.joined(separator: ", "))")
+        }
+        if !missing.isEmpty {
+            skipNotes.append("skipping \(missing.map(\.vaultFolderName).joined(separator: ", ")) (destination vault removed)")
+        }
+        if !skipNotes.isEmpty {
+            detail = skipNotes.joined(separator: "; ").prefix(1).uppercased() + skipNotes.joined(separator: "; ").dropFirst() + "."
         }
         pendingBackupGroups = runnable.map { g in
             (g.vaultID, g.sources.compactMap { s in backupSources.first { $0.id == s.id } })
@@ -763,7 +804,7 @@ final class VaultAppModel: ObservableObject {
             return
         }
         let mode = AppPreferences.load().backupTransferMode
-        let into = vaults.count > 1 ? " into \(vault.name)" : ""
+        let into = " into \(vault.name)"
         if sources.count == 1, let one = sources.first {
             detail = mode == .sync
                 ? "Syncing Backups/\(one.vaultFolderName)/\(into) (puts + delete vault-only under that folder)…"
@@ -774,6 +815,7 @@ final class VaultAppModel: ObservableObject {
                 : "Backing up \(sources.count) folders\(into) (Backups/…) via direct remote puts (no vault deletes)…"
         }
         backupVaultID = vault.id
+        lastBackupVaultName = vault.name
         backupRunToken &+= 1
         let token = backupRunToken
         backupSync.sync(sources: sources, session: session, stateURL: vault.files.backupSyncState) { [weak self] sourceID in

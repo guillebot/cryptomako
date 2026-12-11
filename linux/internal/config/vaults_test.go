@@ -1,0 +1,134 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestVaultsMigrateLegacyConfigIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.json")
+	store := filepath.Join(dir, "vaults.json")
+	if err := os.WriteFile(cfg, []byte(`{"endpoint":"https://s3.example.com","bucket":"photos","prefix":"v/","accessKey":"AK"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v, err := LoadOrMigrateVaults(store, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Profiles) != 1 || v.Profiles[0].Name != LegacyVaultName || !v.Profiles[0].UsesLegacyStorage {
+		t.Fatalf("migration: %+v", v.Profiles)
+	}
+	id := v.Profiles[0].ID
+	again, err := LoadOrMigrateVaults(store, cfg)
+	if err != nil || len(again.Profiles) != 1 || again.Profiles[0].ID != id {
+		t.Fatalf("not idempotent: %+v %v", again, err)
+	}
+	// vault #1 follows config.json live; config.json untouched.
+	_ = os.WriteFile(cfg, []byte(`{"endpoint":"https://s3.example.com","bucket":"photos2","accessKey":"AK"}`), 0o600)
+	if s := SettingsFor(again.Profiles[0], cfg); s.Bucket != "photos2" {
+		t.Fatalf("live settings: %+v", s)
+	}
+	info, _ := os.Stat(store)
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("vaults.json mode %v", info.Mode())
+	}
+}
+
+func TestVaultsFreshInstallEmpty(t *testing.T) {
+	dir := t.TempDir()
+	v, err := LoadOrMigrateVaults(filepath.Join(dir, "vaults.json"), filepath.Join(dir, "missing.json"))
+	if err != nil || len(v.Profiles) != 0 || v.Default() != nil {
+		t.Fatalf("%+v %v", v, err)
+	}
+}
+
+func TestVaultsUnreadableMovedAside(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "vaults.json")
+	_ = os.WriteFile(store, []byte("{truncated"), 0o600)
+	if _, err := LoadOrMigrateVaults(store, filepath.Join(dir, "none.json")); err != nil {
+		t.Fatal(err)
+	}
+	matches, _ := filepath.Glob(store + ".unreadable-*")
+	if len(matches) != 1 {
+		t.Fatalf("unreadable file not kept aside: %v", matches)
+	}
+}
+
+func TestVaultNameRules(t *testing.T) {
+	others := []string{"Work Photos"}
+	for _, bad := range []string{"", "...", ".hidden", "a/b", "tab\tname", strings.Repeat("x", 41), "workphotos", "WORK  PHOTOS"} {
+		if VaultNameProblem(bad, others) == "" {
+			t.Errorf("%q should be rejected", bad)
+		}
+	}
+	for _, ok := range []string{"Family", "Photos (2026)", "a-b_c.d", "Café"} {
+		if p := VaultNameProblem(ok, others); p != "" {
+			t.Errorf("%q rejected: %s", ok, p)
+		}
+	}
+	if got := SuggestVaultName(VaultSettings{Bucket: "work photos"}, others); got != "work photos 2" {
+		t.Errorf("suggest unique: %q", got)
+	}
+	if got := SuggestVaultName(VaultSettings{Bucket: "b", Prefix: "x/y/"}, nil); got != "b-y" {
+		t.Errorf("suggest prefix: %q", got)
+	}
+}
+
+func TestVaultsAddRemoveRenameUse(t *testing.T) {
+	v := &VaultProfiles{Version: 1}
+	a, err := v.Add("", VaultSettings{Endpoint: "https://e", Bucket: "alpha", AccessKey: "k"})
+	if err != nil || a.Name != "alpha" || a.Settings.Region != "us-east-1" {
+		t.Fatalf("add default name: %+v %v", a, err)
+	}
+	aID := a.ID
+	if _, err := v.Add("ALPHA", VaultSettings{Bucket: "x"}); err == nil {
+		t.Fatal("duplicate name accepted")
+	}
+	b, _ := v.Add("Beta", VaultSettings{Bucket: "beta"})
+	bID := b.ID
+	if err := v.Use("beta"); err != nil || v.Default().ID != bID {
+		t.Fatal("use")
+	}
+	if err := v.Rename(bID, "alpha"); err == nil {
+		t.Fatal("rename to duplicate accepted")
+	}
+	if err := v.Rename("Beta", "Gamma (2)"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := v.Find("gamma(2)"); p == nil || p.ID != bID {
+		t.Fatal("find by folder key")
+	}
+	if _, err := v.Remove("Gamma (2)"); err != nil || v.DefaultVaultID != nil {
+		t.Fatal("remove clears default")
+	}
+	if v.Default().ID != aID {
+		t.Fatal("default falls back to first")
+	}
+}
+
+func TestVaultEnvName(t *testing.T) {
+	p := VaultProfile{Name: "Work Photos-1"}
+	if got := VaultEnvName(EnvPassword, p); got != "CRYPTOMAKO_PASSWORD_WORK_PHOTOS_1" {
+		t.Fatal(got)
+	}
+	t.Setenv("CRYPTOMAKO_PASSWORD_WORK_PHOTOS_1", "x")
+	if VaultEnvVar(EnvPassword, p) != "CRYPTOMAKO_PASSWORD_WORK_PHOTOS_1" {
+		t.Fatal("per-vault env not preferred")
+	}
+}
+
+// The macOS app writes vaults.json; Linux must read the same shape.
+func TestVaultsReadsMacOSShape(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "vaults.json")
+	mac := `{"defaultVaultID":"B","profiles":[{"addedAt":"2026-12-11T10:00:00Z","domainIdentifier":"cryptomako.x","id":"A","name":"CryptoMako","settings":{"accessKey":"AK","autoReconnect":true,"bucket":"b","endpoint":"https://e","prefix":"","region":"us-east-1","storageMode":"s3"},"usesLegacyStorage":true},{"addedAt":"2026-12-11T10:00:00Z","id":"B","name":"Work","settings":{"accessKey":"AK","autoReconnect":false,"bucket":"w","endpoint":"https://e","prefix":"p/","region":"us-east-1","storageMode":"s3"},"usesLegacyStorage":false}],"version":1}`
+	_ = os.WriteFile(store, []byte(mac), 0o600)
+	v, err := LoadOrMigrateVaults(store, filepath.Join(dir, "none.json"))
+	if err != nil || len(v.Profiles) != 2 || v.Default().Name != "Work" {
+		t.Fatalf("%+v %v", v, err)
+	}
+}

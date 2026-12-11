@@ -247,7 +247,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             menu.addItem(actionItem("Back Up Vault Key…", #selector(backUpVaultKey(_:)), vault: sole, enabled: !sole.busy))
         } else {
             for vault in model.vaults {
-                let item = NSMenuItem(title: "\(vault.name) — \(vault.pill.label)", action: nil, keyEquivalent: "")
+                let busy = model.transfer.counters(forVault: vault.id).inFlight
+                let uploading = busy > 0 ? " · ↑\(busy)" : ""
+                let item = NSMenuItem(title: "\(vault.name) — \(vault.pill.label)\(uploading)", action: nil, keyEquivalent: "")
                 item.submenu = vaultSubmenu(for: vault)
                 menu.addItem(item)
             }
@@ -276,7 +278,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         // Transfer summary in the menu (remote commits only).
         let xfer = model.transfer
         menu.addItem(.separator())
-        let xferHeader = NSMenuItem(title: "Remote transfers", action: nil, keyEquivalent: "")
+        let xferHeader = NSMenuItem(title: model.vaults.count > 1 ? "Remote transfers (all vaults)" : "Remote transfers", action: nil, keyEquivalent: "")
         xferHeader.isEnabled = false
         menu.addItem(xferHeader)
         let liveRate = xfer.liveUploadBytesPerSecond()
@@ -367,6 +369,19 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     /// Per-vault submenu when there are several vaults.
+    static func transferLines(_ c: VaultTransferCounters) -> [String] {
+        let rate = c.liveUploadBytesPerSecond()
+        return [
+            c.inFlight > 0
+                ? "Uploading: \(c.inFlight)\(c.currentName.map { " — \($0)" } ?? "")"
+                : "Uploads: idle",
+            "Uploaded: \(c.completedPuts) files (\(TransferSnapshot.formatBytes(c.bytesUploaded)))",
+            rate > 0 ? "Bandwidth: \(TransferSnapshot.formatRate(rate))" : nil,
+            c.bytesDownloaded > 0 ? "Downloaded: \(TransferSnapshot.formatBytes(c.bytesDownloaded))" : nil,
+            c.failedPuts > 0 ? "Failed: \(c.failedPuts)" : nil,
+        ].compactMap { $0 }
+    }
+
     private func vaultSubmenu(for vault: VaultController) -> NSMenu {
         let sub = NSMenu(title: vault.name)
         sub.autoenablesItems = false
@@ -388,6 +403,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let loc = NSMenuItem(title: truncate(vault.profile.locationSummary, limit: 60), action: nil, keyEquivalent: "")
         loc.isEnabled = false
         sub.addItem(loc)
+        // This vault's own transfers (the totals stay in the main menu).
+        sub.addItem(.separator())
+        for line in Self.transferLines(model.transfer.counters(forVault: vault.id)) {
+            let item = NSMenuItem(title: truncate(line, limit: 72), action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            sub.addItem(item)
+        }
         return sub
     }
 

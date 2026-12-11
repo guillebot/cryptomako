@@ -70,6 +70,9 @@ public struct TransferSnapshot: Codable, Equatable, Sendable {
     public var latestRunID: UUID?
     public var latestRunStartedAt: Date?
     public var activeRunID: UUID?
+    /// Same counters split by vault profile ID (1.2.0+). Puts from an older
+    /// extension carry no vault and only count in the totals above.
+    public var perVault: [String: VaultTransferCounters]
 
     public init(
         inFlight: Int,
@@ -86,7 +89,8 @@ public struct TransferSnapshot: Codable, Equatable, Sendable {
         failureHistory: [TransferFailure] = [],
         latestRunID: UUID? = nil,
         latestRunStartedAt: Date? = nil,
-        activeRunID: UUID? = nil
+        activeRunID: UUID? = nil,
+        perVault: [String: VaultTransferCounters] = [:]
     ) {
         self.inFlight = inFlight
         self.completedPuts = completedPuts
@@ -103,6 +107,7 @@ public struct TransferSnapshot: Codable, Equatable, Sendable {
         self.latestRunID = latestRunID
         self.latestRunStartedAt = latestRunStartedAt
         self.activeRunID = activeRunID
+        self.perVault = perVault
     }
 
     public static let empty = TransferSnapshot(
@@ -164,6 +169,7 @@ public struct TransferSnapshot: Codable, Equatable, Sendable {
         case bytesUploaded, bytesDownloaded, currentName, lastError
         case lastRemoteCommitAt, uploadBytesPerSecond, updatedAt
         case failureHistory, latestRunID, latestRunStartedAt, activeRunID
+        case perVault
     }
 
     public init(from decoder: Decoder) throws {
@@ -184,6 +190,7 @@ public struct TransferSnapshot: Codable, Equatable, Sendable {
         latestRunID = try c.decodeIfPresent(UUID.self, forKey: .latestRunID)
         latestRunStartedAt = try c.decodeIfPresent(Date.self, forKey: .latestRunStartedAt)
         activeRunID = try c.decodeIfPresent(UUID.self, forKey: .activeRunID)
+        perVault = try c.decodeIfPresent([String: VaultTransferCounters].self, forKey: .perVault) ?? [:]
     }
 
     // Product units (locked):
@@ -246,18 +253,125 @@ public struct TransferSnapshot: Codable, Equatable, Sendable {
 }
 
 
+
+/// Per-vault slice of the remote transfer counters (cards + menu submenus).
+public struct VaultTransferCounters: Codable, Equatable, Sendable {
+    public var inFlight: Int = 0
+    public var completedPuts: Int = 0
+    public var failedPuts: Int = 0
+    public var completedDeletes: Int = 0
+    public var bytesUploaded: Int64 = 0
+    public var bytesDownloaded: Int64 = 0
+    public var currentName: String?
+    public var lastError: String?
+    public var lastRemoteCommitAt: Date?
+    public var uploadBytesPerSecond: Double = 0
+    public var updatedAt: Date = Date(timeIntervalSince1970: 0)
+
+    public init() {}
+
+    public static let empty = VaultTransferCounters()
+
+    public var isIdle: Bool { inFlight == 0 }
+
+    public func liveUploadBytesPerSecond(now: Date = Date()) -> Double {
+        guard uploadBytesPerSecond > 0 else { return 0 }
+        if inFlight > 0 { return uploadBytesPerSecond }
+        if let last = lastRemoteCommitAt, now.timeIntervalSince(last) <= 2.5 { return uploadBytesPerSecond }
+        return 0
+    }
+
+    /// One line for a vault card / menu item, e.g. "Uploading photo.jpg (3 in flight)".
+    public var statusLine: String {
+        if inFlight > 0 {
+            let name = currentName.map { " \($0)" } ?? ""
+            return "Uploading\(name) (\(inFlight) in flight)"
+        }
+        return "Idle"
+    }
+
+    public var totalsLine: String {
+        var s = "Uploaded \(completedPuts) files (\(TransferSnapshot.formatBytes(bytesUploaded)))"
+        if bytesDownloaded > 0 { s += " · downloaded \(TransferSnapshot.formatBytes(bytesDownloaded))" }
+        if failedPuts > 0 { s += " · \(failedPuts) failed" }
+        return s
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case inFlight, completedPuts, failedPuts, completedDeletes, bytesUploaded, bytesDownloaded
+        case currentName, lastError, lastRemoteCommitAt, uploadBytesPerSecond, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        inFlight = try c.decodeIfPresent(Int.self, forKey: .inFlight) ?? 0
+        completedPuts = try c.decodeIfPresent(Int.self, forKey: .completedPuts) ?? 0
+        failedPuts = try c.decodeIfPresent(Int.self, forKey: .failedPuts) ?? 0
+        completedDeletes = try c.decodeIfPresent(Int.self, forKey: .completedDeletes) ?? 0
+        bytesUploaded = try c.decodeIfPresent(Int64.self, forKey: .bytesUploaded) ?? 0
+        bytesDownloaded = try c.decodeIfPresent(Int64.self, forKey: .bytesDownloaded) ?? 0
+        currentName = try c.decodeIfPresent(String.self, forKey: .currentName)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        lastRemoteCommitAt = try c.decodeIfPresent(Date.self, forKey: .lastRemoteCommitAt)
+        uploadBytesPerSecond = try c.decodeIfPresent(Double.self, forKey: .uploadBytesPerSecond) ?? 0
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date(timeIntervalSince1970: 0)
+    }
+}
+
+extension TransferSnapshot {
+    /// Counters for one vault (empty when it has not transferred anything yet).
+    public func counters(forVault vaultID: String?) -> VaultTransferCounters {
+        guard let vaultID else { return .empty }
+        return perVault[vaultID] ?? .empty
+    }
+
+    /// Stuck-put heal: a writer that crashed mid-put leaves inFlight > 0 forever.
+    mutating func healStaleInFlight(now: Date = Date(), after seconds: TimeInterval = 90) -> Bool {
+        var changed = false
+        if inFlight > 0, now.timeIntervalSince(updatedAt) > seconds {
+            inFlight = 0
+            currentName = nil
+            uploadBytesPerSecond = 0
+            changed = true
+        }
+        for (key, var v) in perVault where v.inFlight > 0 && now.timeIntervalSince(v.updatedAt) > seconds {
+            v.inFlight = 0
+            v.currentName = nil
+            v.uploadBytesPerSecond = 0
+            perVault[key] = v
+            changed = true
+        }
+        return changed
+    }
+}
+
+/// Cross-process transfer stats. The host app (Backup Sync) and the File
+/// Provider extension (Finder uploads) both write `transfer-metrics.json`.
+///
+/// Each process keeps a queue of pending mutations and, on a debounced persist,
+/// takes an `flock` on `transfer-metrics.lock`, re-reads the file, replays its
+/// queued mutations on top and writes it back. So neither process overwrites the
+/// other's counts (before 1.2.0 the app cached its first read forever and its
+/// writes clobbered the extension's). `load()` re-reads the file and replays the
+/// still-pending local mutations, so the app sees Finder uploads live.
+///
+/// Every mutation can carry a vault ID; counters are kept globally and in
+/// `perVault[vaultID]`.
 public enum TransferMetrics {
     public static let didChangeNotification = Notification.Name("net.gschimmel.cryptomako.transferMetrics")
 
+    private typealias Mutation = (inout TransferSnapshot) -> Void
+
     private static let lock = NSLock()
-    /// Sliding-window rate over recent completions (not inter-completion gaps).
-    /// Do not reset on live Mbps-cap changes — that dumped in-flight put bytes into
-    /// a short window and invented multi-Gbps (see SlidingByteRateMeter).
+    /// Sliding-window rate over recent completions (global and per vault).
+    /// Do not reset on live Mbps-cap changes (see SlidingByteRateMeter).
     private static var rateMeter = SlidingByteRateMeter()
     private static var rateBusyBytes: Int64 = 0
-    /// Hot-path cache: avoid read+atomic-write JSON on every begin/end put (was
-    /// serializing Sync under a global lock and stomping the cooperative pool).
+    private static var vaultRateMeters: [String: SlidingByteRateMeter] = [:]
+    private static var vaultBusyBytes: [String: Int64] = [:]
+    /// Last view: disk as of the last read + pending mutations.
     private static var memory: TransferSnapshot?
+    private static var pending: [Mutation] = []
     private static var persistPending = false
     private static var notifyPending = false
     private static let maxFailureHistory = 200
@@ -266,100 +380,150 @@ public enum TransferMetrics {
         let sourceID: String?
         let runID: UUID?
         let operation: String
+        let vaultID: String?
     }
     private static var pendingPuts: [UUID: PendingPut] = [:]
     private static let persistQueue = DispatchQueue(label: "net.gschimmel.cryptomako.transfer-metrics.persist")
 
-    private static var fileURL: URL? {
-        FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: AppIdentifiers.appGroup)?
-            .appendingPathComponent("transfer-metrics.json")
+    /// Tests point this at a temp dir so they never touch the real App Group file.
+    public static var directoryOverride: URL? {
+        get { lock.lock(); defer { lock.unlock() }; return _directoryOverride }
+        set { lock.lock(); _directoryOverride = newValue; memory = nil; pending = []; lock.unlock() }
     }
+    private static var _directoryOverride: URL?
+
+    private static var directory: URL? {
+        _directoryOverride ?? FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: AppIdentifiers.appGroup)
+    }
+    private static var fileURL: URL? { directory?.appendingPathComponent("transfer-metrics.json") }
+    private static var lockURL: URL? { directory?.appendingPathComponent("transfer-metrics.lock") }
 
     public static func load() -> TransferSnapshot {
         lock.lock()
         defer { lock.unlock() }
-        var snap = memory ?? loadUnlocked()
-        memory = snap
-        // Soft-heal a crashed mid-put: inFlight stuck forever with a frozen EMA.
-        if snap.inFlight > 0, Date().timeIntervalSince(snap.updatedAt) > 90 {
-            snap.inFlight = 0
-            snap.currentName = nil
-            snap.uploadBytesPerSecond = 0
-            memory = snap
-            saveUnlocked(snap)
+        var snap = withFileLock { loadUnlocked() }
+        for m in pending { m(&snap) }
+        if snap.healStaleInFlight() {
             rateMeter.reset()
             rateBusyBytes = 0
+            vaultRateMeters = [:]
+            vaultBusyBytes = [:]
+            let heal: Mutation = { s in _ = s.healStaleInFlight() }
+            pending.append(heal)
+            schedulePersistUnlocked(urgent: false)
         }
+        memory = snap
         return snap
+    }
+
+    /// Counters for one vault (convenience over `load()`).
+    public static func load(vaultID: String?) -> VaultTransferCounters {
+        load().counters(forVault: vaultID)
     }
 
     public static func reset() {
         lock.lock()
         memory = TransferSnapshot.empty
+        pending = []
         rateMeter.reset()
         rateBusyBytes = 0
-        saveUnlocked(TransferSnapshot.empty)
+        vaultRateMeters = [:]
+        vaultBusyBytes = [:]
+        withFileLock { saveUnlocked(TransferSnapshot.empty) }
         lock.unlock()
         DistributedNotificationCenter.default().post(name: didChangeNotification, object: nil)
+    }
+
+    /// Zero one vault's counters (Reset on a vault card). Global totals keep it.
+    public static func reset(vaultID: String) {
+        lock.lock()
+        vaultRateMeters[vaultID] = nil
+        vaultBusyBytes[vaultID] = nil
+        lock.unlock()
+        mutate(urgent: true) { s in
+            let inFlight = s.perVault[vaultID]?.inFlight ?? 0
+            var fresh = VaultTransferCounters()
+            fresh.inFlight = inFlight
+            fresh.updatedAt = Date()
+            s.perVault[vaultID] = fresh
+        }
+    }
+
+    /// Drop a removed vault's slice entirely.
+    public static func forget(vaultID: String) {
+        mutate(urgent: true) { s in s.perVault[vaultID] = nil }
+    }
+
+    /// Write queued mutations now (tests; app termination).
+    public static func flush() {
+        persistQueue.sync {}
+        lock.lock()
+        persistUnlocked()
+        lock.unlock()
     }
 
     @discardableResult
     public static func beginRun() -> UUID {
         let id = UUID()
-        mutate { snap in
-            var s = snap
+        let now = Date()
+        mutate { s in
             s.latestRunID = id
-            s.latestRunStartedAt = Date()
+            s.latestRunStartedAt = now
             s.activeRunID = id
-            s.updatedAt = Date()
-            return s
+            s.updatedAt = now
         }
         return id
     }
 
     public static func endRun(_ id: UUID) {
-        mutate { snap in
-            var s = snap
+        let now = Date()
+        mutate { s in
             if s.activeRunID == id { s.activeRunID = nil }
-            s.updatedAt = Date()
-            return s
+            s.updatedAt = now
         }
     }
 
     public static func clearFailureHistory() {
-        mutate { snap in
-            var s = snap
+        let now = Date()
+        mutate(urgent: true) { s in
             s.failedPuts = 0
             s.lastError = nil
             s.failureHistory = []
             s.latestRunID = nil
             s.latestRunStartedAt = nil
-            s.updatedAt = Date()
-            return s
+            s.updatedAt = now
+            for key in s.perVault.keys {
+                s.perVault[key]?.failedPuts = 0
+                s.perVault[key]?.lastError = nil
+            }
         }
     }
 
-    /// Poll until no remote puts are in flight (or timeout). Used before disconnect
-    /// so Lock/Unmount drain MinIO uploads instead of abandoning them mid-flight.
+    /// Poll until no remote puts are in flight (or timeout). With a vault ID only
+    /// that vault's puts count, so locking one vault does not wait on another.
     @discardableResult
     public static func waitUntilIdle(
+        vaultID: String? = nil,
         timeoutSeconds: TimeInterval = 600,
         quietSeconds: TimeInterval = 0.75,
         onProgress: ((TransferSnapshot) -> Void)? = nil
     ) async -> Bool {
+        func busy(_ s: TransferSnapshot) -> Int {
+            vaultID.map { s.counters(forVault: $0).inFlight } ?? s.inFlight
+        }
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             let snap = load()
             onProgress?(snap)
-            if snap.inFlight == 0 {
+            if busy(snap) == 0 {
                 try? await Task.sleep(nanoseconds: UInt64(quietSeconds * 1_000_000_000))
-                if load().inFlight == 0 { return true }
+                if busy(load()) == 0 { return true }
                 continue
             }
             try? await Task.sleep(nanoseconds: 400_000_000)
         }
-        return load().inFlight == 0
+        return busy(load()) == 0
     }
 
     @discardableResult
@@ -367,106 +531,117 @@ public enum TransferMetrics {
         name: String,
         sourceID: String? = nil,
         runID: UUID? = nil,
-        operation: String = "Upload"
+        operation: String = "Upload",
+        vaultID: String? = nil
     ) -> UUID {
         let token = UUID()
+        let now = Date()
         lock.lock()
-        pendingPuts[token] = PendingPut(
-            path: name,
-            sourceID: sourceID,
-            runID: runID,
-            operation: operation
-        )
-        lock.unlock()
-        mutate { snap in
-            var s = snap
-            s.inFlight += 1
-            s.currentName = name
-            s.lastError = nil
-            s.updatedAt = Date()
-            return s
-        }
-        lock.lock()
+        pendingPuts[token] = PendingPut(path: name, sourceID: sourceID, runID: runID, operation: operation, vaultID: vaultID)
         // New busy period when nothing was in flight / meter was cleared.
         if !rateMeter.hasSamples {
             rateBusyBytes = 0
             _ = rateMeter.observe(cumulativeBytes: 0)
         }
+        if let vaultID, !(vaultRateMeters[vaultID]?.hasSamples ?? false) {
+            var m = SlidingByteRateMeter()
+            _ = m.observe(cumulativeBytes: 0)
+            vaultRateMeters[vaultID] = m
+            vaultBusyBytes[vaultID] = 0
+        }
         lock.unlock()
+        mutate { s in
+            s.inFlight += 1
+            s.currentName = name
+            s.lastError = nil
+            s.updatedAt = now
+            if let vaultID {
+                var v = s.perVault[vaultID] ?? VaultTransferCounters()
+                v.inFlight += 1
+                v.currentName = name
+                v.lastError = nil
+                v.updatedAt = now
+                s.perVault[vaultID] = v
+            }
+        }
         return token
     }
 
     public static func endPutSuccess(token: UUID, bytes: Int64) {
+        let now = Date()
+        let size = max(0, bytes)
         var rate = 0.0
+        var vaultRate = 0.0
         lock.lock()
-        let pending = pendingPuts.removeValue(forKey: token)
-        rateBusyBytes += max(0, bytes)
-        if let avg = rateMeter.observe(cumulativeBytes: rateBusyBytes) {
-            rate = avg
+        let put = pendingPuts.removeValue(forKey: token)
+        rateBusyBytes += size
+        if let avg = rateMeter.observe(cumulativeBytes: rateBusyBytes) { rate = avg }
+        if let vaultID = put?.vaultID, var m = vaultRateMeters[vaultID] {
+            let total = (vaultBusyBytes[vaultID] ?? 0) + size
+            vaultBusyBytes[vaultID] = total
+            if let avg = m.observe(cumulativeBytes: total) { vaultRate = avg }
+            vaultRateMeters[vaultID] = m
         }
         lock.unlock()
 
-        var wentIdle = false
-        mutate { snap in
-            var s = snap
+        mutate { s in
             s.inFlight = max(0, s.inFlight - 1)
             s.completedPuts += 1
-            s.bytesUploaded += max(0, bytes)
-            s.lastRemoteCommitAt = Date()
-            s.updatedAt = Date()
-            if s.inFlight == 0 {
-                s.currentName = nil
-                wentIdle = true
-            }
-            if rate > 0 {
-                s.uploadBytesPerSecond = rate
+            s.bytesUploaded += size
+            s.lastRemoteCommitAt = now
+            s.updatedAt = now
+            if s.inFlight == 0 { s.currentName = nil }
+            if rate > 0 { s.uploadBytesPerSecond = rate }
+            if let vaultID = put?.vaultID {
+                var v = s.perVault[vaultID] ?? VaultTransferCounters()
+                v.inFlight = max(0, v.inFlight - 1)
+                v.completedPuts += 1
+                v.bytesUploaded += size
+                v.lastRemoteCommitAt = now
+                v.updatedAt = now
+                if v.inFlight == 0 { v.currentName = nil }
+                if vaultRate > 0 { v.uploadBytesPerSecond = vaultRate }
+                s.perVault[vaultID] = v
             }
             // Source IDs make Backup paths unambiguous. Finder writes currently
             // provide only a basename, so do not auto-resolve an unrelated item
             // with the same name in another directory.
-            if let pending, pending.sourceID != nil {
-                let resolvedAt = Date()
+            if let put, put.sourceID != nil {
                 for index in s.failureHistory.indices
                 where s.failureHistory[index].status == .unresolved
-                    && s.failureHistory[index].path == pending.path
-                    && s.failureHistory[index].sourceID == pending.sourceID
+                    && s.failureHistory[index].path == put.path
+                    && s.failureHistory[index].sourceID == put.sourceID
                 {
                     s.failureHistory[index].status = .resolved
-                    s.failureHistory[index].resolvedAt = resolvedAt
+                    s.failureHistory[index].resolvedAt = now
                 }
             }
-            return s
         }
-        if wentIdle {
-            lock.lock()
-            rateMeter.reset()
-            rateBusyBytes = 0
-            lock.unlock()
-        }
+        resetMetersIfIdle(vaultID: put?.vaultID)
     }
 
     public static func endPutFailure(token: UUID, error: Error) {
+        let now = Date()
         lock.lock()
-        let pending = pendingPuts.removeValue(forKey: token)
+        let put = pendingPuts.removeValue(forKey: token)
         lock.unlock()
         let detail = classify(error)
-        var wentIdle = false
-        mutate { snap in
-            var s = snap
+        mutate { s in
             s.inFlight = max(0, s.inFlight - 1)
             s.failedPuts += 1
             s.lastError = detail.message
-            let fallback = PendingPut(
+            let context = put ?? PendingPut(
                 path: s.currentName ?? "Unknown item",
                 sourceID: nil,
                 runID: s.activeRunID,
-                operation: "Upload"
+                operation: "Upload",
+                vaultID: nil
             )
-            let context = pending ?? fallback
             s.failureHistory.append(TransferFailure(
                 runID: context.runID,
                 sourceID: context.sourceID,
                 path: context.path,
+                timestamp: now,
                 category: detail.category,
                 operation: context.operation,
                 attempts: detail.attempts,
@@ -476,18 +651,153 @@ public enum TransferMetrics {
             if s.failureHistory.count > maxFailureHistory {
                 s.failureHistory.removeFirst(s.failureHistory.count - maxFailureHistory)
             }
-            s.updatedAt = Date()
-            if s.inFlight == 0 {
-                s.currentName = nil
-                wentIdle = true
+            s.updatedAt = now
+            if s.inFlight == 0 { s.currentName = nil }
+            if let vaultID = put?.vaultID {
+                var v = s.perVault[vaultID] ?? VaultTransferCounters()
+                v.inFlight = max(0, v.inFlight - 1)
+                v.failedPuts += 1
+                v.lastError = detail.message
+                v.updatedAt = now
+                if v.inFlight == 0 { v.currentName = nil }
+                s.perVault[vaultID] = v
             }
-            return s
         }
-        if wentIdle {
-            lock.lock()
+        resetMetersIfIdle(vaultID: put?.vaultID)
+    }
+
+    public static func recordDeleteSuccess(vaultID: String? = nil) {
+        let now = Date()
+        mutate { s in
+            s.completedDeletes += 1
+            s.lastRemoteCommitAt = now
+            s.updatedAt = now
+            if let vaultID {
+                var v = s.perVault[vaultID] ?? VaultTransferCounters()
+                v.completedDeletes += 1
+                v.lastRemoteCommitAt = now
+                v.updatedAt = now
+                s.perVault[vaultID] = v
+            }
+        }
+    }
+
+    public static func recordDownload(bytes: Int64, vaultID: String? = nil) {
+        let now = Date()
+        let size = max(0, bytes)
+        mutate { s in
+            s.bytesDownloaded += size
+            s.updatedAt = now
+            if let vaultID {
+                var v = s.perVault[vaultID] ?? VaultTransferCounters()
+                v.bytesDownloaded += size
+                v.updatedAt = now
+                s.perVault[vaultID] = v
+            }
+        }
+    }
+
+    // MARK: - Internals
+
+    private static func resetMetersIfIdle(vaultID: String?) {
+        lock.lock()
+        let view = memory ?? .empty
+        if view.inFlight == 0 {
             rateMeter.reset()
             rateBusyBytes = 0
-            lock.unlock()
+        }
+        if let vaultID, view.counters(forVault: vaultID).inFlight == 0 {
+            vaultRateMeters[vaultID] = nil
+            vaultBusyBytes[vaultID] = nil
+        }
+        lock.unlock()
+    }
+
+    private static func mutate(urgent: Bool = false, _ body: @escaping Mutation) {
+        lock.lock()
+        var view = memory ?? withFileLock { loadUnlocked() }
+        let prevInFlight = view.inFlight
+        body(&view)
+        memory = view
+        pending.append(body)
+        // Persist quickly when inFlight crosses 0↔N so the live strip is not stuck
+        // at idle while puts are already encrypting/uploading; otherwise batch so
+        // dozens of parallel puts do not thrash the App Group JSON.
+        let edge = (prevInFlight == 0) != (view.inFlight == 0)
+        schedulePersistUnlocked(urgent: urgent || edge)
+        lock.unlock()
+    }
+
+    /// Caller holds `lock`.
+    private static func schedulePersistUnlocked(urgent: Bool) {
+        if !persistPending {
+            persistPending = true
+            persistQueue.asyncAfter(deadline: .now() + (urgent ? 0.02 : 0.2)) {
+                lock.lock()
+                persistPending = false
+                persistUnlocked()
+                lock.unlock()
+            }
+        }
+        if !notifyPending {
+            notifyPending = true
+            persistQueue.asyncAfter(deadline: .now() + (urgent ? 0.03 : 0.25)) {
+                lock.lock()
+                notifyPending = false
+                lock.unlock()
+                DistributedNotificationCenter.default().post(name: didChangeNotification, object: nil)
+            }
+        }
+    }
+
+    /// Caller holds `lock`. Read-merge-write under the cross-process file lock.
+    private static func persistUnlocked() {
+        guard !pending.isEmpty else { return }
+        let ops = pending
+        pending = []
+        let merged: TransferSnapshot = withFileLock {
+            var disk = loadUnlocked()
+            for m in ops { m(&disk) }
+            saveUnlocked(disk)
+            return disk
+        }
+        memory = merged
+    }
+
+    /// Advisory `flock` shared by the app and the extension (same App Group).
+    /// Falls back to running unlocked if the lock file cannot be opened.
+    private static func withFileLock<T>(_ body: () -> T) -> T {
+        guard let url = lockURL else { return body() }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fd = open(url.path, O_RDWR | O_CREAT, 0o600)
+        guard fd >= 0 else { return body() }
+        defer { close(fd) }
+        flock(fd, LOCK_EX)
+        defer { flock(fd, LOCK_UN) }
+        return body()
+    }
+
+    private static func loadUnlocked() -> TransferSnapshot {
+        guard let url = fileURL,
+              let data = try? Data(contentsOf: url),
+              let snap = try? JSONDecoder().decode(TransferSnapshot.self, from: data)
+        else {
+            return TransferSnapshot.empty
+        }
+        return snap
+    }
+
+    private static func saveUnlocked(_ snap: TransferSnapshot) {
+        guard let url = fileURL else { return }
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let data = try JSONEncoder().encode(snap)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // Best-effort; never fail vault I/O because metrics could not persist.
         }
     }
 
@@ -515,88 +825,5 @@ public enum TransferMetrics {
             return ("Local source", 0, true, message)
         }
         return ("Other", 1, true, message)
-    }
-
-    public static func recordDeleteSuccess() {
-        mutate { snap in
-            var s = snap
-            s.completedDeletes += 1
-            s.lastRemoteCommitAt = Date()
-            s.updatedAt = Date()
-            return s
-        }
-    }
-
-    public static func recordDownload(bytes: Int64) {
-        mutate { snap in
-            var s = snap
-            s.bytesDownloaded += max(0, bytes)
-            s.updatedAt = Date()
-            return s
-        }
-    }
-
-    private static func mutate(_ body: (TransferSnapshot) -> TransferSnapshot) {
-        lock.lock()
-        let base = memory ?? loadUnlocked()
-        let prevInFlight = base.inFlight
-        let next = body(base)
-        memory = next
-        // Persist immediately when inFlight crosses 0↔N so Backup Sync's live
-        // strip / transfer-metrics.json is not stuck at inFlight=0 for 200ms+
-        // while puts are already encrypting/uploading.
-        // Urgent persist only on idle↔busy so dozens of parallel puts do not
-        // thrash the App Group JSON every begin/end (was competing with PUT I/O).
-        let inFlightEdge = (prevInFlight == 0) != (next.inFlight == 0)
-        let shouldSchedulePersist = !persistPending
-        if shouldSchedulePersist { persistPending = true }
-        let shouldScheduleNotify = !notifyPending
-        if shouldScheduleNotify { notifyPending = true }
-        lock.unlock()
-        if shouldSchedulePersist {
-            let delay: TimeInterval = inFlightEdge ? 0.02 : 0.2
-            persistQueue.asyncAfter(deadline: .now() + delay) {
-                lock.lock()
-                let snap = memory ?? TransferSnapshot.empty
-                persistPending = false
-                lock.unlock()
-                lock.lock()
-                saveUnlocked(snap)
-                lock.unlock()
-            }
-        }
-        if shouldScheduleNotify {
-            let delay: TimeInterval = inFlightEdge ? 0.02 : 0.15
-            persistQueue.asyncAfter(deadline: .now() + delay) {
-                lock.lock()
-                notifyPending = false
-                lock.unlock()
-                DistributedNotificationCenter.default().post(name: didChangeNotification, object: nil)
-            }
-        }
-    }
-
-    private static func loadUnlocked() -> TransferSnapshot {
-        guard let url = fileURL,
-              let data = try? Data(contentsOf: url),
-              let snap = try? JSONDecoder().decode(TransferSnapshot.self, from: data)
-        else {
-            return TransferSnapshot.empty
-        }
-        return snap
-    }
-
-    private static func saveUnlocked(_ snap: TransferSnapshot) {
-        guard let url = fileURL else { return }
-        do {
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            let data = try JSONEncoder().encode(snap)
-            try data.write(to: url, options: .atomic)
-        } catch {
-            // Best-effort; never fail vault I/O because metrics could not persist.
-        }
     }
 }

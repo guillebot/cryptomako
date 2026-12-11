@@ -209,7 +209,19 @@ After Unlock + **Mount in Finder**, each vault appears under its Finder name:
 - Upgrading from a single-vault install turns the existing setup into vault #1 in place. It keeps the same settings, Keychain items, Finder domain and name ("CryptoMako"), and backup index, so nothing is re-entered, re-downloaded or re-uploaded. Only `vaults.json` is added; the 1.0.23 files are kept and still used.
 - Finder names: at most 40 characters (letters, digits, spaces, `- _ . ( )`), can't start with a dot, and must be unique ignoring case and spaces (macOS drops spaces in the CloudStorage folder name).
 - Rename re-registers the same domain with the new name; macOS renames the CloudStorage folder in place. Rename waits until no uploads or backups into that vault are running.
-- The CLI and the Windows/Linux apps still use the single legacy vault (vault #1).
+- CLI, Windows and Linux (1.2.0+) use the same profile model and name rules. Each platform migrates its existing single vault into vault #1 ("CryptoMako") on first run, idempotently and without re-entering credentials:
+  - macOS CLI: `~/.config/cryptomako/vaults.json` (`cryptomako vaults list|add|remove|rename|use`, `--vault NAME`; `vaults list --app` shows the app's vaults read-only). Per-vault secrets: `CRYPTOMAKO_PASSWORD_<NAME>` / `CRYPTOMAKO_SECRET_KEY_<NAME>`, falling back to the unsuffixed variables.
+  - Linux: `~/.config/cryptomako/vaults.json`, same commands and env vars; `cryptomako mount --vault NAME`.
+  - Windows: `%APPDATA%\CryptoMako\vaults.json`; Desktop vault picker (New / Rename / Remove) and `cryptomako vaults …` / `cryptomako cred set password --vault NAME`. Secrets live in Credential Manager as `CRYPTOMAKO_PASSWORD.<id>` (vault #1 keeps the old accounts).
+- Upload counts and status are per vault (vault cards, menu-bar vault submenus); the menu bar header shows the total across vaults.
+
+### Create a new vault (1.2.0+)
+
+In **Add Vault**, once the connection is filled in CryptoMako checks the prefix for `vault.cryptomator`. When nothing is there it offers **Create New Vault**: password + confirmation with a strength hint, and a warning that the password can't be recovered (use Back Up Vault Key afterwards). It writes a standard Cryptomator format-8 vault (`masterkey.cryptomator` with scrypt, signed `vault.cryptomator`, root `d/…/dirid.c9r`), refuses if any vault file already exists, never overwrites, then unlocks it to verify. CLI: `cryptomako create [--local DIR | S3 flags] [--add-as NAME]` (password from `CRYPTOMAKO_PASSWORD`, never printed).
+
+### Backup destinations (1.2.0+)
+
+Each Backup source row reads *source folder → vault* with a vault chip (bucket in secondary text) and a warning when that vault is locked or was removed; sources pointing at a removed vault are skipped, not silently redirected. **Backup all** confirms the plan (which source goes to which vault) and progress lines show the destination.
 
 ### Back up a vault key (1.1.0+)
 

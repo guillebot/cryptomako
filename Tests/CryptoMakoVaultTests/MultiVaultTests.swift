@@ -294,7 +294,10 @@ final class MultiVaultTests: XCTestCase {
         picked.destinationVaultID = "work"
         XCTAssertEqual(BackupDestinations.effectiveVaultID(for: picked, store: store), "work")
         picked.destinationVaultID = "deleted"
-        XCTAssertEqual(BackupDestinations.effectiveVaultID(for: picked, store: store), "v1", "removed vault falls back")
+        XCTAssertNil(BackupDestinations.effectiveVaultID(for: picked, store: store), "removed vault: no silent fallback")
+        XCTAssertEqual(BackupDestinations.resolve(picked, store: store), .missing("deleted"))
+        XCTAssertEqual(BackupDestinations.missingDestination([picked, old.sources[0]], store: store).map(\.id), [picked.id])
+        XCTAssertEqual(BackupDestinations.resolve(old.sources[0], store: VaultProfilesStore()), .noVaults)
         let data = try JSONEncoder().encode(BackupSourcesStore(sources: [picked]))
         XCTAssertEqual(try JSONDecoder().decode(BackupSourcesStore.self, from: data).sources[0].destinationVaultID, "deleted")
     }
