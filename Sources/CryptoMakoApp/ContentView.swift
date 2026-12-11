@@ -27,7 +27,7 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                     TabView(selection: $tabs.selection) {
                         VaultTabView()
-                            .tabItem { Label("Vault", systemImage: "lock.rectangle.stack") }
+                            .tabItem { Label("Vaults", systemImage: "lock.rectangle.stack") }
                             .tag(VaultAppModel.MainTab.vault)
                         BackupView(syncEngine: model.backupSync)
                             .tabItem { Label("Backup", systemImage: "externaldrive.badge.timemachine") }
@@ -81,47 +81,47 @@ private struct AppTextSizeModifier: ViewModifier {
     }
 }
 
+// MARK: - Vaults tab
+
+/// First tab: one card per vault (name, location, status pill, Unlock / Mount /
+/// Lock / Show in Finder, rename, details) plus Add Vault and Lock All.
 struct VaultTabView: View {
-    @State private var deleteRootName = "backupsfotosfamilia"
-    @State private var confirmDeleteRoot = false
-    @State private var deleteRootConfirmTyped = ""
-    @State private var showTransferFailures = false
     @EnvironmentObject private var model: VaultAppModel
+    @State private var showAddVault = false
+    @State private var showTransferFailures = false
 
     var body: some View {
-        vaultTab
-    }
-
-    private var vaultTab: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Keep chrome visible when the window is short; listing shrinks away first.
-            VStack(alignment: .leading, spacing: 12) {
-                header
-                if !model.connectivityBanner.isEmpty {
-                    connectivityBanner
-                }
-                transferStrip
-                if model.isUnlocked {
-                    sessionBanner
-                } else {
-                    credentialsForm
-                }
-                controls
-                FreeUpSpaceStatusView(reclaimer: model.spaceReclaimer)
+            header
+            transferStrip
+            FreeUpSpaceStatusView(reclaimer: model.spaceReclaimer)
+            if !model.detail.isEmpty {
                 Text(model.detail)
                     .appFont(.caption)
+                    .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .layoutPriority(1)
-            .fixedSize(horizontal: false, vertical: true)
-
-            listingView
-                .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
-                .layoutPriority(0)
+            if model.vaults.isEmpty {
+                emptyState
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(model.vaults) { vault in
+                            VaultCardView(vault: vault)
+                        }
+                    }
+                    .padding(.bottom, 8)
+                }
+                .frame(minHeight: 0, maxHeight: .infinity)
+            }
         }
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .sheet(isPresented: $showAddVault) {
+            VaultEditorSheet(mode: .add)
+                .environmentObject(model)
+        }
     }
 
     private var header: some View {
@@ -129,102 +129,51 @@ struct VaultTabView: View {
             BrandIcon.swiftUIImage
                 .resizable()
                 .interpolation(.high)
-                .frame(width: 56, height: 56)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .center, spacing: 10) {
-                    Text("CryptoMako").appFont(.title)
-                    Spacer()
-                    Text(model.status.rawValue)
-                        .appFont(.headline)
-                        .foregroundStyle(model.status.color)
-                    if model.isUnlocked {
-                        Button("Lock") { model.lock() }
-                            .disabled(model.busy)
-                            .help(VaultAppModel.lockFinderNote)
-                    } else {
-                        Button("Unlock") { Task { await model.unlock(listMode: .root) } }
-                            .disabled(model.busy)
-                            .keyboardShortcut(.defaultAction)
-                    }
-                }
-                if model.isUnlocked {
-                    Text("Signed in as \(model.sessionUser)")
-                        .appFont(.subheadline, weight: .medium)
-                    Text(VaultAppModel.lockFinderNote)
-                        .appFont(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("A Cryptomator format-8 vault, decrypted in-process.")
-                        .foregroundStyle(.secondary)
-                }
-                pipelineStatus
-            }
-        }
-    }
-
-    private var pipelineStatus: some View {
-        HStack(spacing: 16) {
-            stageLamp(
-                symbol: model.storageLampSymbol,
-                title: model.storageLampLabel,
-                subtitle: model.storageConnectivitySubtitle,
-                lamp: model.storageLamp
-            )
-            stageLamp(
-                symbol: "lock.open.fill",
-                title: "Vault",
-                subtitle: model.vaultLamp == .on ? "Unlocked" : (model.vaultLamp == .pending ? "Unlocking…" : "Locked"),
-                lamp: model.vaultLamp
-            )
-            stageLamp(
-                symbol: "macwindow",
-                title: "Finder",
-                subtitle: model.finderLamp == .on ? "Mounted" : "Not mounted",
-                lamp: model.finderLamp
-            )
-            Spacer(minLength: 0)
-        }
-        .padding(.top, 2)
-    }
-
-    private func stageLamp(symbol: String, title: String, subtitle: String, lamp: VaultAppModel.StageLamp) -> some View {
-        HStack(spacing: 8) {
-            ZStack {
-                Circle()
-                    .fill(lamp.color.opacity(0.18))
-                    .frame(width: 32, height: 32)
-                Image(systemName: symbol)
-                    .appFont(.body, weight: .semibold)
-                    .foregroundStyle(lamp.color)
-            }
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title)
-                    .appFont(.caption, weight: .semibold)
-                Text(subtitle)
-                    .appFont(.caption2)
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .shadow(color: .black.opacity(0.18), radius: 3, y: 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Vaults").appFont(.title)
+                Text(summaryLine)
+                    .appFont(.caption)
                     .foregroundStyle(.secondary)
             }
+            Spacer()
+            if model.anyUnlocked && model.vaults.count > 1 {
+                Button("Lock All") { model.lockAll() }
+                    .help("Lock every vault and disconnect them in Finder.")
+            }
+            Button {
+                showAddVault = true
+            } label: {
+                Label("Add Vault", systemImage: "plus")
+            }
+            .help("Add another Cryptomator vault on an S3-compatible bucket.")
         }
-        .help("\(title): \(subtitle)")
     }
 
+    private var summaryLine: String {
+        let n = model.vaults.count
+        let unlocked = model.vaults.filter(\.isUnlocked).count
+        let mounted = model.vaults.filter(\.isMounted).count
+        if n == 0 { return "Cryptomator format-8 vaults, decrypted on this Mac." }
+        return "\(n) vault\(n == 1 ? "" : "s") · \(unlocked) unlocked · \(mounted) in Finder"
+    }
 
-    private var connectivityBanner: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "wifi.slash")
-                .foregroundStyle(.red)
-            Text(model.connectivityBanner)
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "lock.rectangle.stack")
+                .font(.system(size: 40))
+                .foregroundStyle(.secondary)
+            Text("No vaults yet").appFont(.title3, weight: .semibold)
+            Text("Add a Cryptomator vault on an S3-compatible bucket. It appears in Finder under Locations once unlocked.")
                 .appFont(.callout)
-                .foregroundStyle(.red)
-                .textSelection(.enabled)
-            Spacer(minLength: 0)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("Add Vault…") { showAddVault = true }
+                .keyboardShortcut(.defaultAction)
         }
-        .padding(10)
-        .background(Color.red.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .accessibilityLabel("S3 connectivity warning")
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var transferStrip: some View {
@@ -275,143 +224,337 @@ struct VaultTabView: View {
                 .environmentObject(model)
         }
     }
+}
 
-    private var sessionBanner: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "person.crop.circle.fill")
-                .appFont(.title)
-                .foregroundStyle(.teal)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(model.sessionUser)
-                    .appFont(.headline)
-                Text(model.sessionLocation)
-                    .appFont(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-            }
-            Spacer()
-            Toggle(
-                "Auto reconnect",
-                isOn: Binding(
-                    get: { model.settings.autoReconnect },
-                    set: { model.settings.autoReconnect = $0; model.onAutoReconnectChanged() }
-                )
-            )
-            .toggleStyle(.checkbox)
-            .help("Reconnect when the S3 endpoint becomes reachable again.")
-        }
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-    }
+/// One vault card. Observes only its own vault.
+struct VaultCardView: View {
+    @EnvironmentObject private var model: VaultAppModel
+    @ObservedObject var vault: VaultController
+    @State private var showPasswordPrompt = false
+    @State private var typedPassword = ""
+    @State private var showRename = false
+    @State private var showEdit = false
+    @State private var showDetails = false
+    @State private var confirmRemove = false
+    @State private var alertMessage: String?
+    @State private var recreateOffer: String?
 
-    private var credentialsForm: some View {
-        Form {
-            Picker("Storage", selection: $model.settings.storageMode) {
-                Text("Local").tag(VaultSettings.StorageMode.local)
-                Text("S3").tag(VaultSettings.StorageMode.s3)
-            }
-            .pickerStyle(.segmented)
-
-            if model.settings.storageMode == .local {
-                TextField("Local vault directory", text: $model.settings.localVaultPath)
-                HStack {
-                    Button("Choose…") { model.chooseLocalVault() }
-                    Text("Directory that contains vault.cryptomator")
-                        .foregroundStyle(.secondary)
-                        .appFont(.caption)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: vault.isMounted ? "externaldrive.fill.badge.checkmark" : (vault.isUnlocked ? "lock.open.fill" : "lock.fill"))
+                    .foregroundStyle(vault.pill.color)
+                Text(vault.name)
+                    .appFont(.title3, weight: .semibold)
+                    .lineLimit(1)
+                Button {
+                    showRename = true
+                } label: {
+                    Image(systemName: "pencil")
                 }
-            } else {
-                TextField("Endpoint", text: $model.settings.endpoint)
-                TextField("Region", text: $model.settings.region)
-                TextField("Bucket", text: $model.settings.bucket)
-                TextField("Vault prefix (folder with vault.cryptomator)", text: $model.settings.prefix)
-                Text("Object key the app will fetch: \(model.settings.vaultObjectKeyPreview)")
+                .buttonStyle(.borderless)
+                .help("Rename (the name shown in Finder)")
+                .popover(isPresented: $showRename, arrowEdge: .bottom) {
+                    RenameVaultPopover(vault: vault, isPresented: $showRename) { result in
+                        handleRename(result)
+                    }
+                    .environmentObject(model)
+                }
+                StatusPill(pill: vault.pill)
+                Spacer()
+                actionButtons
+                moreMenu
+            }
+            Text(vault.profile.locationSummary)
+                .appFont(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+            if !vault.connectivityBanner.isEmpty {
+                Label(vault.connectivityBanner, systemImage: "wifi.slash")
                     .appFont(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                Text("Leave prefix empty only if vault.cryptomator is at the bucket root. Non-empty values get a trailing slash on save.")
+                    .foregroundStyle(.red)
+            }
+            if !vault.detail.isEmpty {
+                Text(vault.detail)
                     .appFont(.caption2)
                     .foregroundStyle(.secondary)
-                TextField("Access key", text: $model.settings.accessKey)
-                SecureField("Secret key", text: $model.secretKey)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
             }
+            DisclosureGroup(isExpanded: $showDetails) {
+                VaultDetailsView(vault: vault)
+                    .padding(.top, 6)
+            } label: {
+                Text("Details").appFont(.caption, weight: .medium)
+            }
+        }
+        .padding(14)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.secondary.opacity(0.15))
+        )
+        .sheet(isPresented: $showEdit) {
+            VaultEditorSheet(mode: .edit(vault))
+                .environmentObject(model)
+        }
+        .alert("Remove \(vault.name)?", isPresented: $confirmRemove) {
+            Button("Remove", role: .destructive) {
+                Task {
+                    if let problem = await model.removeVault(vault) { alertMessage = problem }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This locks the vault, removes it from Finder (downloaded copies on this Mac go away) and forgets its saved password and keys. Nothing is deleted from the bucket; you can add it again later.")
+        }
+        .alert("CryptoMako", isPresented: Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(alertMessage ?? "")
+        }
+        .alert("Finder kept the old name", isPresented: Binding(get: { recreateOffer != nil }, set: { if !$0 { recreateOffer = nil } })) {
+            Button("Re-create Finder location") {
+                Task {
+                    if let problem = await vault.recreateFinderLocation() { alertMessage = problem }
+                }
+            }
+            Button("Later", role: .cancel) {}
+        } message: {
+            Text("The vault is renamed in CryptoMako, but Finder refused to rename its location (\(recreateOffer ?? "")). Re-creating the location applies the new name. Files you downloaded will download again when you open them. It only runs when no uploads are in flight.")
+        }
+        .popover(isPresented: $showPasswordPrompt, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Unlock \(vault.name)").appFont(.headline)
+                SecureField("Vault password", text: $typedPassword)
+                    .frame(width: 260)
+                    .onSubmit { submitPassword() }
+                HStack {
+                    Button("Edit connection…") {
+                        showPasswordPrompt = false
+                        showEdit = true
+                    }
+                    Spacer()
+                    Button("Cancel") { showPasswordPrompt = false }
+                    Button("Unlock") { submitPassword() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(typedPassword.isEmpty)
+                }
+            }
+            .padding(14)
+        }
+    }
 
-            SecureField("Vault password", text: $model.password)
+    private func submitPassword() {
+        guard !typedPassword.isEmpty else { return }
+        vault.password = typedPassword
+        typedPassword = ""
+        showPasswordPrompt = false
+        Task {
+            if !(await vault.unlockFromMenu()), !vault.settings.isComplete {
+                showEdit = true
+            }
+        }
+    }
 
+    private func handleRename(_ result: VaultController.RenameResult) {
+        switch result {
+        case .renamed, .refused:
+            break
+        case .finderKeptOldName(let why):
+            recreateOffer = why
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        if vault.isUnlocked {
+            if vault.isMounted {
+                Button("Show in Finder") { Task { await vault.showInFinder() } }
+            } else if vault.bundledApp {
+                Button("Mount") { Task { await vault.mount() } }
+                    .disabled(vault.busy || vault.isUnmounting)
+            }
+            Button("Lock") { vault.lock() }
+                .disabled(vault.busy)
+                .help(VaultController.lockFinderNote)
+        } else {
+            Button("Unlock") {
+                Task {
+                    if vault.hasSavedCredentials {
+                        if !(await vault.unlockFromMenu()) && !vault.hasSavedCredentials {
+                            showPasswordPrompt = true
+                        }
+                    } else if !vault.settings.isComplete && !vault.settings.isLocal {
+                        showEdit = true
+                    } else {
+                        showPasswordPrompt = true
+                    }
+                }
+            }
+            .disabled(vault.busy)
+        }
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            Button("Edit Connection…") { showEdit = true }
+            Button("Rename…") { showRename = true }
+            Divider()
+            Button("Refresh Finder") { Task { await vault.refreshFinderMount() } }
+                .disabled(vault.busy || vault.isUnmounting || !vault.isUnlocked)
+            Button(vault.isUnmounting ? "Unmounting…" : "Unmount from Finder") { Task { await vault.unmount() } }
+                .disabled(vault.isUnmounting || !vault.isMounted)
+            Divider()
+            Button("Free Up Space (Whole Vault)") { vault.freeUpSpace(folder: nil) }
+                .disabled(!vault.isUnlocked || !vault.isMounted)
+            Button("Free Up Space in Folder…") { Task { await vault.chooseFolderAndFreeUpSpace() } }
+                .disabled(!vault.isUnlocked || !vault.isMounted)
+            Button("Refresh Finder Permissions (Remove Download)") { Task { await vault.requestFinderCapabilityRefresh() } }
+                .disabled(!vault.isUnlocked || !vault.isMounted)
+            Divider()
+            Button("Remove Vault…", role: .destructive) {
+                if let reason = model.removeBlockedReason(vault) {
+                    alertMessage = reason
+                } else {
+                    confirmRemove = true
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("More actions for \(vault.name)")
+    }
+}
+
+struct StatusPill: View {
+    let pill: VaultController.Pill
+
+    var body: some View {
+        Text(pill.label)
+            .appFont(.caption2, weight: .semibold)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(pill.color.opacity(0.16))
+            .foregroundStyle(pill.color)
+            .clipShape(Capsule())
+            .accessibilityLabel("Status: \(pill.label)")
+    }
+}
+
+/// Rename popover with live validation of the Finder name rules.
+struct RenameVaultPopover: View {
+    @EnvironmentObject private var model: VaultAppModel
+    @ObservedObject var vault: VaultController
+    @Binding var isPresented: Bool
+    var onResult: (VaultController.RenameResult) -> Void
+    @State private var text = ""
+    @State private var error: String?
+    @State private var working = false
+
+    private var problem: String? {
+        VaultFinderName.problem(text, others: model.otherVaultNames(except: vault.id))?.description
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Finder name").appFont(.headline)
+            TextField("Name", text: $text)
+                .frame(width: 260)
+                .onSubmit { apply() }
+            Text(error ?? problem ?? "Shown in the Finder sidebar and as ~/Library/CloudStorage/CryptoMako-\(text.replacingOccurrences(of: " ", with: "")).")
+                .appFont(.caption2)
+                .foregroundStyle(error != nil || problem != nil ? Color.red : Color.secondary)
+                .frame(width: 260, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel") { isPresented = false }
+                Button("Rename") { apply() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(problem != nil || working)
+            }
+        }
+        .padding(14)
+        .onAppear { text = vault.name }
+    }
+
+    private func apply() {
+        guard problem == nil else { return }
+        working = true
+        Task {
+            let result = await vault.rename(to: text)
+            working = false
+            switch result {
+            case .refused(let why):
+                error = why
+            case .renamed, .finderKeptOldName:
+                isPresented = false
+                onResult(result)
+            }
+        }
+    }
+}
+
+/// Session info, listing, delete-root and auto-reconnect for one vault.
+struct VaultDetailsView: View {
+    @ObservedObject var vault: VaultController
+    @State private var deleteRootName = ""
+    @State private var confirmDeleteRoot = false
+    @State private var deleteRootConfirmTyped = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            pipelineStatus
+            if vault.isUnlocked {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "person.crop.circle.fill")
+                        .foregroundStyle(.teal)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(vault.sessionUser).appFont(.callout, weight: .medium)
+                        Text(vault.sessionLocation)
+                            .appFont(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
             Toggle(
                 "Automatic connect / reconnect",
                 isOn: Binding(
-                    get: { model.settings.autoReconnect },
-                    set: { model.settings.autoReconnect = $0; model.onAutoReconnectChanged() }
+                    get: { vault.settings.autoReconnect },
+                    set: { vault.settings.autoReconnect = $0; vault.onAutoReconnectChanged() }
                 )
             )
+            .toggleStyle(.checkbox)
             .help("Unlock on launch and reconnect when the S3 endpoint becomes reachable again (VPN/internet).")
-        }
-    }
-
-    private var controls: some View {
-        HStack {
-            if !model.isUnlocked {
-                Button("Save config") { model.save() }
-                Button("Unlock and list") { Task { await model.unlock(listMode: .recursive) } }
-                    .disabled(model.busy)
-            } else {
-                Button("List root") { Task { await model.refreshListing(listMode: .root) } }
-                    .disabled(model.busy)
-                Button("List recursive") { Task { await model.refreshListing(listMode: .recursive) } }
-                    .disabled(model.busy)
-            }
-            Spacer()
-            if model.bundledApp {
-                Text(model.isMounted ? "Finder: Mounted" : (model.isUnlocked ? "Finder: Mounting…" : "Finder: Off"))
-                    .appFont(.caption)
-                    .foregroundStyle(model.isMounted ? Color.green : Color.secondary)
-                Menu("Finder") {
-                    Button("Mount") { Task { await model.mount() } }
-                        .disabled(model.busy || model.isUnmounting || !model.isUnlocked || model.isMounted)
-                    Button(model.isUnmounting ? "Unmounting…" : "Unmount") { Task { await model.unmount() } }
-                        .disabled(model.isUnmounting)
-                    Button("Refresh") { Task { await model.refreshFinderMount() } }
-                        .disabled(model.busy || model.isUnmounting || !model.isUnlocked)
-                    Divider()
-                    Button("Free up space (whole vault)") { model.freeUpSpace(folder: nil) }
-                        .disabled(!model.isUnlocked || !model.isMounted)
-                    Button("Free up space in folder…") { Task { await model.chooseFolderAndFreeUpSpace() } }
-                        .disabled(!model.isUnlocked || !model.isMounted)
-                    Button("Refresh Finder permissions (Remove Download)") { Task { await model.requestFinderCapabilityRefresh() } }
-                        .disabled(!model.isUnlocked || !model.isMounted)
-                }
-                .fixedSize()
-                .help("Unlocked vaults mount in Finder automatically. Use this menu to unmount, remount, refresh, or free up space (downloaded files become online-only; nothing is deleted from the vault).")
-            }
-        }
-    }
-
-    private var listingView: some View {
-        VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Vault listing (S3 / local ciphertext)")
-                    .appFont(.caption, weight: .semibold)
+                Button("List root") { Task { await vault.refreshListing(listMode: .root) } }
+                    .disabled(vault.busy || !vault.isUnlocked)
+                Button("List recursive") { Task { await vault.refreshListing(listMode: .recursive) } }
+                    .disabled(vault.busy || !vault.isUnlocked)
                 Spacer()
-                if !model.listingLines.isEmpty {
-                    Text("\(model.listingEntryCount) entries")
+                if !vault.listingLines.isEmpty {
+                    Text("\(vault.listingEntryCount) entries")
                         .appFont(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
             ScrollView {
-                Text(model.listingText)
-                    .appFont(.body, design: .monospaced)
+                Text(vault.listingText)
+                    .appFont(.caption, design: .monospaced)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
                     .padding(4)
             }
-            .frame(minHeight: 0, maxHeight: .infinity)
-            .padding(8)
+            .frame(height: 140)
             .background(Color(nsColor: .textBackgroundColor))
             .clipShape(RoundedRectangle(cornerRadius: 6))
-            
             HStack {
                 TextField("Root item to delete", text: $deleteRootName)
                     .textFieldStyle(.roundedBorder)
@@ -419,40 +562,228 @@ struct VaultTabView: View {
                     deleteRootConfirmTyped = ""
                     confirmDeleteRoot = true
                 }
-                .disabled(model.busy || !model.isUnlocked || deleteRootName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .alert(
-                    "Permanently delete from vault?",
-                    isPresented: $confirmDeleteRoot
-                ) {
+                .disabled(vault.busy || !vault.isUnlocked || deleteRootName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .alert("Permanently delete from \(vault.name)?", isPresented: $confirmDeleteRoot) {
                     TextField("Type \(deleteRootName) to confirm", text: $deleteRootConfirmTyped)
                     Button("Delete permanently", role: .destructive) {
                         let target = deleteRootName.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard deleteRootConfirmTyped == target, !target.isEmpty else { return }
-                        Task { await model.deleteRootItem(named: target) }
+                        Task { await vault.deleteRootItem(named: target) }
                         deleteRootConfirmTyped = ""
                     }
                     .disabled(
-                        deleteRootConfirmTyped
-                            != deleteRootName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        deleteRootConfirmTyped != deleteRootName.trimmingCharacters(in: .whitespacesAndNewlines)
                             || deleteRootName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     )
-                    Button("Cancel", role: .cancel) {
-                        deleteRootConfirmTyped = ""
-                    }
+                    Button("Cancel", role: .cancel) { deleteRootConfirmTyped = "" }
                 } message: {
-                    Text(
-                        "This cannot be undone. Type the exact root name \"\(deleteRootName)\" to enable Delete."
-                    )
+                    Text("This cannot be undone. Type the exact root name \"\(deleteRootName)\" to enable Delete.")
                 }
             }
-            .help("Use this for huge folders like backupsfotosfamilia — Finder Trash hits Error -36 while remote deletes run.")
-
-            Text("Finder mount is for viewing and small transfers. Use the Backup tab for bulk folder sync.")
+            .help("For huge folders — Finder Trash hits Error -36 while remote deletes run.")
+            Text("Finder permissions: \(vault.finderPermissionsStatus)")
                 .appFont(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
         }
-        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var pipelineStatus: some View {
+        HStack(spacing: 16) {
+            lamp(
+                symbol: vault.settings.isLocal ? "folder.fill" : "externaldrive.connected.to.line.below",
+                title: vault.settings.isLocal ? "Local" : "S3",
+                subtitle: vault.endpointReachable == false ? "No connectivity" : (vault.storageLamp == .on ? "Connected" : "Not connected"),
+                lamp: vault.storageLamp
+            )
+            lamp(
+                symbol: "lock.open.fill",
+                title: "Vault",
+                subtitle: vault.vaultLamp == .on ? "Unlocked" : (vault.vaultLamp == .pending ? "Unlocking…" : "Locked"),
+                lamp: vault.vaultLamp
+            )
+            lamp(
+                symbol: "macwindow",
+                title: "Finder",
+                subtitle: vault.finderLamp == .on ? "Mounted" : "Not mounted",
+                lamp: vault.finderLamp
+            )
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func lamp(symbol: String, title: String, subtitle: String, lamp: VaultController.StageLamp) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol)
+                .foregroundStyle(lamp.color)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title).appFont(.caption, weight: .semibold)
+                Text(subtitle).appFont(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .help("\(title): \(subtitle)")
+    }
+}
+
+/// Add Vault / Edit Connection sheet.
+struct VaultEditorSheet: View {
+    enum Mode {
+        case add
+        case edit(VaultController)
+    }
+
+    @EnvironmentObject private var model: VaultAppModel
+    @Environment(\.dismiss) private var dismiss
+    let mode: Mode
+
+    @State private var settings = VaultSettings()
+    @State private var secretKey = ""
+    @State private var password = ""
+    @State private var name = ""
+    @State private var nameEdited = false
+    @State private var unlockNow = true
+    @State private var error: String?
+    @State private var working = false
+    @State private var loaded = false
+
+    private var editing: VaultController? {
+        if case .edit(let v) = mode { return v }
+        return nil
+    }
+
+    private var nameProblem: String? {
+        VaultFinderName.problem(name, others: model.otherVaultNames(except: editing?.id))?.description
+    }
+
+    private var connectionProblem: String? {
+        if settings.isLocal { return settings.localVaultPath.isEmpty ? "Choose the vault directory." : nil }
+        if let p = settings.s3EndpointProblem { return p }
+        if settings.bucket.isEmpty { return "Enter the bucket." }
+        if settings.accessKey.isEmpty { return "Enter the access key." }
+        if editing == nil && secretKey.isEmpty { return "Enter the secret key." }
+        return nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(editing == nil ? "Add Vault" : "Edit \(editing?.name ?? "Vault")")
+                .appFont(.title2, weight: .semibold)
+            Form {
+                Section("Connection") {
+                    Picker("Storage", selection: $settings.storageMode) {
+                        Text("S3").tag(VaultSettings.StorageMode.s3)
+                        Text("Local").tag(VaultSettings.StorageMode.local)
+                    }
+                    .pickerStyle(.segmented)
+                    if settings.storageMode == .local {
+                        HStack {
+                            TextField("Local vault directory", text: $settings.localVaultPath)
+                            Button("Choose…") { chooseLocal() }
+                        }
+                        Text("Local vaults are for testing; Finder only mounts S3 vaults.")
+                            .appFont(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        TextField("Endpoint (https://…)", text: $settings.endpoint)
+                        TextField("Region", text: $settings.region)
+                        TextField("Bucket", text: $settings.bucket)
+                        TextField("Vault prefix (folder with vault.cryptomator)", text: $settings.prefix)
+                        Text("Object key: \(settings.vaultObjectKeyPreview)")
+                            .appFont(.caption2)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        TextField("Access key", text: $settings.accessKey)
+                        SecureField(editing == nil ? "Secret key" : "Secret key (leave empty to keep)", text: $secretKey)
+                    }
+                    SecureField(editing == nil ? "Vault password" : "Vault password (leave empty to keep)", text: $password)
+                }
+                if editing == nil {
+                    Section("Finder") {
+                        TextField("Finder name", text: Binding(
+                            get: { name },
+                            set: { name = $0; nameEdited = true }
+                        ))
+                        Text(nameProblem ?? "Shown in Finder → Locations. Letters, numbers, spaces, - _ . ( ); up to \(VaultFinderName.maxLength) characters.")
+                            .appFont(.caption2)
+                            .foregroundStyle(nameProblem == nil ? Color.secondary : Color.red)
+                        Toggle("Unlock and mount in Finder now", isOn: $unlockNow)
+                        Toggle("Automatic connect / reconnect", isOn: $settings.autoReconnect)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            if let error {
+                Text(error).appFont(.caption).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(editing == nil ? "Add Vault" : "Save") { submit() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(working || connectionProblem != nil || (editing == nil && (nameProblem != nil || password.isEmpty)))
+                    .help(connectionProblem ?? nameProblem ?? "")
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 520, minHeight: 560)
+        .onAppear {
+            guard !loaded else { return }
+            loaded = true
+            if let v = editing {
+                settings = v.settings
+            } else {
+                settings = VaultSettings()
+                name = ""
+            }
+        }
+        .onChange(of: settings.bucket) { _, _ in suggestName() }
+        .onChange(of: settings.prefix) { _, _ in suggestName() }
+        .onChange(of: settings.localVaultPath) { _, _ in suggestName() }
+    }
+
+    private func suggestName() {
+        guard editing == nil, !nameEdited else { return }
+        name = VaultFinderName.suggested(for: settings, others: model.vaults.map(\.name))
+    }
+
+    private func chooseLocal() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Select a Cryptomator vault directory (contains vault.cryptomator)."
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.localVaultPath = url.path
+        }
+    }
+
+    private func submit() {
+        error = nil
+        if let v = editing {
+            if v.isUnlocked && v.settings != settings {
+                error = "Lock the vault before changing its connection."
+                return
+            }
+            v.settings = settings
+            if !secretKey.isEmpty { v.secretKey = secretKey }
+            if !password.isEmpty { v.password = password }
+            v.save(persistSecrets: true)
+            v.startConnectivityMonitor()
+            dismiss()
+            return
+        }
+        working = true
+        do {
+            let vault = try model.addVault(name: name, settings: settings, secretKey: secretKey, password: password)
+            if unlockNow {
+                Task { await vault.unlock(listMode: .root) }
+            }
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
+        working = false
     }
 }
 
@@ -609,12 +940,9 @@ struct BackupView: View {
 
     /// Why Backup all / the per-folder buttons cannot start; shown next to them.
     private var startBlockedReason: String? {
-        BackupStartGate.disabledReason(
-            isUnlocked: model.isUnlocked,
-            hasSources: !model.backupSources.isEmpty,
-            isRunning: syncEngine.isRunning,
-            isSyncMode: transferMode == .sync
-        )
+        // Gate on any destination vault being unlocked (per-source destinations).
+        _ = syncEngine.isRunning
+        return model.backupStartBlockedReason
     }
 
     var body: some View {
@@ -658,10 +986,18 @@ struct BackupView: View {
                         .appFont(.caption)
                         .textSelection(.enabled)
                     HStack {
+                        if model.vaults.count > 1 {
+                            SyncVolumeVaultMenu(
+                                vaults: model.vaults.map { VaultChoice(id: $0.id, name: $0.name, unlocked: $0.isUnlocked) },
+                                selectedID: model.syncVolumeVault?.id,
+                                disabled: syncEngine.isRunning,
+                                onSelect: { model.setSyncVolumeVault($0) }
+                            )
+                        }
                         Button(model.fuseMount.isMounted ? "Mounted" : "Mount sync volume") {
                             model.mountSyncVolume()
                         }
-                        .disabled(!model.isUnlocked || model.fuseMount.isMounted)
+                        .disabled(model.syncVolumeVault?.isUnlocked != true || model.fuseMount.isMounted)
                         Button("Unmount") { model.unmountSyncVolume() }
                             .disabled(!model.fuseMount.isMounted)
                     }
@@ -707,9 +1043,19 @@ struct BackupView: View {
                                             .lineLimit(1)
                                             .textSelection(.enabled)
                                     }
-                                    Text("→ Backups/\(source.vaultFolderName)/")
-                                        .appFont(.caption2)
-                                        .foregroundStyle(.tertiary)
+                                    if model.vaults.count > 1 {
+                                        BackupDestinationMenu(
+                                            vaults: model.vaults.map { VaultChoice(id: $0.id, name: $0.name, unlocked: $0.isUnlocked) },
+                                            selectedID: model.destinationVault(for: source)?.id,
+                                            folder: source.vaultFolderName,
+                                            disabled: syncEngine.isRunning,
+                                            onSelect: { model.setDestination($0, for: source.id) }
+                                        )
+                                    } else {
+                                        Text("→ Backups/\(source.vaultFolderName)/")
+                                            .appFont(.caption2)
+                                            .foregroundStyle(.tertiary)
+                                    }
                                     // Previous successful completion stays visible while this
                                     // source (or another) is mid-run; live phase is on the right.
                                     TimelineView(.periodic(from: .now, by: 60)) { context in
@@ -749,7 +1095,7 @@ struct BackupView: View {
                                 Button(runVerb) {
                                     model.startBackupSync(sourceID: source.id)
                                 }
-                                .disabled(!model.isUnlocked || syncEngine.isRunning)
+                                .disabled(model.destinationVault(for: source)?.isUnlocked != true || syncEngine.isRunning)
                                 .help(startBlockedReason ?? (transferMode == .sync
                                       ? "Sync this folder into Backups/\(source.vaultFolderName)/ (puts + delete vault-only files under that folder)"
                                       : "Backup this folder into Backups/\(source.vaultFolderName)/ (put/update only; no vault deletes)"))
@@ -793,7 +1139,7 @@ struct BackupView: View {
                                   ? "Sync every listed folder: put/update then delete vault-only files under each Backups/<folder>/"
                                   : "Backup every listed folder: put/update only (no vault deletes, no source deletes)"))
                         Button("Sync via rclone+FUSE") { model.startRcloneBackupSync() }
-                            .disabled(!model.isUnlocked || model.backupSources.isEmpty || syncEngine.isRunning || !RcloneDriver.isAvailable)
+                            .disabled(model.syncVolumeVault?.isUnlocked != true || model.backupSources.isEmpty || syncEngine.isRunning || !RcloneDriver.isAvailable)
                             .keyboardShortcut(.defaultAction)
                             .help("rclone copy into /Volumes/CryptoMakoSync; FUSE flushes each file to MinIO")
                     }
@@ -1094,5 +1440,78 @@ struct FreeUpSpaceStatusView: View {
                 }
             }
         }
+    }
+}
+
+
+// MARK: - Backup destination pickers
+
+/// Plain value for pickers so rows re-render only when names / lock state change.
+struct VaultChoice: Equatable, Identifiable {
+    let id: String
+    let name: String
+    let unlocked: Bool
+}
+
+/// Per-source destination: a compact pull-down ("→ Vault › Backups/<folder>/").
+/// A Menu, not a Picker: Picker tag projections leaked under Sync progress (see ContentView).
+struct BackupDestinationMenu: View, Equatable {
+    let vaults: [VaultChoice]
+    let selectedID: String?
+    let folder: String
+    let disabled: Bool
+    let onSelect: (String) -> Void
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.vaults == b.vaults && a.selectedID == b.selectedID && a.folder == b.folder && a.disabled == b.disabled
+    }
+
+    var body: some View {
+        let selected = vaults.first { $0.id == selectedID }
+        Menu {
+            ForEach(vaults) { v in
+                Button {
+                    onSelect(v.id)
+                } label: {
+                    if v.id == selectedID {
+                        Label(v.name + (v.unlocked ? "" : " (locked)"), systemImage: "checkmark")
+                    } else {
+                        Text(v.name + (v.unlocked ? "" : " (locked)"))
+                    }
+                }
+            }
+        } label: {
+            Text("→ \(selected?.name ?? "Choose…") › Backups/\(folder)/" + (selected?.unlocked == false ? " (locked)" : ""))
+                .appFont(.caption2)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(disabled)
+        .help("Vault this folder backs up into")
+    }
+}
+
+/// Which vault the optional macFUSE sync volume (rclone) uses.
+struct SyncVolumeVaultMenu: View, Equatable {
+    let vaults: [VaultChoice]
+    let selectedID: String?
+    let disabled: Bool
+    let onSelect: (String) -> Void
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.vaults == b.vaults && a.selectedID == b.selectedID && a.disabled == b.disabled
+    }
+
+    var body: some View {
+        Menu {
+            ForEach(vaults) { v in
+                Button(v.name + (v.unlocked ? "" : " (locked)")) { onSelect(v.id) }
+            }
+        } label: {
+            Text("Vault: \(vaults.first { $0.id == selectedID }?.name ?? "Choose…")")
+        }
+        .fixedSize()
+        .disabled(disabled)
+        .help("The sync volume and rclone write into this vault")
     }
 }

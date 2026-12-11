@@ -10,8 +10,17 @@ import OSLog
 /// why an unlock failed, since every failure has to surface as `notAuthenticated`.
 let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "fileprovider")
 
-/// Owns the unlocked `VaultSession` and a `DirectoryIndex`.
+/// Owns the unlocked `VaultSession` and a `DirectoryIndex` for **one** File
+/// Provider domain. Each domain is one vault (`VaultProfile`, found by domain
+/// identifier in `vaults.json`); its lock gate, Keychain items and settings are
+/// that vault's only. A domain no vault claims is refused (fail closed).
 actor VaultIndex {
+    private let domainIdentifier: String
+
+    init(domainIdentifier: String) {
+        self.domainIdentifier = domainIdentifier
+    }
+
     private var cachedSession: VaultSession?
     /// `VaultLockState.token` the cached session was unlocked under.
     private var cachedToken: String?
@@ -30,7 +39,7 @@ actor VaultIndex {
         index = nil
         let unlocked = try await unlock()
         // The app may have locked while we were unlocking: re-check before caching.
-        guard VaultLockState.cachedSessionValid(cachedToken: state.token, current: VaultLockState.load()) else {
+        guard VaultLockState.cachedSessionValid(cachedToken: state.token, current: VaultLockState.load(from: resolve().files.lockState)) else {
             log.notice("vault locked in the app during extension unlock; refusing")
             throw NSFileProviderError(.notAuthenticated)
         }
@@ -40,8 +49,30 @@ actor VaultIndex {
         return unlocked
     }
 
+    /// What this domain serves. Re-read on every check so a vault added, renamed
+    /// or removed in the app takes effect without restarting the extension.
+    private struct Resolved {
+        var settings: VaultSettings?
+        var files: VaultStateFiles
+        /// False for an orphan domain (no vault claims it): never serve.
+        var known: Bool
+    }
+
+    private func resolve() -> Resolved {
+        guard let store = VaultProfilesStore.load() else {
+            // App not yet launched after upgrading from a single-vault install.
+            return Resolved(settings: VaultSettings.load(), files: .legacy(), known: true)
+        }
+        guard let profile = store.profile(forDomainIdentifier: domainIdentifier) else {
+            return Resolved(settings: nil, files: .orphan(domainIdentifier: domainIdentifier), known: false)
+        }
+        return Resolved(settings: profile.settings, files: profile.stateFiles(), known: true)
+    }
+
     private func requireAppUnlocked() throws -> VaultLockState {
-        let state = VaultLockState.load()
+        let resolved = resolve()
+        // Orphan domains have no lock file of their own: nil = locked.
+        let state = resolved.known ? VaultLockState.load(from: resolved.files.lockState) : nil
         guard VaultLockState.extensionMayServe(state), let state else {
             if cachedSession != nil {
                 log.notice("vault locked in the app; dropping cached extension session")
@@ -90,8 +121,8 @@ actor VaultIndex {
     }
 
     /// Reads the passphrase from the Keychain access group shared with the host app.
-    private func vaultPassword() throws -> String {
-        guard let value = try? CredentialStore.readSharedOrLocal(account: AppIdentifiers.passwordAccount),
+    private func vaultPassword(account: String) throws -> String {
+        guard let value = try? CredentialStore.readSharedOrLocal(account: account),
               !value.isEmpty
         else {
             log.error("no vault password available")
@@ -101,11 +132,12 @@ actor VaultIndex {
     }
 
     private func unlock() async throws -> VaultSession {
-        guard let settings = VaultSettings.load() else {
-            log.error("no settings at \(VaultSettings.cliConfigURL.path, privacy: .private(mask: .hash))")
+        let resolved = resolve()
+        guard resolved.known, let settings = resolved.settings else {
+            log.error("no vault claims this Finder domain; refusing")
             throw NSFileProviderError(.notAuthenticated)
         }
-        let password = try vaultPassword()
+        let password = try vaultPassword(account: resolved.files.passwordAccount)
 
         // Product File Provider is remote-only. Local mode is for CLI/tests — mounting
         // a local vault would encourage CloudStorage materialization as if it were the vault.
@@ -120,7 +152,7 @@ actor VaultIndex {
         }
         let secretKey: String
         do {
-            secretKey = try CredentialStore.readSharedOrLocal(account: AppIdentifiers.secretKeyAccount)
+            secretKey = try CredentialStore.readSharedOrLocal(account: resolved.files.secretKeyAccount)
         } catch {
             log.error("no S3 secret key available")
             throw NSFileProviderError(.notAuthenticated)
@@ -147,11 +179,22 @@ actor VaultIndex {
             prefix: settings.prefix,
             accessKey: settings.accessKey
         )
+        let session: VaultSession
         do {
-            return try await VaultSession.unlock(location: location, passphrase: password, store: store)
+            session = try await VaultSession.unlock(location: location, passphrase: password, store: store)
         } catch {
             log.error("S3 unlock failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
             throw NSFileProviderError(.notAuthenticated)
         }
+        // The domain identifier is `cryptomako.<jti>`: never serve a different vault
+        // under this domain (settings edited to point elsewhere, or a wrong mapping).
+        guard let jti = session.config.jti,
+              AppIdentifiers.domainIdentifier(jti: jti) == domainIdentifier
+        else {
+            log.error("vault id does not match this Finder domain; refusing")
+            try? await store.shutdown()
+            throw NSFileProviderError(.notAuthenticated)
+        }
+        return session
     }
 }

@@ -16,18 +16,19 @@ import UniformTypeIdentifiers
 /// never happen again.
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     private let domain: NSFileProviderDomain
-    private let index = VaultIndex()
+    private let index: VaultIndex
     private let refresher: CapabilityRefresher
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
+        self.index = VaultIndex(domainIdentifier: domain.identifier.rawValue)
         self.refresher = CapabilityRefresher(domain: domain)
         super.init()
         // Ask fileproviderd for working-set changes once per launch. A no-op when
         // the anchor is current; after an upgrade it starts the capability refresh
         // for items the system already stores (see WorkingSetRefresh).
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
-        let st = CapabilityRefreshState.load()
+        let st = CapabilityRefreshState.load(from: refresher.files.capabilityRefresh)
         log.notice("extension started v\(version, privacy: .public); capability refresh needed=\(st.needsRefresh(revision: FileProviderCapabilitySets.metadataRevision), privacy: .public) state=\(st.completedRevision ?? "none", privacy: .public) gen \(st.completedGeneration, privacy: .public)/\(st.requestedGeneration, privacy: .public)")
         Task.detached {
             try? await Task.sleep(nanoseconds: 3_000_000_000)

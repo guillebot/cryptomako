@@ -1,0 +1,413 @@
+import Foundation
+
+// MARK: - Per-vault state locations
+
+/// Where one vault keeps its Keychain items and app-group state files.
+///
+/// The vault migrated from a single-vault install (≤ 1.0.23) keeps the exact
+/// legacy names (`vault-password`, `vault-lock-state.json`,
+/// `backup-sync-state.json`, …), so upgrading moves nothing: its credentials,
+/// lock gate, Finder-permission refresh state and backup index are the same
+/// files and items 1.0.23 used. Every other vault gets `-<vaultID>` suffixed
+/// files and `.<vaultID>` suffixed Keychain accounts.
+public struct VaultStateFiles: Sendable, Equatable {
+    /// nil = legacy (unsuffixed) names.
+    public let suffix: String?
+    /// Directory the JSON files live in (app-group container; tests pass a temp dir).
+    public let directory: URL?
+
+    public init(suffix: String?, directory: URL? = VaultStateFiles.appGroupDirectory) {
+        self.suffix = suffix
+        self.directory = directory
+    }
+
+    public static var appGroupDirectory: URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppIdentifiers.appGroup)
+    }
+
+    public static func legacy(directory: URL? = VaultStateFiles.appGroupDirectory) -> VaultStateFiles {
+        VaultStateFiles(suffix: nil, directory: directory)
+    }
+
+    /// State for a registered File Provider domain that no vault profile claims.
+    /// Never the legacy files, never another vault's files.
+    public static func orphan(domainIdentifier: String, directory: URL? = VaultStateFiles.appGroupDirectory) -> VaultStateFiles {
+        let safe = domainIdentifier.unicodeScalars.map { scalar -> String in
+            CharacterSet.alphanumerics.contains(scalar) || scalar == "-" ? String(scalar) : "_"
+        }.joined()
+        return VaultStateFiles(suffix: "orphan-\(safe)", directory: directory)
+    }
+
+    public var isLegacy: Bool { suffix == nil }
+
+    public func url(base: String) -> URL? {
+        let name = suffix.map { "\(base)-\($0).json" } ?? "\(base).json"
+        return directory?.appendingPathComponent(name)
+    }
+
+    public var lockState: URL? { url(base: "vault-lock-state") }
+    public var capabilityRefresh: URL? { url(base: "capability-refresh-v2") }
+    public var capabilityItems: URL? { url(base: "capability-refresh-items") }
+    public var backupSyncState: URL? { url(base: "backup-sync-state") }
+
+    public var secretKeyAccount: String {
+        suffix.map { "\(AppIdentifiers.secretKeyAccount).\($0)" } ?? AppIdentifiers.secretKeyAccount
+    }
+
+    public var passwordAccount: String {
+        suffix.map { "\(AppIdentifiers.passwordAccount).\($0)" } ?? AppIdentifiers.passwordAccount
+    }
+
+    /// Every app-group file this vault owns (for removal of a vault).
+    public var allFiles: [URL] {
+        [lockState, capabilityRefresh, capabilityItems, backupSyncState].compactMap { $0 }
+    }
+}
+
+// MARK: - Profile
+
+/// One remote vault the app knows about. Non-secret; secrets live in the Keychain
+/// under `stateFiles.secretKeyAccount` / `passwordAccount`.
+public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    /// Finder name (File Provider domain displayName). See `VaultFinderName`.
+    public var name: String
+    public var settings: VaultSettings
+    /// `cryptomako.<jti>` once known (first unlock, or adopted from the domain
+    /// 1.0.23 registered). The extension finds its vault by this.
+    public var domainIdentifier: String?
+    /// True only for the vault migrated from a single-vault install: it keeps the
+    /// legacy Keychain names and state files and mirrors its settings into the
+    /// legacy `settings.json` / `~/.config/cryptomako/poc.json` (CLI, Windows docs).
+    public var usesLegacyStorage: Bool
+    public var addedAt: Date
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String,
+        settings: VaultSettings,
+        domainIdentifier: String? = nil,
+        usesLegacyStorage: Bool = false,
+        addedAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.settings = settings
+        self.domainIdentifier = domainIdentifier
+        self.usesLegacyStorage = usesLegacyStorage
+        // Whole seconds: vaults.json stores ISO 8601, so in-memory == on-disk.
+        self.addedAt = Date(timeIntervalSince1970: addedAt.timeIntervalSince1970.rounded(.down))
+    }
+
+    public func stateFiles(directory: URL? = VaultStateFiles.appGroupDirectory) -> VaultStateFiles {
+        usesLegacyStorage ? .legacy(directory: directory) : VaultStateFiles(suffix: id, directory: directory)
+    }
+
+    /// Short "bucket/prefix · host" line for cards and menus.
+    public var locationSummary: String {
+        if settings.isLocal { return settings.localVaultPath }
+        let prefix = settings.normalizedPrefix
+        let host = URL(string: settings.endpoint)?.host ?? settings.endpoint
+        let bucket = settings.bucket.isEmpty ? "<bucket>" : settings.bucket
+        return "\(bucket)/\(prefix) · \(host)"
+    }
+}
+
+// MARK: - Store (vaults.json)
+
+public struct VaultProfilesStore: Codable, Equatable, Sendable {
+    public static let currentVersion = 1
+    public static let fileName = "vaults.json"
+    /// Display name the single 1.0.23 domain was registered with.
+    public static let legacyDomainDisplayName = "CryptoMako"
+
+    public var version: Int
+    public var profiles: [VaultProfile]
+    /// Vault the optional macFUSE sync volume (rclone) is attached to.
+    public var syncVolumeVaultID: String?
+
+    public init(version: Int = VaultProfilesStore.currentVersion, profiles: [VaultProfile] = [], syncVolumeVaultID: String? = nil) {
+        self.version = version
+        self.profiles = profiles
+        self.syncVolumeVaultID = syncVolumeVaultID
+    }
+
+    public static var defaultURL: URL? {
+        VaultStateFiles.appGroupDirectory?.appendingPathComponent(fileName)
+    }
+
+    // MARK: IO
+
+    /// nil when the file is missing or unreadable (pre-migration).
+    public static func load(from url: URL? = defaultURL) -> VaultProfilesStore? {
+        guard let url, let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder.vaultProfiles.decode(VaultProfilesStore.self, from: data)
+    }
+
+    /// Atomic write, then read back and compare before reporting success.
+    public func save(to url: URL? = defaultURL) throws {
+        guard let url else { throw CocoaError(.fileNoSuchFile) }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try JSONEncoder.vaultProfiles.encode(self)
+        try data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        // Verify what is on disk decodes to exactly what we meant to write.
+        let intended = try JSONDecoder.vaultProfiles.decode(VaultProfilesStore.self, from: data)
+        guard let back = Self.load(from: url), back == intended else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
+
+    // MARK: Migration
+
+    public enum MigrationOutcome: Equatable, Sendable {
+        /// vaults.json already existed and decoded; nothing written.
+        case alreadyMigrated
+        /// Created vault #1 from the single-vault settings.
+        case migratedLegacyVault
+        /// No legacy settings either: fresh install with zero vaults.
+        case freshInstall
+        /// vaults.json existed but could not be decoded; moved aside, vault #1 rebuilt from legacy settings.
+        case recoveredFromUnreadableStore
+    }
+
+    /// Idempotent and crash-safe. Never deletes or rewrites any legacy file:
+    /// the migrated vault #1 keeps using the legacy settings, Keychain items and
+    /// state files in place, so a crash at any point leaves 1.0.23's files intact
+    /// and the next launch simply redoes this step.
+    public static func loadOrMigrate(
+        storeURL: URL? = defaultURL,
+        legacySettings: () -> VaultSettings? = { VaultSettings.load() },
+        newID: () -> String = { UUID().uuidString },
+        now: Date = Date()
+    ) throws -> (store: VaultProfilesStore, outcome: MigrationOutcome) {
+        guard let storeURL else { throw CocoaError(.fileNoSuchFile) }
+        var recovered = false
+        if FileManager.default.fileExists(atPath: storeURL.path) {
+            if let existing = load(from: storeURL) {
+                return (existing, .alreadyMigrated)
+            }
+            // Unreadable (truncated / future format): keep it for inspection, never overwrite in place.
+            let aside = storeURL.deletingLastPathComponent()
+                .appendingPathComponent("\(fileName).unreadable-\(Int(now.timeIntervalSince1970))")
+            try? FileManager.default.moveItem(at: storeURL, to: aside)
+            recovered = true
+        }
+        guard let legacy = legacySettings(), legacy.hasAnyConnectionValue else {
+            let empty = VaultProfilesStore()
+            try empty.save(to: storeURL)
+            return (empty, recovered ? .recoveredFromUnreadableStore : .freshInstall)
+        }
+        let first = VaultProfile(
+            id: newID(),
+            name: legacyDomainDisplayName,
+            settings: legacy,
+            domainIdentifier: nil,
+            usesLegacyStorage: true,
+            addedAt: now
+        )
+        let store = VaultProfilesStore(profiles: [first])
+        try store.save(to: storeURL)
+        return (store, recovered ? .recoveredFromUnreadableStore : .migratedLegacyVault)
+    }
+
+    // MARK: Lookup
+
+    public func profile(id: String?) -> VaultProfile? {
+        guard let id else { return nil }
+        return profiles.first { $0.id == id }
+    }
+
+    public var legacyProfile: VaultProfile? {
+        profiles.first { $0.usesLegacyStorage }
+    }
+
+    /// The vault a File Provider domain serves. The legacy vault also claims a
+    /// domain before its identifier is recorded (1.0.23 registered it under
+    /// `cryptomako.<jti>` before vaults.json existed). nil = orphan: fail closed.
+    public func profile(forDomainIdentifier domainID: String) -> VaultProfile? {
+        if let exact = profiles.first(where: { $0.domainIdentifier == domainID }) {
+            return exact
+        }
+        if let legacy = legacyProfile, legacy.domainIdentifier == nil,
+           domainID.hasPrefix("cryptomako.")
+        {
+            return legacy
+        }
+        return nil
+    }
+
+    /// State files for a domain: its vault's, or an isolated orphan set.
+    public func stateFiles(forDomainIdentifier domainID: String, directory: URL? = VaultStateFiles.appGroupDirectory) -> VaultStateFiles {
+        if let p = profile(forDomainIdentifier: domainID) {
+            return p.stateFiles(directory: directory)
+        }
+        return .orphan(domainIdentifier: domainID, directory: directory)
+    }
+
+    /// Extension-side resolution. Without vaults.json (app not yet launched after
+    /// the upgrade) the only possible vault is the single 1.0.23 one: legacy files.
+    public static func stateFiles(
+        forDomainIdentifier domainID: String,
+        storeURL: URL? = defaultURL,
+        directory: URL? = VaultStateFiles.appGroupDirectory
+    ) -> VaultStateFiles {
+        guard let store = load(from: storeURL) else { return .legacy(directory: directory) }
+        return store.stateFiles(forDomainIdentifier: domainID, directory: directory)
+    }
+
+    /// Adopt the domain 1.0.23 registered for the migrated vault, so it keeps the
+    /// same identifier (same CloudStorage folder, downloads, pending uploads).
+    /// Only when exactly one unclaimed `cryptomako.*` domain exists.
+    @discardableResult
+    public mutating func adoptLegacyDomain(registeredDomainIDs: [String]) -> Bool {
+        guard let idx = profiles.firstIndex(where: { $0.usesLegacyStorage && $0.domainIdentifier == nil }) else {
+            return false
+        }
+        let claimed = Set(profiles.compactMap(\.domainIdentifier))
+        let candidates = registeredDomainIDs.filter { $0.hasPrefix("cryptomako.") && !claimed.contains($0) }
+        guard candidates.count == 1, let id = candidates.first else { return false }
+        profiles[idx].domainIdentifier = id
+        return true
+    }
+
+    /// Which vault owns `domainID` other than `exceptVaultID` (duplicate-vault guard).
+    public func owner(ofDomainIdentifier domainID: String, except exceptVaultID: String) -> VaultProfile? {
+        profiles.first { $0.id != exceptVaultID && $0.domainIdentifier == domainID }
+    }
+}
+
+extension VaultSettings {
+    /// True when a legacy file holds something worth migrating (not an all-default struct).
+    public var hasAnyConnectionValue: Bool {
+        !endpoint.isEmpty || !bucket.isEmpty || !accessKey.isEmpty || !localVaultPath.isEmpty || !prefix.isEmpty
+    }
+}
+
+extension JSONEncoder {
+    static var vaultProfiles: JSONEncoder {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }
+}
+
+extension JSONDecoder {
+    static var vaultProfiles: JSONDecoder {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return d
+    }
+}
+
+// MARK: - Finder name rules
+
+/// Rules for the Finder name (File Provider domain displayName). macOS shows it in
+/// the sidebar and names the folder `~/Library/CloudStorage/CryptoMako-<name>`
+/// with spaces removed (checked with the CMProbe provider: "CMProbe Two" →
+/// `CMProbe-CMProbeTwo`), so uniqueness compares that folder form.
+public enum VaultFinderName {
+    public static let maxLength = 40
+
+    public enum Problem: Equatable, Sendable, CustomStringConvertible {
+        case empty
+        case tooLong
+        case leadingDot
+        case disallowedCharacter(Character)
+        case duplicate(String)
+
+        public var description: String {
+            switch self {
+            case .empty: return "Enter a name."
+            case .tooLong: return "Use at most \(VaultFinderName.maxLength) characters."
+            case .leadingDot: return "The name can't start with a dot."
+            case .disallowedCharacter(let c):
+                let shown = c.unicodeScalars.allSatisfy { CharacterSet.controlCharacters.contains($0) } ? "a control character" : "“\(c)”"
+                return "The name can't contain \(shown). Use letters, numbers, spaces, - _ . ( )."
+            case .duplicate(let other): return "“\(other)” already uses this Finder name."
+            }
+        }
+    }
+
+    /// Trim surrounding whitespace and NFC-normalize.
+    public static func normalize(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+    }
+
+    /// Folder-form key: spaces removed, case-insensitive (APFS default).
+    public static func folderKey(_ name: String) -> String {
+        normalize(name).replacingOccurrences(of: " ", with: "").lowercased()
+    }
+
+    public static func isAllowed(_ c: Character) -> Bool {
+        if c == " " || c == "-" || c == "_" || c == "." || c == "(" || c == ")" { return true }
+        return c.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) }
+            && !c.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+    }
+
+    /// nil = valid. `others` are the names of every *other* vault.
+    public static func problem(_ raw: String, others: [String]) -> Problem? {
+        let name = normalize(raw)
+        if name.isEmpty || name.replacingOccurrences(of: ".", with: "").isEmpty { return .empty }
+        if name.count > maxLength { return .tooLong }
+        if name.hasPrefix(".") { return .leadingDot }
+        if let bad = name.first(where: { !isAllowed($0) }) { return .disallowedCharacter(bad) }
+        let key = folderKey(name)
+        if let clash = others.first(where: { folderKey($0) == key }) { return .duplicate(clash) }
+        return nil
+    }
+
+    /// Default from the bucket (plus the last prefix folder), made valid and unique.
+    public static func suggested(for settings: VaultSettings, others: [String]) -> String {
+        var base: String
+        if settings.isLocal {
+            base = URL(fileURLWithPath: settings.localVaultPath).lastPathComponent
+        } else {
+            base = settings.bucket
+            let last = settings.normalizedPrefix.split(separator: "/").last.map(String.init) ?? ""
+            if !last.isEmpty { base += base.isEmpty ? last : "-\(last)" }
+        }
+        base = String(normalize(base).map { isAllowed($0) ? $0 : "-" })
+        while base.hasPrefix(".") { base.removeFirst() }
+        base = String(base.prefix(maxLength)).trimmingCharacters(in: .whitespaces)
+        if base.isEmpty { base = "Vault" }
+        return uniquified(base, others: others)
+    }
+
+    /// `name`, or `name 2`, `name 3`… until the folder form is unique.
+    public static func uniquified(_ name: String, others: [String]) -> String {
+        let keys = Set(others.map(folderKey))
+        if !keys.contains(folderKey(name)) { return name }
+        var n = 2
+        while true {
+            let suffix = " \(n)"
+            let candidate = String(name.prefix(maxLength - suffix.count)) + suffix
+            if !keys.contains(folderKey(candidate)) { return candidate }
+            n += 1
+        }
+    }
+}
+
+// MARK: - Backup destinations
+
+public enum BackupDestinations {
+    /// Destination vault for a source: its own choice when that vault still exists,
+    /// otherwise the legacy vault (sources from 1.0.23 have none), otherwise the first.
+    public static func effectiveVaultID(for source: BackupSource, store: VaultProfilesStore) -> String? {
+        if let chosen = store.profile(id: source.destinationVaultID) { return chosen.id }
+        return (store.legacyProfile ?? store.profiles.first)?.id
+    }
+
+    /// Sources grouped by destination vault, in vault order, preserving source order.
+    public static func grouped(_ sources: [BackupSource], store: VaultProfilesStore) -> [(vaultID: String, sources: [BackupSource])] {
+        var byVault: [String: [BackupSource]] = [:]
+        for s in sources {
+            guard let v = effectiveVaultID(for: s, store: store) else { continue }
+            byVault[v, default: []].append(s)
+        }
+        return store.profiles.compactMap { p in
+            byVault[p.id].map { (p.id, $0) }
+        }
+    }
+}
