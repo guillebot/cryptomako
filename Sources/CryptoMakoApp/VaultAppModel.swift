@@ -156,9 +156,19 @@ final class VaultAppModel: ObservableObject {
         }
         Task {
             await self.adoptLegacyDomainIfNeeded()
-            // Locked at launch (no auto reconnect): keep Finder disconnected, as 1.0.23 did.
+            // Locked at launch (no auto reconnect): keep Finder disconnected, as 1.0.23 did,
+            // or, with "Remove from Mac when locked", make sure no domain is left registered
+            // (quit or crash before removal finished). Only that vault's own domain.
             for vault in self.vaults where self.bundledApp && !vault.settings.autoReconnect && !vault.isUnlocked {
-                await vault.disconnectFinder(waitForRemoteIdle: false)
+                if LockRemovalLaunchPolicy.shouldRemoveDomainAtLaunch(
+                    removeFromMacWhenLocked: vault.removeFromMacWhenLocked,
+                    willAutoUnlock: false,
+                    domainRegistered: await vault.hasRegisteredDomain()
+                ) {
+                    await vault.lockRemovingFromMac(context: .launch)
+                } else if !vault.removeFromMacWhenLocked {
+                    await vault.disconnectFinder(waitForRemoteIdle: false)
+                }
             }
             await self.disconnectOrphanDomains()
             await self.refreshMountState()
@@ -265,7 +275,7 @@ final class VaultAppModel: ObservableObject {
     /// delete its Keychain items and state files. Nothing is deleted from S3.
     func removeVault(_ vault: VaultController) async -> String? {
         if let reason = removeBlockedReason(vault) { return reason }
-        vault.lock()
+        vault.lock(respectRemoveSetting: false)
         await vault.removeDomain(cleanupLeftoverFolder: true, waitForRemoteIdle: true)
         vault.stopBackgroundWork()
         vault.deleteStoredSecretsAndState()
