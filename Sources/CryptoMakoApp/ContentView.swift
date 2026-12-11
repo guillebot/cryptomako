@@ -764,7 +764,10 @@ struct VaultEditorSheet: View {
             }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }
+                Button("Cancel") {
+                    clearDraft()
+                    dismiss()
+                }
                     .keyboardShortcut(.cancelAction)
                 if creatingNew {
                     Button(working ? "Creating…" : "Create New Vault") { submitCreate() }
@@ -784,13 +787,32 @@ struct VaultEditorSheet: View {
         .onAppear {
             guard !loaded else { return }
             loaded = true
-            if let v = editing {
+            // Restore an unfinished draft (non-secret fields from defaults, secrets
+            // from memory) so switching apps or a rebuilt sheet never loses input.
+            let secrets = VaultEditorSecrets.shared.get(vaultID: draftID)
+            secretKey = secrets.secretKey
+            password = secrets.password
+            confirmPassword = secrets.confirmPassword
+            acknowledgedNoRecovery = secrets.acknowledgedNoRecovery
+            if let draft = Self.draftStore.load(vaultID: draftID) {
+                name = draft.name
+                nameEdited = draft.nameEdited
+                unlockNow = draft.unlockNow
+                settings = draft.settings
+            } else if let v = editing {
                 settings = v.settings
             } else {
                 settings = VaultSettings()
                 name = ""
             }
         }
+        .onChange(of: settings) { _, _ in saveDraft() }
+        .onChange(of: name) { _, _ in saveDraft() }
+        .onChange(of: unlockNow) { _, _ in saveDraft() }
+        .onChange(of: secretKey) { _, _ in saveSecrets() }
+        .onChange(of: password) { _, _ in saveSecrets() }
+        .onChange(of: confirmPassword) { _, _ in saveSecrets() }
+        .onChange(of: acknowledgedNoRecovery) { _, _ in saveSecrets() }
         .onChange(of: settings.bucket) { _, _ in suggestName(); scheduleProbe() }
         .onChange(of: settings.endpoint) { _, _ in scheduleProbe() }
         .onChange(of: settings.region) { _, _ in scheduleProbe() }
@@ -799,6 +821,44 @@ struct VaultEditorSheet: View {
         .onChange(of: settings.storageMode) { _, _ in scheduleProbe() }
         .onChange(of: settings.prefix) { _, _ in suggestName(); scheduleProbe() }
         .onChange(of: settings.localVaultPath) { _, _ in suggestName() }
+    }
+
+    // MARK: Draft (autosave)
+
+    private static let draftStore = VaultEditorDraftStore()
+
+    /// nil = Add Vault; the vault id for Edit Connection.
+    private var draftID: String? { editing?.id }
+
+    private func saveDraft() {
+        guard loaded else { return }
+        if let v = editing, settings == v.settings {
+            Self.draftStore.clear(vaultID: draftID) // nothing changed: no draft to keep
+            return
+        }
+        let draft = VaultEditorDraft(settings: settings, name: name, nameEdited: nameEdited, unlockNow: unlockNow)
+        if editing == nil, draft == VaultEditorDraft(settings: VaultSettings()) {
+            Self.draftStore.clear(vaultID: draftID) // untouched sheet
+            return
+        }
+        Self.draftStore.save(draft, vaultID: draftID)
+    }
+
+    /// Secrets stay in process memory only (never defaults or disk).
+    private func saveSecrets() {
+        guard loaded else { return }
+        var v = VaultEditorSecrets.Values()
+        v.secretKey = secretKey
+        v.password = password
+        v.confirmPassword = confirmPassword
+        v.acknowledgedNoRecovery = acknowledgedNoRecovery
+        VaultEditorSecrets.shared.set(v, vaultID: draftID)
+    }
+
+    /// On Cancel or success.
+    private func clearDraft() {
+        Self.draftStore.clear(vaultID: draftID)
+        VaultEditorSecrets.shared.clear(vaultID: draftID)
     }
 
     /// Add mode, S3, and the bucket/prefix has no vault: offer to create one.
@@ -930,6 +990,7 @@ struct VaultEditorSheet: View {
                 if mount {
                     Task { await vault.unlock(listMode: .root) }
                 }
+                clearDraft()
                 dismiss()
             } catch {
                 self.error = "The vault was created on the bucket, but adding it here failed: \(error.localizedDescription). Use Add Vault with the same connection to open it."
@@ -965,6 +1026,7 @@ struct VaultEditorSheet: View {
             if !password.isEmpty { v.password = password }
             v.save(persistSecrets: true)
             v.startConnectivityMonitor()
+            clearDraft()
             dismiss()
             return
         }
@@ -974,6 +1036,7 @@ struct VaultEditorSheet: View {
             if unlockNow {
                 Task { await vault.unlock(listMode: .root) }
             }
+            clearDraft()
             dismiss()
         } catch {
             self.error = error.localizedDescription

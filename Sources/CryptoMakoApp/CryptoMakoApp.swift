@@ -233,6 +233,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
 
     private weak var window: NSWindow?
     private var occlusionObserver: NSObjectProtocol?
+    private var sheetObservers: [NSObjectProtocol] = []
     /// Whatever delegate SwiftUI installed; every message we do not handle is forwarded to it.
     /// NSWindow holds its delegate weakly, so SwiftUI keeps owning that object.
     nonisolated(unsafe) private weak var forwardedDelegate: NSWindowDelegate?
@@ -321,6 +322,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     /// Occlusion covers orderOut (close), minimize, app hide, other Spaces and full cover.
     private func observeVisibility(of window: NSWindow) {
         if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
+        sheetObservers.forEach(NotificationCenter.default.removeObserver)
+        sheetObservers = []
         occlusionObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification,
             object: window,
@@ -328,12 +331,27 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshVisibility() }
         }
+        // A sheet ending while the window is covered must re-apply the occlusion rule.
+        for name in [NSWindow.didEndSheetNotification, NSWindow.willBeginSheetNotification] {
+            sheetObservers.append(NotificationCenter.default.addObserver(
+                forName: name,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshVisibility() }
+            })
+        }
     }
 
     private func refreshVisibility() {
         guard let window else { return }
-        MainWindowVisibility.shared.update(window.isVisible && window.occlusionState.contains(.visible))
+        MainWindowVisibility.shared.update(MainWindowContentPolicy.keepsContent(
+            isVisible: window.isVisible,
+            occludedVisible: window.occlusionState.contains(.visible),
+            hasSheet: window.attachedSheet != nil || !window.sheets.isEmpty
+        ))
     }
+
 
     private func configureFrame(_ window: NSWindow) {
         let pinned = Self.frameAutosaveName
