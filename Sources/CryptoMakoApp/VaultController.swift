@@ -1043,6 +1043,114 @@ final class VaultController: ObservableObject, Identifiable {
         freeUpSpace(folder: url)
     }
 
+    // MARK: - Vault key backup
+
+    /// Result shown by the card / menu after "Back up vault key…".
+    enum KeyBackupResult: Equatable {
+        case saved(URL)
+        case failed(String)
+    }
+
+    /// Copies masterkey.cryptomator + vault.cryptomator (still passphrase-wrapped,
+    /// never decrypted) into a new folder the user picks. Works locked or unlocked;
+    /// it needs only the saved S3 credentials, never the vault passphrase.
+    func backUpVaultKey() async -> KeyBackupResult? {
+        let panel = NSOpenPanel()
+        panel.title = "Back up vault key"
+        panel.message = "Choose where to save the key files of \(name). A new folder is created there."
+        panel.prompt = "Back Up Here"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        guard panel.runModal() == .OK, let parent = panel.url else { return nil }
+
+        let snapshot = settings
+        var temporary: S3ObjectStore?
+        defer {
+            if let temporary { Task { try? await temporary.shutdown() } }
+        }
+        let store: any ObjectStore
+        let location: VaultLocation
+        if snapshot.isLocal {
+            store = DirectoryObjectStore(root: URL(fileURLWithPath: snapshot.localVaultPath))
+            location = VaultLocation.local(prefix: "")
+        } else {
+            guard snapshot.isComplete, let endpoint = URL(string: snapshot.endpoint) else {
+                return .failed(snapshot.s3EndpointProblem ?? "Endpoint, bucket and access key are required.")
+            }
+            location = VaultLocation(
+                endpoint: endpoint,
+                region: snapshot.region,
+                bucket: snapshot.bucket,
+                prefix: snapshot.prefix,
+                accessKey: snapshot.accessKey
+            )
+            if let activeStore {
+                store = activeStore
+            } else {
+                guard !secretKey.isEmpty else {
+                    return .failed("The S3 secret key is not saved for \(name). Unlock once, then try again.")
+                }
+                let netPrefs = AppPreferences.load()
+                let proxyPassword = try? CredentialStore.readSharedOrLocal(account: AppIdentifiers.proxyPasswordAccount)
+                do {
+                    let s3 = try S3ObjectStore(
+                        settings: S3Settings(
+                            endpoint: endpoint,
+                            region: snapshot.region,
+                            bucket: snapshot.bucket,
+                            accessKey: snapshot.accessKey,
+                            secretKey: secretKey,
+                            pathStyle: true
+                        ),
+                        configureSession: { netPrefs.applyProxy(to: $0, password: proxyPassword) }
+                    )
+                    temporary = s3
+                    store = s3
+                } catch {
+                    return .failed(error.localizedDescription)
+                }
+            }
+        }
+        do {
+            let folder = try await VaultKeyBackup.write(store: store, location: location, vaultName: name, into: parent)
+            Self.log.notice("key backup: saved for vault \(self.id, privacy: .public)")
+            detail = "Saved the vault key files of \(name) to \(folder.lastPathComponent)."
+            return .saved(folder)
+        } catch {
+            Self.log.error("key backup failed: \(error.localizedDescription, privacy: .public)")
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// Shows the outcome with the "useless without the passphrase" note.
+    static func presentKeyBackupResult(_ result: KeyBackupResult, vaultName: String) {
+        let alert = NSAlert()
+        switch result {
+        case .saved(let folder):
+            alert.messageText = "Saved the vault key of \(vaultName)"
+            alert.informativeText = "\(folder.path)\n\n" + VaultKeyBackup.explanation
+            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: "Show in Finder")
+            if alert.runModal() == .alertSecondButtonReturn {
+                NSWorkspace.shared.activateFileViewerSelecting([folder])
+            }
+        case .failed(let message):
+            alert.alertStyle = .warning
+            alert.messageText = "Could not back up the vault key of \(vaultName)"
+            alert.informativeText = message
+            alert.runModal()
+        }
+    }
+
+    func backUpVaultKeyAndReport() async {
+        if let result = await backUpVaultKey() {
+            Self.presentKeyBackupResult(result, vaultName: name)
+        }
+    }
+
     func requestFinderCapabilityRefresh() async {
         guard isUnlocked, isMounted, let domain = domain() else {
             detail = "Unlock and mount the vault before refreshing Finder permissions."

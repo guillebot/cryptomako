@@ -211,6 +211,10 @@ After Unlock + **Mount in Finder**, each vault appears under its Finder name:
 - Rename re-registers the same domain with the new name; macOS renames the CloudStorage folder in place. Rename waits until no uploads or backups into that vault are running.
 - The CLI and the Windows/Linux apps still use the single legacy vault (vault #1).
 
+### Back up a vault key (1.1.0+)
+
+**Back Up Vault Key…** (in a vault card's "…" menu and in the menu bar) copies that vault's `masterkey.cryptomator` and `vault.cryptomator` from the vault root into a new folder named `CryptoMako-<vault name>-key-backup-<yyyy-MM-dd>`. The files are copied byte for byte and never decrypted, they get owner-only permissions (0600, folder 0700), and an existing backup is never overwritten. The files are useless without the vault passphrase. If both this copy and the copy in the bucket are lost, the vault's data is lost.
+
 See [docs/30-m2-file-provider.md](docs/30-m2-file-provider.md) and [docs/60-backup-fuse-rclone.md](docs/60-backup-fuse-rclone.md).
 
 ## Linux (`linux/`)
