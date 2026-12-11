@@ -32,11 +32,12 @@ struct CryptoMakoApp: App {
             }
             // Menu-bar "Finder" menu (visible whenever the CryptoMako window is active).
             CommandMenu("Finder") {
-                Button("Free Up Space (Whole Vault)") { delegate.model.freeUpSpace(folder: nil) }
-                Button("Free Up Space in Folder…") { Task { await delegate.model.chooseFolderAndFreeUpSpace() } }
+                // Acts on the first mounted vault; each vault card's "…" menu has the same items.
+                Button("Free Up Space (Whole Vault)") { delegate.model.focusedVault?.freeUpSpace(folder: nil) }
+                Button("Free Up Space in Folder…") { Task { await delegate.model.focusedVault?.chooseFolderAndFreeUpSpace() } }
                 Divider()
                 Button("Refresh Finder Permissions (Remove Download)") {
-                    Task { await delegate.model.requestFinderCapabilityRefresh() }
+                    Task { await delegate.model.focusedVault?.requestFinderCapabilityRefresh() }
                 }
             }
             CommandGroup(replacing: .appSettings) {
@@ -71,24 +72,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Remount after normal load/auto-unlock below (do not return early).
             Task { @MainActor in
                 for _ in 0..<40 {
-                    if model.isUnlocked { break }
+                    if model.anyUnlocked { break }
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }
-                if !model.isUnlocked {
-                    _ = await model.unlockFromMenu()
+                if !model.anyUnlocked {
+                    _ = await model.unlockAllFromMenu()
                 }
-                await model.refreshFinderMount()
+                await model.refreshFinderMountAll()
                 print(model.detail)
             }
         }
         if CommandLine.arguments.contains("--start-backup-sync") {
             Task { @MainActor in
                 for _ in 0..<40 {
-                    if model.isUnlocked { break }
+                    if model.anyUnlocked { break }
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }
-                if !model.isUnlocked {
-                    _ = await model.unlockFromMenu()
+                if !model.anyUnlocked {
+                    _ = await model.unlockAllFromMenu()
                 }
                 model.startBackupSync()
                 print("backup-sync started: \(model.detail)")
@@ -124,7 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                await self?.model.refreshFinderMount()
+                await self?.model.refreshFinderMountAll()
             }
         }
         // Agents / scripts: `post net.gschimmel.cryptomako.startBackupSync` to run Sync all.
@@ -135,8 +136,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                if !self.model.isUnlocked {
-                    _ = await self.model.unlockFromMenu()
+                if !self.model.anyUnlocked {
+                    _ = await self.model.unlockAllFromMenu()
                 }
                 self.model.startBackupSync()
             }

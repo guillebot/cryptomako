@@ -20,7 +20,7 @@ enum FinderPermissionScanner {
 
     /// Walks, resolves, writes `AppMaterializedList`, records the count in
     /// `CapabilityRefreshState`, then signals the working set.
-    static func run(domain: NSFileProviderDomain) async -> String {
+    static func run(domain: NSFileProviderDomain, files: VaultStateFiles) async -> String {
         guard let manager = NSFileProviderManager(for: domain) else { return "CryptoMako is not mounted in Finder" }
         let root: URL
         do {
@@ -57,21 +57,21 @@ enum FinderPermissionScanner {
                 size: f.size
             ))
         }
-        AppMaterializedList(createdAt: Date(), entries: entries).save()
-        let files = entries.filter { !$0.isDirectory }.count
+        AppMaterializedList(createdAt: Date(), entries: entries).save(to: files.capabilityItems)
+        let fileCount = entries.filter { !$0.isDirectory }.count
         // New list → new generation, so the extension runs a pass that includes it
         // even if one already finished for this revision (1.0.20 ignored the signal).
-        let st = CapabilityRefreshState.update {
+        let st = CapabilityRefreshState.update(at: files.capabilityRefresh) {
             $0.recordAppScan(count: entries.count, revision: FileProviderCapabilitySets.metadataRevision)
         }
         let secs = Int(Date().timeIntervalSince(started))
-        scanLog.notice("finder permissions: \(files, privacy: .public) downloaded file(s), \(entries.count - files, privacy: .public) folder(s), unresolved \(unresolved, privacy: .public), \(secs, privacy: .public)s; requested generation \(st.requestedGeneration, privacy: .public); signalling working set")
+        scanLog.notice("finder permissions: \(fileCount, privacy: .public) downloaded file(s), \(entries.count - fileCount, privacy: .public) folder(s), unresolved \(unresolved, privacy: .public), \(secs, privacy: .public)s; requested generation \(st.requestedGeneration, privacy: .public); signalling working set")
         do {
             try await manager.signalEnumerator(for: .workingSet)
         } catch {
             scanLog.error("finder permissions: signalEnumerator failed: \(String(describing: error), privacy: .public)")
         }
-        return "found \(files) downloaded file(s) in \(entries.count - files) folder(s)"
+        return "found \(fileCount) downloaded file(s) in \(entries.count - fileCount) folder(s)"
     }
 
     private static func identifier(for url: URL, domainID: NSFileProviderDomainIdentifier) async -> String? {

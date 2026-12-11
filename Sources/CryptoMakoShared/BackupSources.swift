@@ -23,6 +23,9 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
     /// When this source last completed a full Sync/Backup run successfully (no cancel/fail).
     /// Nil until the first successful per-source completion. Persisted across launches.
     public var lastFullSyncAt: Date?
+    /// Vault (`VaultProfile.id`) this source backs up into. nil = sources from
+    /// ≤ 1.0.23, which go to the migrated vault #1 (`BackupDestinations`).
+    public var destinationVaultID: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -33,7 +36,8 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
         smbURL: String? = nil,
         smbUsername: String? = nil,
         bookmarkData: Data? = nil,
-        lastFullSyncAt: Date? = nil
+        lastFullSyncAt: Date? = nil,
+        destinationVaultID: String? = nil
     ) {
         self.id = id
         self.path = path
@@ -47,6 +51,7 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
         self.smbUsername = smbUsername
         self.bookmarkData = bookmarkData
         self.lastFullSyncAt = lastFullSyncAt
+        self.destinationVaultID = destinationVaultID
     }
 
     public var isSMB: Bool { kind == .smb }
@@ -65,7 +70,7 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, path, vaultFolderName, addedAt, kind, smbURL, smbUsername, bookmarkData, lastFullSyncAt
+        case id, path, vaultFolderName, addedAt, kind, smbURL, smbUsername, bookmarkData, lastFullSyncAt, destinationVaultID
     }
 
     public init(from decoder: Decoder) throws {
@@ -79,6 +84,7 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
         smbUsername = try c.decodeIfPresent(String.self, forKey: .smbUsername)
         bookmarkData = try c.decodeIfPresent(Data.self, forKey: .bookmarkData)
         lastFullSyncAt = try c.decodeIfPresent(Date.self, forKey: .lastFullSyncAt)
+        destinationVaultID = try c.decodeIfPresent(String.self, forKey: .destinationVaultID)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -92,6 +98,7 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
         try c.encodeIfPresent(smbUsername, forKey: .smbUsername)
         try c.encodeIfPresent(bookmarkData, forKey: .bookmarkData)
         try c.encodeIfPresent(lastFullSyncAt, forKey: .lastFullSyncAt)
+        try c.encodeIfPresent(destinationVaultID, forKey: .destinationVaultID)
     }
 }
 

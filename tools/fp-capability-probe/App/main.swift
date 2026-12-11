@@ -1,15 +1,26 @@
 import FileProvider
 import Foundation
 
-// CMProbe host: add | remove | phase N | mode M | signal | url
-let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier("probe"), displayName: "CMProbe")
+// CMProbe host: add [NAME] | rename NAME | list | remove | phase N | mode M | signal | url
 let args = Array(CommandLine.arguments.dropFirst())
+/// Display name used for add/rename (identifier stays "probe"); default "CMProbe".
+let probeName = (args.first == "add" || args.first == "rename") && args.count > 1 ? args[1] : "CMProbe"
+let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier("probe"), displayName: probeName)
 
 func run() async throws {
     switch args.first {
     case "add":
         try await NSFileProviderManager.add(domain)
         print("added")
+    case "rename":
+        // Re-add with the same identifier and a new displayName (no remove first).
+        try await NSFileProviderManager.add(domain)
+        print("re-added as \(probeName)")
+        print(try await NSFileProviderManager(for: domain)!.getUserVisibleURL(for: .rootContainer).path)
+    case "list":
+        for d in try await NSFileProviderManager.domains() {
+            print("\(d.identifier.rawValue)\t\(d.displayName)\tdisconnected=\(d.isDisconnected)")
+        }
     case "remove":
         try await NSFileProviderManager.remove(domain)
         print("removed")
@@ -23,7 +34,7 @@ func run() async throws {
     case "url":
         print(try await NSFileProviderManager(for: domain)!.getUserVisibleURL(for: .rootContainer).path)
     default:
-        print("usage: add|remove|phase N|mode M|signal|url")
+        print("usage: add [NAME]|rename NAME|list|remove|phase N|mode M|signal|url")
     }
 }
 

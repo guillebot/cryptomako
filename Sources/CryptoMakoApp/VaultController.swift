@@ -1,0 +1,1168 @@
+import AppKit
+import CryptoMakoS3
+import CryptoMakoShared
+import CryptoMakoVault
+import FileProvider
+import Foundation
+import OSLog
+import SwiftUI
+
+/// One vault: its connection settings, secrets, unlocked session, lock gate and
+/// Finder location (File Provider domain). `VaultAppModel` owns a list of these.
+///
+/// Everything here is scoped to this vault: Lock writes only this vault's lock
+/// file and disconnects only its domain; Unlock reads only its Keychain items.
+@MainActor
+final class VaultController: ObservableObject, Identifiable {
+    enum Status: String, Equatable {
+        case locked = "Locked"
+        case connecting = "Connecting…"
+        case unlocked = "Unlocked"
+        case error = "Error"
+
+        var color: Color {
+            switch self {
+            case .locked: return .secondary
+            case .connecting: return .orange
+            case .unlocked: return .green
+            case .error: return .red
+            }
+        }
+
+        var menuStatusColor: NSColor {
+            switch self {
+            case .locked: return .secondaryLabelColor
+            case .connecting: return .systemOrange
+            case .unlocked: return .systemGreen
+            case .error: return .systemRed
+            }
+        }
+
+        var statusItemIndicator: NSColor {
+            switch self {
+            case .locked: return .systemRed
+            case .connecting: return .systemOrange
+            case .unlocked: return .systemGreen
+            case .error: return .systemRed
+            }
+        }
+
+        var menuLabel: String { "Status: \(rawValue)" }
+    }
+
+    enum ListMode {
+        case none
+        case root
+        case recursive
+    }
+
+    /// Pipeline lamp for the main window.
+    enum StageLamp: Equatable {
+        case off, pending, on, failed
+
+        var color: Color {
+            switch self {
+            case .off: return Color.secondary.opacity(0.45)
+            case .pending: return .orange
+            case .on: return .green
+            case .failed: return .red
+            }
+        }
+    }
+
+    /// The card's status pill.
+    enum Pill: Equatable {
+        case locked, unlocking, unlocked, mounted, offline, error
+
+        var label: String {
+            switch self {
+            case .locked: return "Locked"
+            case .unlocking: return "Unlocking…"
+            case .unlocked: return "Unlocked"
+            case .mounted: return "Mounted"
+            case .offline: return "Offline"
+            case .error: return "Error"
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .locked: return .secondary
+            case .unlocking: return .orange
+            case .unlocked: return .blue
+            case .mounted: return .green
+            case .offline, .error: return .red
+            }
+        }
+    }
+
+    // MARK: Identity (persisted in vaults.json)
+
+    let id: String
+    let usesLegacyStorage: Bool
+    let addedAt: Date
+    @Published private(set) var name: String
+    @Published var settings: VaultSettings
+    @Published private(set) var domainIdentifier: String?
+
+    let files: VaultStateFiles
+    weak var app: VaultAppModel?
+
+    var profile: VaultProfile {
+        VaultProfile(
+            id: id,
+            name: name,
+            settings: settings,
+            domainIdentifier: domainIdentifier,
+            usesLegacyStorage: usesLegacyStorage,
+            addedAt: addedAt
+        )
+    }
+
+    // MARK: Session state
+
+    @Published var secretKey = ""
+    @Published var password = ""
+    @Published var status: Status = .locked
+    /// TCP reachability of settings.endpoint (S3). nil = not probed yet / local mode.
+    @Published var endpointReachable: Bool? = nil
+    @Published var connectivityBanner: String = ""
+    @Published var detail = ""
+    @Published var listingLines: [String] = []
+    @Published var jti: String?
+    @Published var busy = false
+    @Published var isUnmounting = false
+    @Published var sessionUser = ""
+    @Published var sessionLocation = ""
+    /// True when this vault's File Provider domain is registered and connected.
+    @Published var isMounted = false
+    /// Where Finder shows this vault (`~/Library/CloudStorage/CryptoMako-<name>`), when mounted.
+    @Published var finderURL: URL?
+
+    /// User wants an unlocked session (Unlock or auto-reconnect on launch); cleared by Lock.
+    private var userWantsUnlocked = false
+    private var connectivityTask: Task<Void, Never>?
+    private var lastReachable: Bool?
+    private var unlockInFlight = false
+    private var capabilityRefreshWatch: Task<Void, Never>?
+
+    /// Kept while unlocked so List / Backup / FUSE can use the session.
+    private(set) var activeSession: VaultSession?
+    private var activeStore: (any ObjectStore)?
+
+    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "vault")
+
+    init(profile: VaultProfile, app: VaultAppModel?) {
+        self.id = profile.id
+        self.usesLegacyStorage = profile.usesLegacyStorage
+        self.addedAt = profile.addedAt
+        self.name = profile.name
+        self.settings = profile.settings
+        self.domainIdentifier = profile.domainIdentifier
+        self.files = profile.stateFiles()
+        self.app = app
+    }
+
+    var bundledApp: Bool {
+        Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    var isUnlocked: Bool { status == .unlocked }
+
+    var pill: Pill {
+        if status == .connecting { return .unlocking }
+        if !settings.isLocal, endpointReachable == false { return .offline }
+        if status == .error { return .error }
+        if isUnlocked { return isMounted ? .mounted : .unlocked }
+        return .locked
+    }
+
+    var listingText: String {
+        if listingLines.isEmpty {
+            return "No listing yet. Unlock or press List root / List recursive."
+        }
+        return listingLines.joined(separator: "\n")
+    }
+
+    var listingEntryCount: Int {
+        Self.entryCount(listingLines)
+    }
+
+    private static func entryCount(_ lines: [String]) -> Int {
+        lines.filter { line in
+            !line.isEmpty
+                && !line.hasPrefix("format=")
+                && !line.hasPrefix("combo=")
+                && !line.hasPrefix("root=")
+                && !line.hasPrefix("jti=")
+                && !line.hasPrefix("…")
+        }.count
+    }
+
+    var storageLamp: StageLamp {
+        if !settings.isLocal, endpointReachable == false { return .failed }
+        if status == .connecting { return .pending }
+        if status == .error && !isUnlocked { return .failed }
+        if activeStore != nil || isUnlocked { return .on }
+        if !settings.isLocal, endpointReachable == true { return .on }
+        return .off
+    }
+
+    var vaultLamp: StageLamp {
+        if status == .connecting { return .pending }
+        if status == .error && !isUnlocked { return .failed }
+        if isUnlocked { return .on }
+        return .off
+    }
+
+    var finderLamp: StageLamp {
+        if isMounted { return .on }
+        if status == .error, detail.lowercased().contains("mount") { return .failed }
+        return .off
+    }
+
+    /// What Lock means for Finder, shown next to the Lock button and after locking.
+    static let lockFinderNote =
+        "Lock disconnects this vault in Finder until you unlock. Files already downloaded stay on this Mac until you use Free up space."
+
+    // MARK: - Launch
+
+    /// Launch bootstrap for this vault. The app marks every vault locked first.
+    func bootstrap(autoUnlock: Bool) {
+        VaultLockState.markLocked(at: files.lockState)
+        secretKey = (try? CredentialStore.readSharedOrLocal(account: files.secretKeyAccount)) ?? ""
+        password = (try? CredentialStore.readSharedOrLocal(account: files.passwordAccount)) ?? ""
+        detail = bundledApp ? "Unlock — Finder mounts automatically." : "Running from swift run. Finder mount needs the signed .app."
+        startConnectivityMonitor()
+        if autoUnlock && settings.autoReconnect {
+            userWantsUnlocked = true
+            Task { await self.attemptAutoUnlock(reason: "launch") }
+        }
+    }
+
+    /// Record the Finder domain 1.0.23 registered for the migrated vault (never overwrites).
+    func adoptDomainIdentifier(_ id: String) {
+        guard domainIdentifier == nil else { return }
+        domainIdentifier = id
+    }
+
+    // MARK: - Persistence
+
+    /// Save settings (vaults.json, plus legacy settings.json/poc.json for the
+    /// migrated vault) and, optionally, secrets to this vault's Keychain items.
+    func save(persistSecrets: Bool = true) {
+        do {
+            settings.normalizeForSave()
+            try app?.persistProfiles()
+            if persistSecrets {
+                if !secretKey.isEmpty {
+                    try CredentialStore.saveSharedOrLocal(secretKey, account: files.secretKeyAccount)
+                }
+                if !password.isEmpty {
+                    try CredentialStore.saveSharedOrLocal(password, account: files.passwordAccount)
+                }
+            }
+            detail = "Saved. Settings are plaintext JSON; secrets are in the Keychain."
+        } catch {
+            status = .error
+            detail = "Save failed: \(error.localizedDescription)"
+        }
+    }
+
+    func chooseLocalVault() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Select a Cryptomator vault directory (contains vault.cryptomator)."
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.storageMode = .local
+            settings.localVaultPath = url.path
+        }
+    }
+
+    func resignFields() {
+        NSApp.keyWindow?.makeFirstResponder(nil)
+    }
+
+    /// Delete this vault's Keychain items and app-group state files (Remove vault).
+    func deleteStoredSecretsAndState() {
+        for account in [files.secretKeyAccount, files.passwordAccount] {
+            CredentialStore.delete(account: account, useAccessGroup: true)
+            CredentialStore.delete(account: account, useAccessGroup: false)
+        }
+        for url in files.allFiles {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    // MARK: - Lock
+
+    func lock() {
+        userWantsUnlocked = false
+        resignFields()
+        // Tell the File Provider extension first: from here on it refuses to unlock,
+        // list, decrypt, or upload this vault (fail closed) and drops any cached
+        // session. Pending Finder uploads are refused, not lost — fileproviderd keeps
+        // them and retries after Unlock reconnects the domain.
+        VaultLockState.markLocked(at: files.lockState)
+        // Stop Backup / rclone / FUSE that use this vault's session before dropping it.
+        app?.vaultWillLock(self)
+        let storeToClose = activeStore
+        activeStore = nil
+        activeSession = nil
+        status = .locked
+        jti = nil
+        sessionUser = ""
+        sessionLocation = ""
+        listingLines = []
+        // Do not keep secrets in memory while locked; Unlock reads the Keychain.
+        secretKey = ""
+        password = ""
+        detail = "Locked. " + Self.lockFinderNote
+        Task {
+            // Disconnect (temporary), never remove: removing the domain deletes local
+            // copies and any change that has not reached the vault yet.
+            await self.disconnectFinder(waitForRemoteIdle: true)
+            let swept = FuseTempFiles.sweep()
+            if swept > 0 {
+                Self.log.notice("lock: removed \(swept, privacy: .public) FUSE temp file(s)")
+            }
+            if let storeToClose, let s3 = storeToClose as? S3ObjectStore {
+                try? await s3.shutdown()
+            }
+        }
+    }
+
+    /// Temporarily disconnect this vault's File Provider domain. Waits (bounded)
+    /// for in-flight uploads first; the extension already refuses new work.
+    func disconnectFinder(waitForRemoteIdle: Bool) async {
+        guard bundledApp else { return }
+        if waitForRemoteIdle {
+            let drained = await TransferMetrics.waitUntilIdle(timeoutSeconds: 45, quietSeconds: 0.75) { _ in }
+            if !drained {
+                Self.log.notice("lock: uploads still in flight after 45s; disconnecting anyway (they resume after Unlock)")
+            }
+        }
+        guard let domainID = domainIdentifier,
+              let domains = try? await NSFileProviderManager.domains() else { return }
+        var failures: [String] = []
+        for domain in domains where domain.identifier.rawValue == domainID && !domain.isDisconnected {
+            guard let manager = NSFileProviderManager(for: domain) else { continue }
+            do {
+                try await manager.disconnect(
+                    reason: "\(name) is locked. Unlock it in CryptoMako to use these files.",
+                    options: .temporary
+                )
+            } catch {
+                failures.append(error.localizedDescription)
+            }
+        }
+        if !failures.isEmpty {
+            Self.log.error("lock: Finder disconnect failed: \(failures.joined(separator: "; "), privacy: .public)")
+            if status == .locked {
+                detail = "Locked, but Finder did not disconnect (\(failures.joined(separator: "; "))). CryptoMako still refuses to open files until you unlock."
+            }
+        }
+        await refreshMountState()
+    }
+
+    /// Reconnect this vault's domain if Lock disconnected it. True when reconnected.
+    @discardableResult
+    func reconnectFinderAfterUnlock() async -> Bool {
+        guard bundledApp, isUnlocked, let domainID = domainIdentifier,
+              let domains = try? await NSFileProviderManager.domains() else { return false }
+        var reconnected = false
+        for domain in domains where domain.identifier.rawValue == domainID && domain.isDisconnected {
+            guard let manager = NSFileProviderManager(for: domain) else { continue }
+            do {
+                try await manager.reconnect()
+                reconnected = true
+            } catch {
+                Self.log.error("unlock: Finder reconnect failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        return reconnected
+    }
+
+    // MARK: - Unlock
+
+    /// Refresh the listing using the already-unlocked session (no passphrase prompt).
+    func refreshListing(listMode: ListMode) async {
+        guard listMode == .root || listMode == .recursive else { return }
+        guard let session = activeSession, status == .unlocked else {
+            await unlock(listMode: listMode)
+            return
+        }
+        busy = true
+        defer { busy = false }
+        do {
+            let lines = try await Self.listing(session: session, listMode: listMode)
+            listingLines = lines
+            let entries = Self.entryCount(lines)
+            detail = listMode == .root
+                ? "Listed root — \(entries) vault entries."
+                : "Listed recursively — \(entries) vault entries."
+        } catch {
+            detail = "List failed: \(error.localizedDescription)"
+        }
+    }
+
+    private static func listing(session: VaultSession, listMode: ListMode) async throws -> [String] {
+        var lines = [
+            "format=\(session.config.format)",
+            "combo=\(session.config.cipherCombo)",
+            "root=\(session.rootCipherPrefix)",
+            "jti=\(session.config.jti ?? "none")",
+        ]
+        switch listMode {
+        case .none:
+            break
+        case .root:
+            lines.append("")
+            for node in try await session.list(dirId: "") {
+                lines.append(node.cleartextName + (node.kind == .directory ? "/" : ""))
+            }
+        case .recursive:
+            lines.append("")
+            let rows = try await session.listRecursive(at: "/", maxEntries: 2_000)
+            for (path, node) in rows {
+                lines.append(path + (node.kind == .directory ? "/" : ""))
+            }
+            if rows.count >= 2_000 {
+                lines.append("… truncated at 2000 entries")
+            }
+        }
+        return lines
+    }
+
+    /// True when the Keychain (or the form) has what Unlock needs.
+    var hasSavedCredentials: Bool {
+        let pw = password.isEmpty ? ((try? CredentialStore.readSharedOrLocal(account: files.passwordAccount)) ?? "") : password
+        if pw.isEmpty { return false }
+        if settings.isLocal { return true }
+        let sk = secretKey.isEmpty ? ((try? CredentialStore.readSharedOrLocal(account: files.secretKeyAccount)) ?? "") : secretKey
+        return settings.isComplete && !sk.isEmpty
+    }
+
+    /// Unlock with saved credentials; false when something must be typed first.
+    @discardableResult
+    func unlockFromMenu() async -> Bool {
+        if secretKey.isEmpty {
+            secretKey = (try? CredentialStore.readSharedOrLocal(account: files.secretKeyAccount)) ?? ""
+        }
+        if password.isEmpty {
+            password = (try? CredentialStore.readSharedOrLocal(account: files.passwordAccount)) ?? ""
+        }
+        guard !password.isEmpty else {
+            detail = "Vault password is required — enter it to unlock."
+            return false
+        }
+        if !settings.isLocal && !settings.isComplete {
+            detail = "Connection settings incomplete — edit the connection first."
+            return false
+        }
+        if !settings.isLocal && secretKey.isEmpty {
+            detail = "Secret key is required for S3 — edit the connection first."
+            return false
+        }
+        await unlock(listMode: .root)
+        return status == .unlocked
+    }
+
+    func unlock(listMode: ListMode) async {
+        if unlockInFlight {
+            detail = "Unlock already in progress…"
+            return
+        }
+        unlockInFlight = true
+        busy = true
+        defer {
+            busy = false
+            unlockInFlight = false
+        }
+        let previousStatus = status
+        status = .connecting
+
+        if secretKey.isEmpty {
+            secretKey = (try? CredentialStore.readSharedOrLocal(account: files.secretKeyAccount)) ?? ""
+        }
+        if password.isEmpty {
+            password = (try? CredentialStore.readSharedOrLocal(account: files.passwordAccount)) ?? ""
+        }
+        guard !password.isEmpty else {
+            status = previousStatus == .unlocked ? .unlocked : .locked
+            detail = "Vault password is required."
+            return
+        }
+
+        let snapshotSettings = settings
+        let snapshotSecret = secretKey
+        let snapshotPassword = password
+
+        let store: any ObjectStore
+        let location: VaultLocation
+        if snapshotSettings.isLocal {
+            store = DirectoryObjectStore(root: URL(fileURLWithPath: snapshotSettings.localVaultPath))
+            location = VaultLocation.local(prefix: "")
+        } else {
+            guard snapshotSettings.isComplete, let endpoint = URL(string: snapshotSettings.endpoint) else {
+                status = .error
+                detail = snapshotSettings.s3EndpointProblem
+                    ?? "Endpoint, bucket, and access key are required (or choose a local vault)."
+                return
+            }
+            guard !snapshotSecret.isEmpty else {
+                status = .error
+                detail = "Secret key is required for S3."
+                return
+            }
+            let netPrefs = AppPreferences.load()
+            let proxyPassword = try? CredentialStore.readSharedOrLocal(
+                account: AppIdentifiers.proxyPasswordAccount
+            )
+            do {
+                store = try S3ObjectStore(
+                    settings: S3Settings(
+                        endpoint: endpoint,
+                        region: snapshotSettings.region,
+                        bucket: snapshotSettings.bucket,
+                        accessKey: snapshotSettings.accessKey,
+                        secretKey: snapshotSecret,
+                        pathStyle: true
+                    ),
+                    configureSession: { netPrefs.applyProxy(to: $0, password: proxyPassword) }
+                )
+            } catch {
+                status = .error
+                detail = error.localizedDescription
+                return
+            }
+            location = VaultLocation(
+                endpoint: endpoint,
+                region: snapshotSettings.region,
+                bucket: snapshotSettings.bucket,
+                prefix: snapshotSettings.prefix,
+                accessKey: snapshotSettings.accessKey
+            )
+        }
+
+        do {
+            let session = try await VaultSession.unlock(
+                location: location,
+                passphrase: snapshotPassword,
+                store: store
+            )
+
+            // Finder domain = this vault's jti. Refuse a vault another card already holds.
+            let newDomainID = session.config.jti.map { AppIdentifiers.domainIdentifier(jti: $0) }
+            if let newDomainID, let other = app?.owner(ofDomainIdentifier: newDomainID, except: id) {
+                if let s3 = store as? S3ObjectStore { try? await s3.shutdown() }
+                status = previousStatus == .unlocked ? .unlocked : .error
+                detail = "This is the same vault as “\(other.name)”. Each vault can be added once."
+                return
+            }
+
+            let lines = try await Self.listing(session: session, listMode: listMode)
+
+            let previousDomainID = domainIdentifier
+            if let newDomainID, newDomainID != previousDomainID {
+                domainIdentifier = newDomainID
+                if let previousDomainID {
+                    Self.log.notice("unlock: vault id changed; previous Finder domain left disconnected")
+                    Task { await Self.disconnect(domainID: previousDomainID, reason: "This Finder location belongs to a vault that is no longer configured here.") }
+                }
+            }
+            do {
+                // Record the domain identifier before the extension may serve (it
+                // finds this vault by it), then the secrets.
+                settings = snapshotSettings
+                try app?.persistProfiles()
+                if !snapshotSecret.isEmpty {
+                    try CredentialStore.saveSharedOrLocal(snapshotSecret, account: files.secretKeyAccount)
+                }
+                if !snapshotPassword.isEmpty {
+                    try CredentialStore.saveSharedOrLocal(snapshotPassword, account: files.passwordAccount)
+                }
+            } catch {
+                detail = "Unlocked, but save failed: \(error.localizedDescription)"
+            }
+
+            resignFields()
+            let previousStore = activeStore
+            activeSession = session
+            activeStore = store
+            // Let the File Provider extension serve this vault again (new token).
+            if VaultLockState.markUnlocked(at: files.lockState) == nil {
+                Self.log.error("unlock: could not write the app-group lock state; Finder stays locked")
+            }
+            if let previousStore, let s3 = previousStore as? S3ObjectStore {
+                try? await s3.shutdown()
+            }
+
+            if snapshotSettings.isLocal {
+                let n = URL(fileURLWithPath: snapshotSettings.localVaultPath).lastPathComponent
+                sessionUser = n.isEmpty ? "local vault" : n
+                sessionLocation = snapshotSettings.localVaultPath
+            } else {
+                sessionUser = snapshotSettings.accessKey
+                let prefix = snapshotSettings.prefix.isEmpty ? "/" : snapshotSettings.prefix
+                sessionLocation = "\(snapshotSettings.bucket)\(prefix.hasPrefix("/") ? "" : "/")\(prefix) @ \(snapshotSettings.endpoint)"
+            }
+            jti = session.config.jti
+            listingLines = lines
+            userWantsUnlocked = true
+            status = .unlocked
+            if !settings.isLocal {
+                endpointReachable = true
+                connectivityBanner = ""
+            }
+            if !detail.hasPrefix("Unlocked, but save failed") {
+                let base = snapshotSettings.isLocal ? "Unlock succeeded (local vault)" : "Unlock succeeded"
+                detail = listMode == .none ? "\(base)." : "\(base) — \(Self.entryCount(lines)) vault entries listed."
+            }
+            app?.vaultDidUnlock(self)
+            if bundledApp {
+                Task { await self.mountAfterUnlock() }
+            }
+        } catch {
+            if let s3 = store as? S3ObjectStore {
+                try? await s3.shutdown()
+            }
+            if activeSession == nil {
+                status = .error
+                jti = nil
+                sessionUser = ""
+                sessionLocation = ""
+                listingLines = []
+            } else {
+                status = .unlocked
+            }
+            detail = error.localizedDescription
+        }
+    }
+
+    private static func disconnect(domainID: String, reason: String) async {
+        guard let domains = try? await NSFileProviderManager.domains() else { return }
+        for d in domains where d.identifier.rawValue == domainID && !d.isDisconnected {
+            try? await NSFileProviderManager(for: d)?.disconnect(reason: reason, options: .temporary)
+        }
+    }
+
+    // MARK: - Finder (File Provider domain)
+
+    func domain() -> NSFileProviderDomain? {
+        guard let domainIdentifier else { return nil }
+        return NSFileProviderDomain(
+            identifier: NSFileProviderDomainIdentifier(domainIdentifier),
+            displayName: name
+        )
+    }
+
+    /// Default UX: an unlocked vault appears in Finder without an extra click.
+    func mountAfterUnlock() async {
+        guard bundledApp, isUnlocked else { return }
+        await reconnectFinderAfterUnlock()
+        await refreshMountState()
+        if isMounted {
+            await applyNameIfNeeded()
+            await signalFinderRefresh()
+            startCapabilityRefreshWatch()
+            if !detail.lowercased().contains("mount") {
+                detail = detail.hasSuffix(".") ? String(detail.dropLast()) + "; Finder mounted." : detail + " Finder mounted."
+            }
+            return
+        }
+        await mount()
+    }
+
+    /// Register (or reconnect) **this** vault's domain. Never touches other vaults'
+    /// domains: each vault has its own Finder location.
+    func mount() async {
+        guard isUnlocked else {
+            detail = "Unlock the vault before Mount in Finder."
+            return
+        }
+        guard let domain = domain() else {
+            detail = "No vault id (jti) yet — Unlock again, then Mount in Finder."
+            return
+        }
+        busy = true
+        defer { busy = false }
+        do {
+            let pluginNote = app?.ensureFileProviderExtensionEnabled() ?? ""
+            let existing = (try? await NSFileProviderManager.domains()) ?? []
+            if let mine = existing.first(where: { $0.identifier == domain.identifier }) {
+                // A domain Lock disconnected may hold changes not yet uploaded:
+                // reconnect it, never remove it.
+                if mine.isDisconnected, let manager = NSFileProviderManager(for: mine) {
+                    try await manager.reconnect()
+                }
+                if mine.displayName != name {
+                    try await NSFileProviderManager.add(domain)
+                }
+                detail = "Finder connected. Finder → Locations → \(name). (\(pluginNote))"
+            } else {
+                // Best-effort wipe of a stale folder this vault left behind (no domain owns it).
+                _ = Self.removeCloudStorageLeftover(named: name, registered: existing)
+                try await NSFileProviderManager.add(domain)
+                detail = "Mounted. Finder → Locations → \(name). (\(pluginNote))"
+            }
+            isMounted = true
+            await refreshMountState()
+            await signalFinderRefresh()
+            startCapabilityRefreshWatch()
+        } catch {
+            // Keep vault unlocked — mount is independent of the crypto session.
+            detail = "Vault unlocked, but Finder mount failed: \(error.localizedDescription). Try Refresh Finder."
+            await refreshMountState()
+        }
+    }
+
+    /// Re-add with the current name when Finder still shows an old one (rename while locked).
+    private func applyNameIfNeeded() async {
+        guard let domain = domain(),
+              let existing = try? await NSFileProviderManager.domains(),
+              let mine = existing.first(where: { $0.identifier == domain.identifier }),
+              mine.displayName != name
+        else { return }
+        do {
+            try await NSFileProviderManager.add(domain)
+            await refreshMountState()
+        } catch {
+            Self.log.error("rename: re-adding the domain failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Unmount → wipe leftover → remount so Finder re-lists the vault. Only this vault.
+    func refreshFinderMount() async {
+        guard isUnlocked else {
+            detail = "Unlock before Refresh Finder."
+            return
+        }
+        detail = "Refreshing Finder mount…"
+        await removeDomain(cleanupLeftoverFolder: true, waitForRemoteIdle: false)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        await mount()
+        if isMounted {
+            detail = "Finder refreshed. Open \(name) under Locations — the remote listing should repopulate."
+        }
+    }
+
+    /// Remove this vault's Finder location (after a bounded wait for uploads).
+    func unmount() async {
+        await removeDomain(cleanupLeftoverFolder: true, waitForRemoteIdle: true)
+    }
+
+    func removeDomain(cleanupLeftoverFolder: Bool, waitForRemoteIdle: Bool) async {
+        guard !isUnmounting else { return }
+        isUnmounting = true
+        defer { isUnmounting = false }
+        if waitForRemoteIdle {
+            detail = "Unmounting — waiting briefly for remote uploads to quiet…"
+            let drained = await TransferMetrics.waitUntilIdle(timeoutSeconds: 45, quietSeconds: 0.75) { [weak self] snap in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if snap.inFlight > 0 {
+                        let n = snap.currentName.map { " — \($0)" } ?? ""
+                        self.detail = "Waiting for \(snap.inFlight) remote upload\(snap.inFlight == 1 ? "" : "s")\(n)…"
+                        self.app?.refreshTransfers()
+                    }
+                }
+            }
+            if !drained {
+                let left = TransferMetrics.load().inFlight
+                detail = "Still \(left) remote upload\(left == 1 ? "" : "s") in flight; unmounting Finder anyway (uploads keep running)."
+            }
+        }
+        var removed = false
+        var errors: [String] = []
+        let domains = (try? await NSFileProviderManager.domains()) ?? []
+        if let domainID = domainIdentifier {
+            for d in domains where d.identifier.rawValue == domainID {
+                do {
+                    try await NSFileProviderManager.remove(d)
+                    removed = true
+                } catch {
+                    errors.append(error.localizedDescription)
+                }
+            }
+        }
+        var cleaned = false
+        if cleanupLeftoverFolder {
+            let remaining = (try? await NSFileProviderManager.domains()) ?? []
+            cleaned = Self.removeCloudStorageLeftover(named: name, registered: remaining)
+        }
+        await refreshMountState()
+        if errors.isEmpty {
+            detail = !removed && !cleaned
+                ? "Unmounted (\(name) was not in Finder)."
+                : "Unmounted \(name)\(cleaned ? "; removed local CloudStorage leftover" : "")."
+            isMounted = false
+        } else {
+            detail = "Unmount issues: \(errors.joined(separator: "; "))"
+        }
+    }
+
+    /// The CloudStorage folder macOS uses for a domain named `name`
+    /// (`CryptoMako-<name with spaces removed>`, verified with CMProbe).
+    nonisolated static func cloudStorageFolder(forName name: String) -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/CloudStorage", isDirectory: true)
+            .appendingPathComponent("CryptoMako-\(name.replacingOccurrences(of: " ", with: ""))", isDirectory: true)
+    }
+
+    /// Best-effort delete of a leftover Finder folder **no registered domain uses**.
+    @discardableResult
+    static func removeCloudStorageLeftover(named name: String, registered: [NSFileProviderDomain]) -> Bool {
+        let key = VaultFinderName.folderKey(name)
+        if registered.contains(where: { VaultFinderName.folderKey($0.displayName) == key }) {
+            return false
+        }
+        return removeFolderTree(cloudStorageFolder(forName: name))
+    }
+
+    static func removeFolderTree(_ url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        // Corrupted domain `.Trash` (stale NFS / 65535 ghosts) makes Finder Move-to-Trash
+        // fail with Error -36 before the extension runs: try it first.
+        let trash = url.appendingPathComponent(".Trash", isDirectory: true)
+        if FileManager.default.fileExists(atPath: trash.path) {
+            try? FileManager.default.removeItem(at: trash)
+            if FileManager.default.fileExists(atPath: trash.path) {
+                let quarantine = url.appendingPathComponent(
+                    ".Trash-stale-\(Int(Date().timeIntervalSince1970))",
+                    isDirectory: true
+                )
+                try? FileManager.default.moveItem(at: trash, to: quarantine)
+            }
+        }
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch {
+            if let kids = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: []) {
+                for child in kids { try? FileManager.default.removeItem(at: child) }
+            }
+            try? FileManager.default.removeItem(at: url)
+            return !FileManager.default.fileExists(atPath: url.path)
+        }
+    }
+
+    /// Reconcile the Finder lamp with registered domains.
+    func refreshMountState(domains known: [NSFileProviderDomain]? = nil) async {
+        let domains: [NSFileProviderDomain]
+        if let known {
+            domains = known
+        } else {
+            do {
+                domains = try await NSFileProviderManager.domains()
+            } catch {
+                return
+            }
+        }
+        guard let domainIdentifier else {
+            isMounted = false
+            finderURL = nil
+            return
+        }
+        let mine = domains.first { $0.identifier.rawValue == domainIdentifier }
+        isMounted = mine.map { !$0.isDisconnected } ?? false
+        if isMounted, let mine, let manager = NSFileProviderManager(for: mine) {
+            finderURL = try? await manager.getUserVisibleURL(for: .rootContainer)
+        } else if !isMounted {
+            finderURL = nil
+        }
+    }
+
+    func showInFinder() async {
+        if finderURL == nil { await refreshMountState() }
+        guard let url = finderURL else {
+            detail = "\(name) is not mounted in Finder."
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    /// Backup/FUSE writes go through VaultSession, not the File Provider, so Finder
+    /// keeps a stale listing until we poke the enumerator.
+    func signalFinderRefresh() async {
+        guard let domain = domain(), let manager = NSFileProviderManager(for: domain) else { return }
+        try? await manager.signalEnumerator(for: .rootContainer)
+        try? await manager.signalEnumerator(for: .workingSet)
+    }
+
+    // MARK: - Rename
+
+    enum RenameResult: Equatable {
+        /// Saved; Finder (if mounted) renamed in place.
+        case renamed
+        /// Refused before changing anything.
+        case refused(String)
+        /// Saved, but Finder kept the old name; re-creating the location would fix it.
+        case finderKeptOldName(String)
+    }
+
+    /// Rename = re-add this vault's domain with the same identifier and a new
+    /// displayName. macOS renames the CloudStorage folder in place and keeps the
+    /// domain (same folder inode, downloads, pending changes; checked with CMProbe).
+    /// Refused while uploads are in flight or a backup into this vault is running.
+    func rename(to raw: String) async -> RenameResult {
+        let newName = VaultFinderName.normalize(raw)
+        if let problem = VaultFinderName.problem(newName, others: app?.otherVaultNames(except: id) ?? []) {
+            return .refused(problem.description)
+        }
+        if newName == name { return .renamed }
+        if TransferMetrics.load().inFlight > 0 {
+            return .refused("Wait until uploads finish (Remote idle), then rename.")
+        }
+        if app?.isBackupRunning(into: id) == true {
+            return .refused("A backup into this vault is running. Rename when it finishes.")
+        }
+        let oldName = name
+        name = newName
+        do {
+            try app?.persistProfiles()
+        } catch {
+            name = oldName
+            return .refused("Could not save the name: \(error.localizedDescription)")
+        }
+        guard bundledApp, let domain = domain(),
+              let existing = try? await NSFileProviderManager.domains(),
+              existing.contains(where: { $0.identifier == domain.identifier })
+        else {
+            detail = "Renamed to \(newName). Finder uses the new name when the vault is mounted."
+            return .renamed
+        }
+        do {
+            try await NSFileProviderManager.add(domain)
+            await refreshMountState()
+            detail = "Renamed to \(newName). Finder → Locations → \(newName)."
+            return .renamed
+        } catch {
+            Self.log.error("rename: re-adding the domain failed: \(error.localizedDescription, privacy: .public)")
+            detail = "Renamed to \(newName), but Finder still shows \(oldName)."
+            return .finderKeptOldName(error.localizedDescription)
+        }
+    }
+
+    /// Fallback when Finder refused the in-place rename: remove and re-add the
+    /// location. Only when nothing is uploading; downloaded copies download again.
+    func recreateFinderLocation() async -> String? {
+        if TransferMetrics.load().inFlight > 0 {
+            return "Uploads are still in flight. Wait until Remote idle, then try again."
+        }
+        await removeDomain(cleanupLeftoverFolder: false, waitForRemoteIdle: true)
+        if TransferMetrics.load().inFlight > 0 {
+            return "Uploads started again while re-creating; mount the vault once they finish."
+        }
+        if isUnlocked { await mount() }
+        return nil
+    }
+
+    // MARK: - Delete root item
+
+    /// Permanently delete a top-level vault item by cleartext name (recursive).
+    func deleteRootItem(named rawName: String) async {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            detail = "Enter a root folder or file name to delete."
+            return
+        }
+        guard let session = activeSession, isUnlocked else {
+            detail = "Unlock the vault before deleting."
+            return
+        }
+        busy = true
+        defer { busy = false }
+        detail = "Deleting \(trimmed) from vault (remote)…"
+        do {
+            let kids = try await session.list(dirId: "")
+            guard let node = kids.first(where: { $0.cleartextName == trimmed }) else {
+                detail = "No root item named \(trimmed)."
+                return
+            }
+            final class Counter: @unchecked Sendable {
+                private let lock = NSLock()
+                private var value = 0
+                @discardableResult func inc() -> Int {
+                    lock.lock(); defer { lock.unlock() }
+                    value += 1
+                    return value
+                }
+                var current: Int { lock.lock(); defer { lock.unlock() }; return value }
+            }
+            let counter = Counter()
+            try await session.deleteNode(node, recursive: true) { [trimmed] in
+                let n = counter.inc()
+                if n == 1 || n % 25 == 0 {
+                    Task { @MainActor in
+                        self.detail = "Deleting \(trimmed)… \(n) remote objects removed"
+                    }
+                }
+            }
+            detail = "Deleted \(trimmed) (\(counter.current) remote objects). Refresh Finder or List root."
+            await refreshListing(listMode: .root)
+            await signalFinderRefresh()
+        } catch {
+            detail = "Delete failed: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Free up space / Finder permissions
+
+    func freeUpSpace(folder: URL?, policy: AutoEvictionPolicy? = nil, label: String? = nil) {
+        guard isUnlocked, let session = activeSession else {
+            detail = "Unlock the vault before Free up space."
+            return
+        }
+        guard isMounted, let domain = domain() else {
+            detail = "Mount \(name) in Finder before Free up space."
+            return
+        }
+        guard let reclaimer = app?.spaceReclaimer else { return }
+        let n = label ?? (folder.map { "Free up space in \($0.lastPathComponent)" } ?? "Free up space in \(name)")
+        reclaimer.run(folder: folder, policy: policy, domain: domain, session: session, label: n)
+    }
+
+    func chooseFolderAndFreeUpSpace() async {
+        if finderURL == nil { await refreshMountState() }
+        guard let root = finderURL else {
+            detail = "Mount \(name) in Finder before Free up space."
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "Free up space"
+        panel.message = "Choose a folder in \(name). Downloaded files in it become online-only; nothing is deleted from the vault."
+        panel.prompt = "Free up space"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = root
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        freeUpSpace(folder: url)
+    }
+
+    func requestFinderCapabilityRefresh() async {
+        guard isUnlocked, isMounted, let domain = domain() else {
+            detail = "Unlock and mount the vault before refreshing Finder permissions."
+            return
+        }
+        let before = CapabilityRefreshState.load(from: files.capabilityRefresh)
+        detail = "Refreshing Finder permissions: scanning downloaded files… Previous result: \(Self.describe(before))"
+        let scan = await FinderPermissionScanner.run(domain: domain, files: files)
+        let st = CapabilityRefreshState.load(from: files.capabilityRefresh)
+        detail = "Finder permissions refresh #\(st.requestedGeneration): \(scan). The Finder extension applies it in the background; Remove Download appears within a few minutes. Previous result: \(Self.describe(before))"
+        startCapabilityRefreshWatch()
+    }
+
+    static func describe(_ s: CapabilityRefreshState) -> String {
+        var t = s.lastStatus ?? "never ran"
+        if let at = s.lastStatusAt { t += " (\(at.formatted(date: .abbreviated, time: .shortened)))" }
+        return t
+    }
+
+    var finderPermissionsStatus: String {
+        let s = CapabilityRefreshState.load(from: files.capabilityRefresh)
+        let needed = s.needsRefresh(revision: FileProviderCapabilitySets.metadataRevision)
+        return (needed ? "pending — " : "") + Self.describe(s)
+    }
+
+    /// After mount: scan once if needed and nudge the working set every 5 minutes
+    /// (up to 2 hours) until the extension records completion. Metadata-only.
+    func startCapabilityRefreshWatch() {
+        capabilityRefreshWatch?.cancel()
+        let files = self.files
+        capabilityRefreshWatch = Task { [weak self] in
+            guard let self else { return }
+            let revision = FileProviderCapabilitySets.metadataRevision
+            let st = CapabilityRefreshState.load(from: files.capabilityRefresh)
+            if st.needsRefresh(revision: revision) || st.needsAppScan(revision: revision),
+               st.needsAppScan(revision: revision) || AppMaterializedList.load(from: files.capabilityItems) == nil,
+               let domain = await MainActor.run(body: { self.domain() }) {
+                _ = await FinderPermissionScanner.run(domain: domain, files: files)
+            }
+            for _ in 0..<24 {
+                try? await Task.sleep(nanoseconds: 300_000_000_000)
+                if Task.isCancelled { return }
+                guard CapabilityRefreshState.load(from: files.capabilityRefresh).needsRefresh(revision: revision) else { return }
+                guard await MainActor.run(body: { self.isUnlocked && self.isMounted }) else { continue }
+                await self.signalFinderRefresh()
+            }
+        }
+    }
+
+    // MARK: - Connectivity + auto-reconnect
+
+    func onAutoReconnectChanged() {
+        save(persistSecrets: false)
+        if settings.autoReconnect {
+            userWantsUnlocked = true
+            Task { await attemptAutoUnlock(reason: "preference") }
+        }
+        startConnectivityMonitor()
+    }
+
+    func startConnectivityMonitor() {
+        connectivityTask?.cancel()
+        connectivityTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.probeEndpointOnce()
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+            }
+        }
+    }
+
+    func stopBackgroundWork() {
+        connectivityTask?.cancel()
+        connectivityTask = nil
+        capabilityRefreshWatch?.cancel()
+        capabilityRefreshWatch = nil
+    }
+
+    private func probeEndpointOnce() async {
+        if settings.isLocal {
+            if endpointReachable != nil || !connectivityBanner.isEmpty {
+                endpointReachable = nil
+                connectivityBanner = ""
+            }
+            lastReachable = nil
+            return
+        }
+        let endpoint = settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !endpoint.isEmpty, URL(string: endpoint) != nil else {
+            endpointReachable = nil
+            return
+        }
+        let ok = await S3EndpointProbe.isReachable(endpointURLString: endpoint)
+        let previous = lastReachable
+        lastReachable = ok
+        endpointReachable = ok
+        if ok {
+            if previous == false {
+                connectivityBanner = ""
+                detail = "S3 endpoint reachable again."
+                if settings.autoReconnect, userWantsUnlocked, !isUnlocked, !busy {
+                    await attemptAutoUnlock(reason: "reconnect")
+                }
+            } else if connectivityBanner.lowercased().contains("no connectivity") {
+                connectivityBanner = ""
+            }
+        } else {
+            let host = URL(string: endpoint)?.host ?? endpoint
+            let message = "No connectivity to \(host). Check VPN or internet."
+            connectivityBanner = message
+            if previous != false {
+                detail = message
+            }
+        }
+    }
+
+    private func attemptAutoUnlock(reason: String) async {
+        guard settings.autoReconnect, userWantsUnlocked, !isUnlocked, !busy else { return }
+        if !settings.isLocal, endpointReachable == false { return }
+        detail = reason == "reconnect" ? "Reconnecting to vault…" : "Automatic unlock…"
+        _ = await unlockFromMenu()
+    }
+}

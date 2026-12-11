@@ -13,6 +13,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     /// Last structural snapshot — full NSMenu rebuild only when these change
     /// (or when the menu is about to open). Sync counter ticks update chrome only.
+    private struct VaultRow: Equatable {
+        var id: String
+        var name: String
+        var status: VaultController.Status
+        var mounted: Bool
+        var busy: Bool
+    }
+
     private struct MenuStructure: Equatable {
         var vaultStatus: VaultAppModel.Status
         var detailShown: Bool
@@ -21,6 +29,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         var syncRunning: Bool
         var transferInFlight: Int
         var transferFailed: Int
+        var vaults: [VaultRow]
     }
 
     private var lastStructure: MenuStructure?
@@ -71,17 +80,26 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// The single vault when there is exactly one (menu keeps the 1.0.23 layout).
+    private var soleVault: VaultController? {
+        model.vaults.count == 1 ? model.vaults.first : nil
+    }
+
     private func currentStructure() -> MenuStructure {
-        let detail = model.detail
-        let showDetail = !detail.isEmpty && (model.status == .error || model.status == .connecting)
+        let status = model.aggregateStatus
+        let detail = soleVault?.detail ?? ""
+        let showDetail = !detail.isEmpty && (status == .error || status == .connecting)
         return MenuStructure(
-            vaultStatus: model.status,
+            vaultStatus: status,
             detailShown: showDetail,
-            isUnlocked: model.isUnlocked,
-            busy: model.busy,
+            isUnlocked: model.anyUnlocked,
+            busy: model.anyBusy,
             syncRunning: model.backupSync.isRunning,
             transferInFlight: model.transfer.inFlight,
-            transferFailed: model.transfer.failedPuts
+            transferFailed: model.transfer.failedPuts,
+            vaults: model.vaults.map {
+                VaultRow(id: $0.id, name: $0.name, status: $0.status, mounted: $0.isMounted, busy: $0.busy)
+            }
         )
     }
 
@@ -109,7 +127,15 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         guard let statusItem else { return }
         let xfer = model.transfer
         let sync = model.backupSync
-        var tip = xfer.tooltip + "\n\nVault: \(model.status.rawValue)"
+        var tip = xfer.tooltip
+        if let sole = soleVault {
+            tip += "\n\nVault: \(sole.status.rawValue)"
+        } else {
+            tip += "\n"
+            for v in model.vaults {
+                tip += "\n\(v.name): \(v.pill.label)"
+            }
+        }
         if sync.isRunning {
             let phase = sync.phaseLabel.isEmpty ? "Syncing" : sync.phaseLabel
             tip += "\nBackup Sync: \(phase) · \(sync.progressPercentLabel)"
@@ -156,11 +182,19 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private func populateMenu(_ menu: NSMenu) {
         menu.removeAllItems()
 
+        let aggregate = model.aggregateStatus
         let statusItemMenu = NSMenuItem()
+        let statusText: String
+        if soleVault != nil || model.vaults.isEmpty {
+            statusText = aggregate.menuLabel
+        } else {
+            let unlocked = model.vaults.filter(\.isUnlocked).count
+            statusText = "\(model.vaults.count) vaults · \(unlocked) unlocked"
+        }
         statusItemMenu.attributedTitle = NSAttributedString(
-            string: model.status.menuLabel,
+            string: statusText,
             attributes: [
-                .foregroundColor: model.status.menuStatusColor,
+                .foregroundColor: aggregate.menuStatusColor,
                 .font: NSFont.menuFont(ofSize: 0),
             ]
         )
@@ -169,9 +203,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         statusItemMenu.action = nil
         menu.addItem(statusItemMenu)
 
-        if !model.detail.isEmpty, model.status == .error || model.status == .connecting {
+        if let sole = soleVault, !sole.detail.isEmpty, sole.status == .error || sole.status == .connecting {
             let detailItem = NSMenuItem(
-                title: truncate(model.detail, limit: 64),
+                title: truncate(sole.detail, limit: 64),
                 action: nil,
                 keyEquivalent: ""
             )
@@ -206,30 +240,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         // Finder storage actions live here too: the app usually runs as a menu-bar
         // accessory with its window closed, so the Vault tab's "Finder" pull-down
         // was easy to miss (1.0.19 report: "can't see the menu item anywhere").
-        let finderItem = NSMenuItem(title: "Finder", action: nil, keyEquivalent: "")
-        let finderMenu = NSMenu(title: "Finder")
-        let canAct = model.isUnlocked && model.isMounted
-        for (title, sel) in [
-            ("Free Up Space (Whole Vault)", #selector(freeUpSpaceAll(_:))),
-            ("Free Up Space in Folder…", #selector(freeUpSpaceFolder(_:))),
-            ("Refresh Finder Permissions (Remove Download)", #selector(refreshFinderPermissions(_:))),
-        ] {
-            let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
-            item.target = self
-            item.isEnabled = canAct
-            finderMenu.addItem(item)
+        if let sole = soleVault {
+            let finderItem = NSMenuItem(title: "Finder", action: nil, keyEquivalent: "")
+            finderItem.submenu = finderSubmenu(for: sole, title: "Finder")
+            menu.addItem(finderItem)
+        } else {
+            for vault in model.vaults {
+                let item = NSMenuItem(title: "\(vault.name) — \(vault.pill.label)", action: nil, keyEquivalent: "")
+                item.submenu = vaultSubmenu(for: vault)
+                menu.addItem(item)
+            }
         }
-        finderMenu.addItem(.separator())
-        let status = NSMenuItem(title: truncate("Permissions: \(model.finderPermissionsStatus)", limit: 80), action: nil, keyEquivalent: "")
-        status.isEnabled = false
-        finderMenu.addItem(status)
-        if !canAct {
-            let hint = NSMenuItem(title: "Unlock and mount the vault to use these", action: nil, keyEquivalent: "")
-            hint.isEnabled = false
-            finderMenu.addItem(hint)
-        }
-        finderItem.submenu = finderMenu
-        menu.addItem(finderItem)
 
         menu.addItem(.separator())
 
@@ -276,24 +297,24 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        if model.isUnlocked {
-            let lockItem = NSMenuItem(
-                title: "Lock",
-                action: #selector(lockVault(_:)),
-                keyEquivalent: ""
-            )
-            lockItem.target = self
-            lockItem.isEnabled = !model.busy
-            menu.addItem(lockItem)
-        } else {
-            let unlockItem = NSMenuItem(
-                title: "Unlock",
-                action: #selector(unlockVault(_:)),
-                keyEquivalent: ""
-            )
-            unlockItem.target = self
-            unlockItem.isEnabled = !model.busy
-            menu.addItem(unlockItem)
+        if let sole = soleVault {
+            if sole.isUnlocked {
+                menu.addItem(actionItem("Lock", #selector(lockVault(_:)), vault: sole, enabled: !sole.busy))
+            } else {
+                menu.addItem(actionItem("Unlock", #selector(unlockVault(_:)), vault: sole, enabled: !sole.busy))
+            }
+        } else if !model.vaults.isEmpty {
+            if model.anyUnlocked {
+                let lockAll = NSMenuItem(title: "Lock All", action: #selector(lockAll(_:)), keyEquivalent: "")
+                lockAll.target = self
+                menu.addItem(lockAll)
+            }
+            if model.vaults.contains(where: { !$0.isUnlocked }) {
+                let unlockAll = NSMenuItem(title: "Unlock All", action: #selector(unlockAll(_:)), keyEquivalent: "")
+                unlockAll.target = self
+                unlockAll.isEnabled = !model.anyBusy
+                menu.addItem(unlockAll)
+            }
         }
 
         let quitItem = NSMenuItem(
@@ -308,8 +329,69 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private func updateStatusItemImage() {
         statusItem?.button?.image = BrandIcon.statusBarImage(
-            indicatorColor: model.status.statusItemIndicator
+            indicatorColor: model.aggregateStatus.statusItemIndicator
         )
+    }
+
+    private func actionItem(_ title: String, _ sel: Selector, vault: VaultController, enabled: Bool = true) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+        item.target = self
+        item.representedObject = vault.id
+        item.isEnabled = enabled
+        return item
+    }
+
+    /// Free up space / permissions for one vault (the 1.0.23 "Finder" submenu).
+    private func finderSubmenu(for vault: VaultController, title: String) -> NSMenu {
+        let finderMenu = NSMenu(title: title)
+        finderMenu.autoenablesItems = false
+        let canAct = vault.isUnlocked && vault.isMounted
+        for (t, sel) in [
+            ("Free Up Space (Whole Vault)", #selector(freeUpSpaceAll(_:))),
+            ("Free Up Space in Folder…", #selector(freeUpSpaceFolder(_:))),
+            ("Refresh Finder Permissions (Remove Download)", #selector(refreshFinderPermissions(_:))),
+        ] {
+            finderMenu.addItem(actionItem(t, sel, vault: vault, enabled: canAct))
+        }
+        finderMenu.addItem(.separator())
+        let status = NSMenuItem(title: truncate("Permissions: \(vault.finderPermissionsStatus)", limit: 80), action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        finderMenu.addItem(status)
+        if !canAct {
+            let hint = NSMenuItem(title: "Unlock and mount the vault to use these", action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            finderMenu.addItem(hint)
+        }
+        return finderMenu
+    }
+
+    /// Per-vault submenu when there are several vaults.
+    private func vaultSubmenu(for vault: VaultController) -> NSMenu {
+        let sub = NSMenu(title: vault.name)
+        sub.autoenablesItems = false
+        if vault.isUnlocked {
+            if vault.isMounted {
+                sub.addItem(actionItem("Show in Finder", #selector(showInFinder(_:)), vault: vault))
+            } else {
+                sub.addItem(actionItem("Mount in Finder", #selector(mountVault(_:)), vault: vault, enabled: !vault.busy))
+            }
+            sub.addItem(actionItem("Lock", #selector(lockVault(_:)), vault: vault, enabled: !vault.busy))
+        } else {
+            sub.addItem(actionItem("Unlock", #selector(unlockVault(_:)), vault: vault, enabled: !vault.busy))
+        }
+        sub.addItem(.separator())
+        let finder = NSMenuItem(title: "Finder", action: nil, keyEquivalent: "")
+        finder.submenu = finderSubmenu(for: vault, title: "Finder")
+        sub.addItem(finder)
+        let loc = NSMenuItem(title: truncate(vault.profile.locationSummary, limit: 60), action: nil, keyEquivalent: "")
+        loc.isEnabled = false
+        sub.addItem(loc)
+        return sub
+    }
+
+    private func vault(from sender: Any?) -> VaultController? {
+        let id = (sender as? NSMenuItem)?.representedObject as? String
+        return model.vault(id: id) ?? soleVault
     }
 
     private func truncate(_ text: String, limit: Int) -> String {
@@ -318,8 +400,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func unlockVault(_ sender: Any?) {
+        guard let vault = vault(from: sender) else { return }
         Task { @MainActor in
-            let ok = await model.unlockFromMenu()
+            let ok = await vault.unlockFromMenu()
             if !ok {
                 showWindowHandler()
             }
@@ -328,8 +411,32 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func lockVault(_ sender: Any?) {
-        model.lock()
+        vault(from: sender)?.lock()
         rebuildMenu()
+    }
+
+    @objc private func lockAll(_ sender: Any?) {
+        model.lockAll()
+        rebuildMenu()
+    }
+
+    @objc private func unlockAll(_ sender: Any?) {
+        Task { @MainActor in
+            if !(await model.unlockAllFromMenu()) {
+                showWindowHandler()
+            }
+            rebuildMenu()
+        }
+    }
+
+    @objc private func showInFinder(_ sender: Any?) {
+        guard let vault = vault(from: sender) else { return }
+        Task { @MainActor in await vault.showInFinder() }
+    }
+
+    @objc private func mountVault(_ sender: Any?) {
+        guard let vault = vault(from: sender) else { return }
+        Task { @MainActor in await vault.mount() }
     }
 
     @objc private func showWindow(_ sender: Any?) {
@@ -355,18 +462,20 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func freeUpSpaceAll(_ sender: Any?) {
-        model.freeUpSpace(folder: nil)
+        vault(from: sender)?.freeUpSpace(folder: nil)
         showWindowHandler()
     }
 
     @objc private func freeUpSpaceFolder(_ sender: Any?) {
         showWindowHandler()
-        Task { @MainActor in await model.chooseFolderAndFreeUpSpace() }
+        guard let vault = vault(from: sender) else { return }
+        Task { @MainActor in await vault.chooseFolderAndFreeUpSpace() }
     }
 
     @objc private func refreshFinderPermissions(_ sender: Any?) {
         showWindowHandler()
-        Task { @MainActor in await model.requestFinderCapabilityRefresh() }
+        guard let vault = vault(from: sender) else { return }
+        Task { @MainActor in await vault.requestFinderCapabilityRefresh() }
     }
 
     @objc private func checkUpdates(_ sender: Any?) {

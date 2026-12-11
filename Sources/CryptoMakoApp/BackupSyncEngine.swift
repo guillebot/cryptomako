@@ -210,7 +210,15 @@ final class BackupSyncEngine: ObservableObject {
     ///   successfully (walk + puts + Sync-mode prune). Not called on cancel/fail for that source.
     ///   Multi-source jobs fire once per completed source; earlier sources keep their stamp if a
     ///   later source fails or the job is cancelled.
-    func sync(sources: [BackupSource], session: VaultSession, onSourceCompleted: ((String) -> Void)? = nil) {
+    /// - Parameter stateURL: the destination vault's backup index
+    ///   (`VaultStateFiles.backupSyncState`). nil = the legacy single-vault file.
+    func sync(
+        sources: [BackupSource],
+        session: VaultSession,
+        stateURL: URL? = nil,
+        onSourceCompleted: ((String) -> Void)? = nil
+    ) {
+        let stateFile = stateURL ?? VaultStateFiles.legacy().backupSyncState
         task?.cancel()
         task = nil
         runToken &+= 1
@@ -293,7 +301,8 @@ final class BackupSyncEngine: ObservableObject {
 
                 var files = 0
                 var bytes: Int64 = 0
-                var syncState = try BackupSyncState.load()
+                guard let stateFile else { throw CocoaError(.fileNoSuchFile) }
+                var syncState = try BackupSyncState.load(from: stateFile)
                 for source in sources {
                     try Task.checkCancellation()
                     let vaultRoot = "Backups/\(source.vaultFolderName)"
@@ -331,9 +340,10 @@ final class BackupSyncEngine: ObservableObject {
                         bandwidthLimiter: bandwidthLimiter,
                         isSMB: isSMB,
                         expectedSMBURL: source.smbURL,
-                        transferMode: transferMode
+                        transferMode: transferMode,
+                        stateURL: stateFile
                     )
-                    try syncState.save()
+                    try syncState.save(to: stateFile)
                     files += result.files
                     bytes += result.bytes
                     let completedID = source.id
@@ -536,7 +546,8 @@ final class BackupSyncEngine: ObservableObject {
         bandwidthLimiter: UploadBandwidthLimiter,
         isSMB: Bool,
         expectedSMBURL: String?,
-        transferMode: AppPreferences.BackupTransferMode
+        transferMode: AppPreferences.BackupTransferMode,
+        stateURL: URL
     ) async throws -> Count {
         let fm = FileManager.default
         let keys: [URLResourceKey] = [
@@ -694,7 +705,7 @@ final class BackupSyncEngine: ObservableObject {
 
         // Fingerprint index: set/get under a short lock; JSON encode + atomic write
         // run off-lock on a background queue (coalesced). Forced saves are synchronous.
-        let box = BackupFingerprintStore(syncState)
+        let box = BackupFingerprintStore(syncState, writer: { try $0.save(to: stateURL) })
 
         final class UploadCounter: @unchecked Sendable {
             let lock = NSLock()
@@ -1049,7 +1060,7 @@ final class BackupSyncEngine: ObservableObject {
                 vaultFolderName: vaultFolderName,
                 syncState: &syncState
             )
-            try syncState.save()
+            try syncState.save(to: stateURL)
             await MainActor.run {
                 self.filesDeleted += deleted
                 self.publishProgress()
@@ -1058,7 +1069,7 @@ final class BackupSyncEngine: ObservableObject {
                 "sync orphan prune done vaultFolder=\(vaultFolderName, privacy: .private(mask: .hash)) deleted=\(deleted)"
             )
         } else {
-            try syncState.save()
+            try syncState.save(to: stateURL)
         }
 
         return Count(files: skipped.files + uploaded.files, bytes: skipped.bytes + uploaded.bytes)

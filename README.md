@@ -164,8 +164,8 @@ open ~/Library/Developer/Xcode/DerivedData/CryptoMako-*/Build/Products/Debug/Cry
 
 ### App tabs
 
-1. **Vault** — Local or S3 connection, unlock, listing, Mount in Finder.
-2. **Backup** — Folder picker, Sync progress, live bandwidth.
+1. **Vaults** — one card per remote vault (Local or S3): unlock, lock, mount, rename, Lock All, Add Vault. Each vault is its own Finder location.
+2. **Backup** — Folder picker with a per-folder destination vault, Sync progress, live bandwidth.
 3. **Settings** — HTTP(S) proxy, optional Sync Mbps cap, Sync path excludes.
 
 S3 settings need endpoint, region, bucket, **vault prefix** (folder containing `vault.cryptomator`), and access key. Prefix example: `cryptomako-poc/`. Empty prefix = bucket root.
@@ -196,11 +196,20 @@ swift run cryptomako cat --prefix cryptomako-poc/ /hello.txt
 
 ### File Provider mount
 
-After Unlock + **Mount in Finder**:
+After Unlock + **Mount in Finder**, each vault appears under its Finder name:
 
 ```text
-~/Library/CloudStorage/CryptoMako-CryptoMako
+~/Library/CloudStorage/CryptoMako-CryptoMako     # the first vault (name kept from 1.0.23)
+~/Library/CloudStorage/CryptoMako-Work           # another vault named "Work"
 ```
+
+### Multiple vaults (1.0.24+)
+
+- Vault profiles live in the app-group `vaults.json`. Each vault has its own File Provider domain (`cryptomako.<jti>`), Keychain items and state files (lock gate, Finder-permission refresh, backup index).
+- Upgrading from a single-vault install turns the existing setup into vault #1 in place. It keeps the same settings, Keychain items, Finder domain and name ("CryptoMako"), and backup index, so nothing is re-entered, re-downloaded or re-uploaded. Only `vaults.json` is added; the 1.0.23 files are kept and still used.
+- Finder names: at most 40 characters (letters, digits, spaces, `- _ . ( )`), can't start with a dot, and must be unique ignoring case and spaces (macOS drops spaces in the CloudStorage folder name).
+- Rename re-registers the same domain with the new name; macOS renames the CloudStorage folder in place. Rename waits until no uploads or backups into that vault are running.
+- The CLI and the Windows/Linux apps still use the single legacy vault (vault #1).
 
 See [docs/30-m2-file-provider.md](docs/30-m2-file-provider.md) and [docs/60-backup-fuse-rclone.md](docs/60-backup-fuse-rclone.md).
 
