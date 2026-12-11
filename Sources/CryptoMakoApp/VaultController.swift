@@ -104,6 +104,8 @@ final class VaultController: ObservableObject, Identifiable {
     @Published private(set) var name: String
     @Published var settings: VaultSettings
     @Published private(set) var domainIdentifier: String?
+    /// "Remove from Mac when locked" (vaults.json profile, off by default).
+    @Published var removeFromMacWhenLocked: Bool
 
     let files: VaultStateFiles
     weak var app: VaultAppModel?
@@ -115,7 +117,8 @@ final class VaultController: ObservableObject, Identifiable {
             settings: settings,
             domainIdentifier: domainIdentifier,
             usesLegacyStorage: usesLegacyStorage,
-            addedAt: addedAt
+            addedAt: addedAt,
+            removeFromMacWhenLocked: removeFromMacWhenLocked
         )
     }
 
@@ -145,6 +148,8 @@ final class VaultController: ObservableObject, Identifiable {
     private var lastReachable: Bool?
     private var unlockInFlight = false
     private var capabilityRefreshWatch: Task<Void, Never>?
+    /// A "Remove from Mac when locked" lock is waiting for uploads or removing the domain.
+    private(set) var lockRemovalInFlight = false
 
     /// Kept while unlocked so List / Backup / FUSE can use the session.
     private(set) var activeSession: VaultSession?
@@ -159,6 +164,7 @@ final class VaultController: ObservableObject, Identifiable {
         self.name = profile.name
         self.settings = profile.settings
         self.domainIdentifier = profile.domainIdentifier
+        self.removeFromMacWhenLocked = profile.removeFromMacWhenLocked
         self.files = profile.stateFiles()
         self.app = app
     }
@@ -224,6 +230,8 @@ final class VaultController: ObservableObject, Identifiable {
     /// What Lock means for Finder, shown next to the Lock button and after locking.
     static let lockFinderNote =
         "Lock disconnects this vault in Finder until you unlock. Files already downloaded stay on this Mac until you use Free up space."
+    static let lockRemoveNote =
+        "Remove from Mac when locked is on: Lock waits for uploads, then removes this vault from Finder and deletes its downloaded files from this Mac. Unlock adds it back."
 
     // MARK: - Launch
 
@@ -299,6 +307,27 @@ final class VaultController: ObservableObject, Identifiable {
     // MARK: - Lock
 
     func lock() {
+        lock(respectRemoveSetting: true)
+    }
+
+    /// `respectRemoveSetting: false` is for Remove Vault, which removes the domain itself.
+    func lock(respectRemoveSetting: Bool) {
+        if respectRemoveSetting, removeFromMacWhenLocked, bundledApp {
+            Task { await self.lockRemovingFromMac(context: .lock) }
+            return
+        }
+        lockSession()
+        detail = "Locked. " + Self.lockFinderNote
+        Task {
+            // Disconnect (temporary), never remove: removing the domain deletes local
+            // copies and any change that has not reached the vault yet.
+            await self.disconnectFinder(waitForRemoteIdle: true)
+        }
+    }
+
+    /// The non-Finder part of Lock: fail closed in the extension, stop work using the
+    /// session, drop the session and the secrets kept in memory.
+    private func lockSession() {
         userWantsUnlocked = false
         resignFields()
         // Tell the File Provider extension first: from here on it refuses to unlock,
@@ -319,11 +348,7 @@ final class VaultController: ObservableObject, Identifiable {
         // Do not keep secrets in memory while locked; Unlock reads the Keychain.
         secretKey = ""
         password = ""
-        detail = "Locked. " + Self.lockFinderNote
         Task {
-            // Disconnect (temporary), never remove: removing the domain deletes local
-            // copies and any change that has not reached the vault yet.
-            await self.disconnectFinder(waitForRemoteIdle: true)
             let swept = FuseTempFiles.sweep()
             if swept > 0 {
                 Self.log.notice("lock: removed \(swept, privacy: .public) FUSE temp file(s)")
@@ -332,6 +357,188 @@ final class VaultController: ObservableObject, Identifiable {
                 try? await s3.shutdown()
             }
         }
+    }
+
+    // MARK: - Remove from Mac when locked
+
+    enum LockRemovalContext {
+        case lock
+        case quit
+        /// Launch cleanup of a vault that is already locked: no prompts.
+        case launch
+    }
+
+    /// Lock with "Remove from Mac when locked": wait for uploads (ask if they don't finish),
+    /// lock, then remove **only this vault's** domain so macOS deletes the downloaded copies
+    /// and the listing. Changes that never uploaded are preserved by macOS, never dropped.
+    @discardableResult
+    func lockRemovingFromMac(context: LockRemovalContext) async -> LockRemovalOutcome {
+        guard !lockRemovalInFlight else { return .cancelled }
+        lockRemovalInFlight = true
+        defer { lockRemovalInFlight = false }
+        if isUnlocked {
+            detail = "Locking — waiting for uploads to finish before removing \(name) from this Mac…"
+        }
+        let coordinator = LockRemovalCoordinator(
+            waitForPendingUploads: { [weak self] in await self?.pendingChangesAfterWait() ?? 0 },
+            askWhenPending: { [weak self] pending in
+                await self?.askAboutPendingUploads(pending, context: context) ?? .cancelLock
+            },
+            lockSession: { [weak self] in
+                await MainActor.run {
+                    guard let self, self.status != .locked || self.activeSession != nil else { return }
+                    self.lockSession()
+                }
+            },
+            removeDomain: { [weak self] in try await self?.removeOwnDomainPreservingChanges() },
+            clearCaches: { [weak self] in await self?.clearFinderCaches() }
+        )
+        let outcome = await coordinator.run()
+        switch outcome {
+        case .removed(let preserved):
+            if let preserved {
+                detail = "Locked and removed from this Mac. Changes that hadn't uploaded were kept in \(preserved.path)."
+                if context != .launch { revealPreservedChanges(preserved) }
+            } else {
+                detail = "Locked and removed from this Mac. Unlock adds it back to Finder."
+            }
+        case .cancelled:
+            detail = "Lock cancelled; \(name) is still unlocked and on this Mac."
+        case .lockedKeepingOnMac:
+            detail = "Locked without removing from this Mac. " + Self.lockFinderNote
+            await disconnectFinder(waitForRemoteIdle: false)
+        case .lockedRemovalFailed(let why):
+            Self.log.error("lock: removing the domain failed: \(why, privacy: .public)")
+            detail = "Locked, but removing \(name) from this Mac failed (\(why)). Finder is disconnected instead."
+            await disconnectFinder(waitForRemoteIdle: false)
+        }
+        return outcome
+    }
+
+    /// 0 when nothing is pending. Bounded: 45s for this vault's uploads, then 30s for
+    /// fileproviderd to hand over changes it still holds.
+    private func pendingChangesAfterWait() async -> Int {
+        // Once locked the extension refuses uploads, so waiting cannot help; removal
+        // preserves whatever is dirty.
+        guard isUnlocked else { return 0 }
+        let drained = await TransferMetrics.waitUntilIdle(vaultID: id, timeoutSeconds: 45, quietSeconds: 0.75) { [weak self] snap in
+            Task { @MainActor in
+                guard let self else { return }
+                let mine = snap.counters(forVault: self.id)
+                if mine.inFlight > 0 {
+                    self.detail = "Locking — waiting for \(mine.inFlight) upload\(mine.inFlight == 1 ? "" : "s") before removing \(self.name) from this Mac…"
+                }
+            }
+        }
+        if !drained {
+            return max(TransferMetrics.load(vaultID: id).inFlight, 1)
+        }
+        guard let manager = await ownDomainManager() else { return 0 }
+        let settled = await Self.withTimeout(seconds: 30) {
+            do {
+                try await manager.waitForStabilization()
+            } catch {
+                // Disconnected or unsupported: nothing more will sync; removal preserves dirty data.
+                Self.log.notice("lock: waitForStabilization: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        return settled ? 0 : max(TransferMetrics.load(vaultID: id).inFlight, 1)
+    }
+
+    private static func withTimeout(seconds: Double, _ work: @escaping @Sendable () async -> Void) async -> Bool {
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await work(); return true }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private func ownDomainManager() async -> NSFileProviderManager? {
+        guard let domainID = domainIdentifier,
+              let domains = try? await NSFileProviderManager.domains(),
+              let mine = domains.first(where: { $0.identifier.rawValue == domainID }) else { return nil }
+        return NSFileProviderManager(for: mine)
+    }
+
+    /// Whether this vault's domain is registered (connected or disconnected).
+    func hasRegisteredDomain() async -> Bool {
+        guard let domainID = domainIdentifier,
+              let domains = try? await NSFileProviderManager.domains() else { return false }
+        return domains.contains { $0.identifier.rawValue == domainID }
+    }
+
+    private func askAboutPendingUploads(_ pending: Int, context: LockRemovalContext) async -> LockRemovalChoice {
+        if context == .launch { return .lockKeepingOnMac }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        let changes = pending == 1 ? "1 change" : "\(pending) changes"
+        alert.messageText = "\(changes) in “\(name)” haven't finished uploading"
+        alert.informativeText = "“Remove from Mac when locked” deletes this vault's files from this Mac. "
+            + "Keep waiting for the uploads, or lock without removing (the changes stay on this Mac and upload after you unlock)."
+        alert.addButton(withTitle: "Keep Waiting")
+        alert.addButton(withTitle: context == .quit ? "Quit Without Removing" : "Lock Without Removing")
+        alert.addButton(withTitle: context == .quit ? "Cancel Quit" : "Cancel Lock")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .wait
+        case .alertSecondButtonReturn: return .lockKeepingOnMac
+        default: return .cancelLock
+        }
+    }
+
+    /// Removes only this vault's domain. `.preserveDirtyUserData`: macOS deletes downloaded
+    /// copies and the listing but moves changes that never uploaded to the returned folder.
+    private func removeOwnDomainPreservingChanges() async throws -> URL? {
+        guard let domainID = domainIdentifier else { return nil }
+        let domains = try await NSFileProviderManager.domains()
+        var preserved: URL?
+        for d in domains where d.identifier.rawValue == domainID {
+            if let url = try await NSFileProviderManager.remove(d, mode: .preserveDirtyUserData) {
+                preserved = url
+            }
+        }
+        let kept = PreservedUserData.hasContent(at: preserved) ? preserved : nil
+        if kept == nil {
+            // Best effort: an empty CloudStorage folder nobody owns any more.
+            let remaining = (try? await NSFileProviderManager.domains()) ?? []
+            _ = Self.removeCloudStorageLeftover(named: name, registered: remaining)
+        }
+        await refreshMountState()
+        return kept
+    }
+
+    /// App-side caches for this vault: the session (decrypted names, directory-id index)
+    /// is already dropped by lockSession; this removes the on-disk materialized-items list
+    /// and capability-refresh state of the removed domain.
+    private func clearFinderCaches() async {
+        for url in files.finderCacheFiles {
+            try? FileManager.default.removeItem(at: url)
+        }
+        listingLines = []
+        finderURL = nil
+        capabilityRefreshWatch?.cancel()
+        capabilityRefreshWatch = nil
+    }
+
+    private func revealPreservedChanges(_ url: URL) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Unuploaded changes from “\(name)” were kept"
+        alert.informativeText = "macOS moved changes that hadn't reached the vault to:\n\(url.path)\n\nCopy them back into the vault after you unlock."
+        alert.addButton(withTitle: "Show in Finder")
+        alert.addButton(withTitle: "OK")
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+    }
+
+    func onRemoveFromMacChanged() {
+        save(persistSecrets: false)
     }
 
     /// Temporarily disconnect this vault's File Provider domain. Waits (bounded)

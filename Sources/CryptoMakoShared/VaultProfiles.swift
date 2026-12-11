@@ -62,6 +62,13 @@ public struct VaultStateFiles: Sendable, Equatable {
     public var allFiles: [URL] {
         [lockState, capabilityRefresh, capabilityItems, backupSyncState].compactMap { $0 }
     }
+
+    /// Per-domain caches that describe what Finder had (cleartext names of materialized
+    /// items, capability-refresh progress). Cleared when "Remove from Mac when locked"
+    /// removes the domain; lock state and Backup bookkeeping are kept.
+    public var finderCacheFiles: [URL] {
+        [capabilityRefresh, capabilityItems].compactMap { $0 }
+    }
 }
 
 // MARK: - Profile
@@ -81,6 +88,10 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     /// legacy `settings.json` / `~/.config/cryptomako/poc.json` (CLI, Windows docs).
     public var usesLegacyStorage: Bool
     public var addedAt: Date
+    /// "Remove from Mac when locked" (1.2.3, off by default): Lock removes this vault's
+    /// Finder location, so macOS deletes the downloaded copies and the listing, instead of
+    /// only disconnecting it. Unlock adds it back and it enumerates fresh.
+    public var removeFromMacWhenLocked: Bool
 
     public init(
         id: String = UUID().uuidString,
@@ -88,7 +99,8 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         settings: VaultSettings,
         domainIdentifier: String? = nil,
         usesLegacyStorage: Bool = false,
-        addedAt: Date = Date()
+        addedAt: Date = Date(),
+        removeFromMacWhenLocked: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -97,6 +109,23 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         self.usesLegacyStorage = usesLegacyStorage
         // Whole seconds: vaults.json stores ISO 8601, so in-memory == on-disk.
         self.addedAt = Date(timeIntervalSince1970: addedAt.timeIntervalSince1970.rounded(.down))
+        self.removeFromMacWhenLocked = removeFromMacWhenLocked
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, settings, domainIdentifier, usesLegacyStorage, addedAt, removeFromMacWhenLocked
+    }
+
+    /// vaults.json written before 1.2.3 has no removeFromMacWhenLocked: it stays off.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        settings = try c.decode(VaultSettings.self, forKey: .settings)
+        domainIdentifier = try c.decodeIfPresent(String.self, forKey: .domainIdentifier)
+        usesLegacyStorage = try c.decode(Bool.self, forKey: .usesLegacyStorage)
+        addedAt = try c.decode(Date.self, forKey: .addedAt)
+        removeFromMacWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .removeFromMacWhenLocked) ?? false
     }
 
     public func stateFiles(directory: URL? = VaultStateFiles.appGroupDirectory) -> VaultStateFiles {

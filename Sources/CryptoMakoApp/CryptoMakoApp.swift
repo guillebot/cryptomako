@@ -179,6 +179,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    private var quitCleanupDone = false
+
+    /// Quit locks only vaults with "Remove from Mac when locked" on (and removes their Finder
+    /// location, asking first if uploads are pending); other vaults keep 1.2.2 behavior.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !quitCleanupDone, model.vaults.contains(where: { $0.removeFromMacWhenLocked && $0.bundledApp }) else {
+            return .terminateNow
+        }
+        Task { @MainActor in
+            var proceed = true
+            for vault in self.model.vaults where vault.removeFromMacWhenLocked && vault.bundledApp {
+                guard LockRemovalLaunchPolicy.shouldLockAtQuit(
+                    removeFromMacWhenLocked: true,
+                    isUnlocked: vault.isUnlocked,
+                    domainRegistered: await vault.hasRegisteredDomain()
+                ) else { continue }
+                if await vault.lockRemovingFromMac(context: .quit) == .cancelled {
+                    proceed = false
+                    break
+                }
+            }
+            self.quitCleanupDone = proceed
+            sender.reply(toApplicationShouldTerminate: proceed)
+        }
+        return .terminateLater
+    }
+
     /// Returning true lets SwiftUI build a fresh WindowGroup window, so only do that when
     /// there is no main window to bring back; otherwise a hidden window would get a twin.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

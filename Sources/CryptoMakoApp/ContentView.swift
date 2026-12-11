@@ -413,7 +413,7 @@ struct VaultCardView: View {
             }
             Button("Lock") { vault.lock() }
                 .disabled(vault.busy)
-                .help(VaultController.lockFinderNote)
+                .help(vault.removeFromMacWhenLocked ? VaultController.lockRemoveNote : VaultController.lockFinderNote)
         } else {
             Button("Unlock") {
                 Task {
@@ -570,6 +570,15 @@ struct VaultDetailsView: View {
             )
             .toggleStyle(.checkbox)
             .help("Unlock on launch and reconnect when the S3 endpoint becomes reachable again (VPN/internet).")
+            Toggle(
+                "Remove from Mac when locked",
+                isOn: Binding(
+                    get: { vault.removeFromMacWhenLocked },
+                    set: { vault.removeFromMacWhenLocked = $0; vault.onRemoveFromMacChanged() }
+                )
+            )
+            .toggleStyle(.checkbox)
+            .help("When you lock this vault (or quit CryptoMako), wait for uploads, then remove its Finder location so macOS deletes the downloaded copies and the listing from this Mac. Unlock adds it back. Changes that never uploaded are kept, never dropped.")
             HStack {
                 Button("List root") { Task { await vault.refreshListing(listMode: .root) } }
                     .disabled(vault.busy || !vault.isUnlocked)
