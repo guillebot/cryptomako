@@ -95,11 +95,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 print("backup-sync started: \(model.detail)")
             }
         }
-        // Accessory: Dock icon hidden; window opens from the status item.
+        // Accessory: Dock icon hidden; window opens from the status item. While any app
+        // window is up, ActivationPolicyController switches to regular (Dock + Cmd-Tab).
         NSApp.setActivationPolicy(.accessory)
         if let icon = BrandIcon.image {
             NSApp.applicationIconImage = icon
         }
+        ActivationPolicyController.shared.start()
 
         let controller = StatusItemController(model: model) { [weak self] in
             self?.showMainWindow()
@@ -208,6 +210,110 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Shows CryptoMako in the Dock and Cmd-Tab while any of its windows is up (main window with
+/// its sheets, About, open panels) and drops back to menu-bar-only when the last one goes away.
+/// The decision itself is AppActivationPolicyDecision (CryptoMakoShared, unit-tested).
+@MainActor
+final class ActivationPolicyController {
+    static let shared = ActivationPolicyController()
+    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "activation-policy")
+
+    private var observers: [NSObjectProtocol] = []
+    private var reconcileScheduled = false
+    /// A window was requested but none exists yet (Dock icon is the reopen fallback).
+    private var awaitingWindow = false
+
+    func start() {
+        guard observers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let windowEvents: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didBecomeMainNotification,
+            NSWindow.willCloseNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didChangeOcclusionStateNotification,
+        ]
+        let appEvents: [Notification.Name] = [NSApplication.didUnhideNotification]
+        for name in windowEvents + appEvents {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    // Ignore status item, menus, tooltips: they never change the decision.
+                    if let window = note.object as? NSWindow, !Self.isUserFacing(window) { return }
+                    self?.scheduleReconcile()
+                }
+            })
+        }
+        // SwiftUI orders the launch window in after didFinishLaunching.
+        scheduleReconcile()
+    }
+
+    /// Before a window is brought front: switch now so it opens as a regular app. No activation
+    /// here, so a launch without a window never steals focus.
+    func prepareForWindow() {
+        apply(.regular)
+    }
+
+    func awaitWindow() {
+        awaitingWindow = true
+        apply(.regular)
+    }
+
+    func windowArrived() {
+        awaitingWindow = false
+        scheduleReconcile()
+    }
+
+    /// Coalesced and async: switching to accessory while a window is still closing can
+    /// deactivate the app mid-close, and occlusion notifications arrive in bursts.
+    func scheduleReconcile() {
+        guard !reconcileScheduled else { return }
+        reconcileScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.reconcileScheduled = false
+            self.reconcile()
+        }
+    }
+
+    private func reconcile() {
+        let states = NSApp.windows.map { window in
+            ActivationWindowState(
+                isVisible: window.isVisible,
+                isMiniaturized: window.isMiniaturized,
+                isUserFacing: Self.isUserFacing(window),
+                isSheet: window.isSheet
+            )
+        }
+        let current: AppActivationMode = NSApp.activationPolicy() == .regular ? .regular : .accessory
+        let target = AppActivationPolicyDecision.policy(
+            windows: states,
+            appIsHidden: NSApp.isHidden,
+            awaitingWindow: awaitingWindow,
+            current: current
+        )
+        apply(target)
+    }
+
+    private func apply(_ mode: AppActivationMode) {
+        let policy: NSApplication.ActivationPolicy = mode == .regular ? .regular : .accessory
+        guard NSApp.activationPolicy() != policy else { return }
+        Self.log.info("Activation policy -> \(mode == .regular ? "regular" : "accessory", privacy: .public)")
+        NSApp.setActivationPolicy(policy)
+        if mode == .regular, let icon = BrandIcon.image {
+            // Re-assert after the switch so the Dock tile shows the brand icon.
+            NSApp.applicationIconImage = icon
+        }
+    }
+
+    /// Titled windows the user works in. Excludes NSStatusBarWindow, menus, popovers, tooltips
+    /// and OS helper windows (none are titled).
+    static func isUserFacing(_ window: NSWindow) -> Bool {
+        guard window.styleMask.contains(.titled) else { return false }
+        return !String(describing: type(of: window)).contains("StatusBar")
+    }
+}
+
 /// Whether the main window is actually on screen. Views gate live progress on this.
 @MainActor
 final class MainWindowVisibility: ObservableObject {
@@ -249,18 +355,21 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             frameConfigured = true
             configureFrame(candidate)
         }
+        ActivationPolicyController.shared.windowArrived()
     }
 
     /// Brings the main window front. If none exists yet, retries once on the next run loop turn,
     /// then falls back to a Dock icon: clicking it sends a reopen event that SwiftUI answers
     /// with a new window, which MainWindowAccessor adopts.
     func show() {
+        // Regular before activating, so the window opens as a Cmd-Tab / Dock app.
+        ActivationPolicyController.shared.prepareForWindow()
         NSApp.activate(ignoringOtherApps: true)
         if bringToFront() { return }
         DispatchQueue.main.async { [self] in
             if bringToFront() { return }
-            Self.log.error("No main window to show; switching to regular activation policy")
-            NSApp.setActivationPolicy(.regular)
+            Self.log.error("No main window to show; keeping regular activation policy for Dock reopen")
+            ActivationPolicyController.shared.awaitWindow()
             NSApp.activate(ignoringOtherApps: true)
         }
     }
@@ -286,12 +395,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         }
         sender.orderOut(nil)
         refreshVisibility()
-        if NSApp.activationPolicy() != .accessory {
-            // Async: flipping policy while the window is still key can deactivate the app mid-close.
-            DispatchQueue.main.async {
-                NSApp.setActivationPolicy(.accessory)
-            }
-        }
+        // Back to menu-bar-only once no app window is left (decided async, after orderOut).
+        ActivationPolicyController.shared.scheduleReconcile()
         return false
     }
 

@@ -491,7 +491,14 @@ struct Create: AsyncParsableCommand {
             ))
         }
         defer { if let s3 = store as? S3ObjectStore { Task { try? await s3.shutdown() } } }
-        let session = try await VaultCreator.create(store: store, location: conn.location, passphrase: config.passphrase)
+        let session: VaultSession
+        do {
+            session = try await VaultCreator.create(store: store, location: conn.location, passphrase: config.passphrase)
+        } catch let error as VaultCreator.CreateError {
+            throw error
+        } catch {
+            throw CLIError.message(S3ErrorExplainer.humanReadable(error, bucket: config.localRoot == nil ? config.bucket : nil))
+        }
         print("created format-8 vault jti=\(session.config.jti ?? "?") root=\(session.rootCipherPrefix)")
         FileHandle.standardError.write(Data("The password can't be recovered. Keep it in a password manager and back up masterkey.cryptomator + vault.cryptomator.\n".utf8))
         if let addAs {
