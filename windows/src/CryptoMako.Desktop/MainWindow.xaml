@@ -97,6 +97,17 @@
                              Click="OnModeS3" VerticalAlignment="Center"
                              ToolTipService.ToolTip="Cryptomator vault on S3-compatible storage (storageMode=s3)" />
               </StackPanel>
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Text="Vault" VerticalAlignment="Center" Width="102" />
+                <ComboBox x:Name="VaultPicker" MinWidth="220" SelectionChanged="OnVaultPickerChanged"
+                          AutomationProperties.Name="Vault to unlock and mount"
+                          ToolTipService.ToolTip="Which vault this window unlocks and mounts" />
+                <Button Content="New vault…" Click="OnNewVault"
+                        ToolTipService.ToolTip="Save the connection below as a new vault (name defaults to the bucket)" />
+                <Button Content="Rename…" Click="OnRenameVault" />
+                <Button Content="Remove…" Click="OnRemoveVault"
+                        ToolTipService.ToolTip="Forget this vault and its saved secrets. Nothing on the storage is deleted." />
+              </StackPanel>
               <TextBlock x:Name="StorageModeText" Opacity="0.75" FontFamily="Consolas" />
 
               <Grid>

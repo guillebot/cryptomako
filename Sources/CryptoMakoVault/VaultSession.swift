@@ -7,6 +7,9 @@ public final class VaultSession: @unchecked Sendable {
     public let config: VaultConfig
     public let cryptor: Cryptor
     public let rootCipherPrefix: String
+    /// Vault profile ID that transfer metrics are attributed to (per-vault
+    /// counters on cards and menus). Set by the app / extension after unlock.
+    public var metricsVaultID: String?
 
     let store: any ObjectStore
     /// Kept so Backup Sync can mint per-task Cryptors and encrypt in parallel.

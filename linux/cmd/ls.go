@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"path"
 
-	"github.com/guillebot/cryptomako/linux/internal/config"
 	"github.com/guillebot/cryptomako/linux/internal/vault"
 	"github.com/spf13/cobra"
 )
@@ -18,17 +17,7 @@ var lsCmd = &cobra.Command{
 	Use:   "ls",
 	Short: "List cleartext names in an unlocked vault",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, err := config.Resolve(config.Request{
-			LocalPath:    flagLocal,
-			ConfigPath:   flagConfig,
-			Endpoint:     flagEndpoint,
-			Region:       flagRegion,
-			Bucket:       flagBucket,
-			Prefix:       flagPrefix,
-			AccessKey:    flagAccessKey,
-			PasswordEnv:  flagPasswordEnv,
-			SecretKeyEnv: flagSecretKeyEnv,
-		})
+		cfg, err := resolveConnection()
 		if err != nil {
 			return err
 		}

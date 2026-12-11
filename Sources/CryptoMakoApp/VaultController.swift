@@ -339,7 +339,7 @@ final class VaultController: ObservableObject, Identifiable {
     func disconnectFinder(waitForRemoteIdle: Bool) async {
         guard bundledApp else { return }
         if waitForRemoteIdle {
-            let drained = await TransferMetrics.waitUntilIdle(timeoutSeconds: 45, quietSeconds: 0.75) { _ in }
+            let drained = await TransferMetrics.waitUntilIdle(vaultID: id, timeoutSeconds: 45, quietSeconds: 0.75) { _ in }
             if !drained {
                 Self.log.notice("lock: uploads still in flight after 45s; disconnecting anyway (they resume after Unlock)")
             }
@@ -553,6 +553,7 @@ final class VaultController: ObservableObject, Identifiable {
                 passphrase: snapshotPassword,
                 store: store
             )
+            session.metricsVaultID = id
 
             // Finder domain = this vault's jti. Refuse a vault another card already holds.
             let newDomainID = session.config.jti.map { AppIdentifiers.domainIdentifier(jti: $0) }
@@ -760,18 +761,19 @@ final class VaultController: ObservableObject, Identifiable {
         defer { isUnmounting = false }
         if waitForRemoteIdle {
             detail = "Unmounting — waiting briefly for remote uploads to quiet…"
-            let drained = await TransferMetrics.waitUntilIdle(timeoutSeconds: 45, quietSeconds: 0.75) { [weak self] snap in
+            let drained = await TransferMetrics.waitUntilIdle(vaultID: id, timeoutSeconds: 45, quietSeconds: 0.75) { [weak self] snap in
                 Task { @MainActor in
                     guard let self else { return }
-                    if snap.inFlight > 0 {
-                        let n = snap.currentName.map { " — \($0)" } ?? ""
-                        self.detail = "Waiting for \(snap.inFlight) remote upload\(snap.inFlight == 1 ? "" : "s")\(n)…"
+                    let mine = snap.counters(forVault: self.id)
+                    if mine.inFlight > 0 {
+                        let n = mine.currentName.map { " — \($0)" } ?? ""
+                        self.detail = "Waiting for \(mine.inFlight) remote upload\(mine.inFlight == 1 ? "" : "s")\(n)…"
                         self.app?.refreshTransfers()
                     }
                 }
             }
             if !drained {
-                let left = TransferMetrics.load().inFlight
+                let left = TransferMetrics.load(vaultID: id).inFlight
                 detail = "Still \(left) remote upload\(left == 1 ? "" : "s") in flight; unmounting Finder anyway (uploads keep running)."
             }
         }
@@ -913,7 +915,7 @@ final class VaultController: ObservableObject, Identifiable {
             return .refused(problem.description)
         }
         if newName == name { return .renamed }
-        if TransferMetrics.load().inFlight > 0 {
+        if TransferMetrics.load(vaultID: id).inFlight > 0 {
             return .refused("Wait until uploads finish (Remote idle), then rename.")
         }
         if app?.isBackupRunning(into: id) == true {
@@ -949,11 +951,11 @@ final class VaultController: ObservableObject, Identifiable {
     /// Fallback when Finder refused the in-place rename: remove and re-add the
     /// location. Only when nothing is uploading; downloaded copies download again.
     func recreateFinderLocation() async -> String? {
-        if TransferMetrics.load().inFlight > 0 {
+        if TransferMetrics.load(vaultID: id).inFlight > 0 {
             return "Uploads are still in flight. Wait until Remote idle, then try again."
         }
         await removeDomain(cleanupLeftoverFolder: false, waitForRemoteIdle: true)
-        if TransferMetrics.load().inFlight > 0 {
+        if TransferMetrics.load(vaultID: id).inFlight > 0 {
             return "Uploads started again while re-creating; mount the vault once they finish."
         }
         if isUnlocked { await mount() }

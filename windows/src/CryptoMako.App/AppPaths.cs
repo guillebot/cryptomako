@@ -6,6 +6,8 @@ public static class AppPaths
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CryptoMako");
 
     public static string SettingsPath => Path.Combine(ConfigDir, "settings.json");
+    /// <summary>Vault profiles (same model as macOS / Linux); vault #1 is migrated from settings.json.</summary>
+    public static string VaultsPath => Path.Combine(ConfigDir, "vaults.json");
     public static string PreferencesPath => Path.Combine(ConfigDir, "app-preferences.json");
     /// <summary>Windows-local backup sources list (not settings.json).</summary>
     public static string BackupSourcesPath => Path.Combine(ConfigDir, "backup-sources.json");

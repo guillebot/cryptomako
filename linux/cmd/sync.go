@@ -81,17 +81,7 @@ not stamp; earlier sources in a multi-source run keep theirs if a later fails.`,
 				return err
 			}
 		}
-		cfg, err := config.Resolve(config.Request{
-			LocalPath:    flagLocal,
-			ConfigPath:   flagConfig,
-			Endpoint:     flagEndpoint,
-			Region:       flagRegion,
-			Bucket:       flagBucket,
-			Prefix:       flagPrefix,
-			AccessKey:    flagAccessKey,
-			PasswordEnv:  flagPasswordEnv,
-			SecretKeyEnv: flagSecretKeyEnv,
-		})
+		cfg, err := resolveConnection()
 		if err != nil {
 			return err
 		}

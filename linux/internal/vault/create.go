@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -58,7 +59,11 @@ func CreateFormat8(root, passphrase string) (*Session, error) {
 		return nil, err
 	}
 	mac := hmac.New(sha256.New, macKey)
-	mac.Write([]byte("999"))
+	// Cryptomator: HMAC-SHA256(macKey, big-endian uint32 version). Hashing the
+	// ASCII "999" made vaults that Cryptomator, macOS and Windows refuse.
+	var versionBE [4]byte
+	binary.BigEndian.PutUint32(versionBE[:], 999)
+	mac.Write(versionBE[:])
 	versionMac := mac.Sum(nil)
 
 	mkJSON, err := json.Marshal(masterkeyFile{

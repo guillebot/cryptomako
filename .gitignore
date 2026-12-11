@@ -28,3 +28,9 @@ release/notary.env
 
 # Release upload staging (assets belong on GitHub Releases)
 release-upload/
+
+# Agent scratch / hand-off artifacts (keep out of the repo)
+.agent-diag/
+/*.bundle
+/*.patch
+windows/*.bundle

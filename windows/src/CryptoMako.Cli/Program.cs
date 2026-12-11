@@ -29,6 +29,7 @@ static async Task<int> MainAsync(string[] args)
             "put" => await CmdPutAsync(ParseOpts(args.AsSpan(1))),
             "cfapi" => CmdCfApi(args.AsSpan(1)),
             "cred" => CmdCred(args.AsSpan(1)),
+            "vaults" => CmdVaults(args.AsSpan(1)),
             _ => Fail(2, $"unknown command: {args[0]}"),
         };
     }
@@ -181,12 +182,15 @@ static async Task<int> CmdRenameAsync(Opts o)
 static async Task<VaultSession> OpenSessionAsync(Opts o)
 {
     var secrets = CompositeSecretStore.Default;
-    var password = RequireSecret(secrets, o.PasswordEnv, "vault password");
+    var profile = ResolveProfile(o);
+    var password = SecretFor(secrets, o.PasswordEnv, SecretAccounts.Password, profile, "vault password");
 
     if (!string.IsNullOrEmpty(o.Local))
         return VaultSession.UnlockLocal(o.Local, password);
 
-    var settings = LoadSettings(o);
+    var settings = profile is not null
+        ? VaultProfilesStore.SettingsFor(profile, LegacySettingsPath())
+        : LoadSettings(o);
     if (settings.IsLocal)
     {
         var path = o.Local ?? settings.LocalVaultPath;
@@ -204,7 +208,7 @@ static async Task<VaultSession> OpenSessionAsync(Opts o)
         ?? throw new InvalidOperationException("missing --access-key (or settings.json accessKey)");
     var prefix = o.Prefix ?? settings.NormalizedPrefix;
     var pathStyle = o.VirtualHosted ? false : settings.PathStyle;
-    var secretKey = RequireSecret(secrets, o.SecretKeyEnv, "S3 secret key");
+    var secretKey = SecretFor(secrets, o.SecretKeyEnv, SecretAccounts.SecretKey, profile, "S3 secret key");
 
     var prefs = LoadAppPreferences(o);
     var proxyPassword = secrets.GetSecret(SecretAccounts.ProxyPassword);
@@ -213,6 +217,131 @@ static async Task<VaultSession> OpenSessionAsync(Opts o)
     var store = new S3ObjectStore(s3, http);
     var label = $"{bucket}/{VaultSession.NormalizePrefix(prefix)}";
     return await VaultSession.UnlockAsync(store, prefix, password, rootLabel: label);
+}
+
+static string LegacySettingsPath() =>
+    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CryptoMako", "settings.json");
+
+static string VaultsPath() =>
+    Environment.GetEnvironmentVariable("CRYPTOMAKO_VAULTS_FILE") is { Length: > 0 } custom
+        ? custom
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CryptoMako", "vaults.json");
+
+static VaultProfilesStore LoadVaults() => VaultProfilesStore.LoadOrMigrate(VaultsPath(), LegacySettingsPath());
+
+/// <summary>
+/// The vault profile to use: --vault NAME, else the default vault. Explicit
+/// connection flags (--local/--endpoint/--bucket/--config) bypass profiles.
+/// </summary>
+static VaultProfile? ResolveProfile(Opts o)
+{
+    var explicitConnection = !string.IsNullOrEmpty(o.Local) || !string.IsNullOrEmpty(o.Endpoint)
+        || !string.IsNullOrEmpty(o.Bucket) || !string.IsNullOrEmpty(o.ConfigPath);
+    if (explicitConnection && string.IsNullOrEmpty(o.Vault)) return null;
+    var vaults = LoadVaults();
+    if (!string.IsNullOrEmpty(o.Vault)) return vaults.Find(o.Vault);
+    return vaults.Default;
+}
+
+static string SecretFor(ISecretStore store, string overrideAccount, string baseAccount, VaultProfile? profile, string label)
+{
+    if (overrideAccount != baseAccount || profile is null)
+        return RequireSecret(store, overrideAccount, label);
+    var value = VaultSecrets.Get(store, baseAccount, profile);
+    if (string.IsNullOrEmpty(value))
+        throw new InvalidOperationException(
+            $"Set {VaultSecrets.EnvName(baseAccount, profile)} (or {baseAccount}) via env, or 'cryptomako cred set {baseAccount} --vault \"{profile.Name}\"' ({label} for vault \"{profile.Name}\"; never pass secrets on argv).");
+    return value;
+}
+
+static int CmdVaults(ReadOnlySpan<string> args)
+{
+    if (args.Length == 0 || args[0] is "-h" or "--help")
+    {
+        Console.WriteLine("""
+            cryptomako vaults — manage vault profiles (%APPDATA%/CryptoMako/vaults.json)
+
+            Usage:
+              cryptomako vaults list
+              cryptomako vaults add [NAME] (--endpoint URL --bucket B [--prefix P] [--region R] --access-key K [--virtual-hosted] | --local DIR)
+              cryptomako vaults remove NAME
+              cryptomako vaults rename NAME NEW-NAME
+              cryptomako vaults use NAME          # default vault to unlock / mount
+
+            Names: 1-40 characters; letters, numbers, spaces, - _ . ( ); no leading dot;
+            unique ignoring case and spaces. Default: the bucket name.
+            Secrets per vault: cryptomako cred set password --vault NAME (stdin),
+            or env CRYPTOMAKO_PASSWORD_<NAME> / CRYPTOMAKO_SECRET_KEY_<NAME>.
+            """);
+        return args.Length == 0 ? 2 : 0;
+    }
+    var o = ParseOpts(args[1..]);
+    var vaults = LoadVaults();
+    switch (args[0])
+    {
+        case "list":
+        {
+            var def = vaults.Default;
+            if (vaults.Profiles.Count == 0) { Console.WriteLine("No vaults. Add one with 'cryptomako vaults add'."); return 0; }
+            foreach (var p in vaults.Profiles)
+            {
+                var s = VaultProfilesStore.SettingsFor(p, LegacySettingsPath());
+                var where = s.IsLocal ? s.LocalVaultPath : $"{s.Endpoint} {s.Bucket}/{s.NormalizedPrefix}";
+                var hasPassword = !string.IsNullOrEmpty(VaultSecrets.Get(CompositeSecretStore.Default, SecretAccounts.Password, p));
+                Console.WriteLine($"{(p.Id == def?.Id ? "*" : " ")} {p.Name}\t{where}\tpassword:{(hasPassword ? "set" : "missing")}\t{p.Id}");
+            }
+            return 0;
+        }
+        case "add":
+        {
+            var settings = !string.IsNullOrEmpty(o.Local)
+                ? new VaultSettings { StorageMode = "local", LocalVaultPath = Path.GetFullPath(o.Local) }
+                : new VaultSettings
+                {
+                    StorageMode = "s3",
+                    Endpoint = o.Endpoint ?? throw new ArgumentException("vaults add requires --endpoint (or --local DIR)"),
+                    Bucket = o.Bucket ?? throw new ArgumentException("vaults add requires --bucket"),
+                    AccessKey = o.AccessKey ?? throw new ArgumentException("vaults add requires --access-key"),
+                    Prefix = o.Prefix ?? "",
+                    Region = o.Region ?? "us-east-1",
+                    PathStyle = !o.VirtualHosted,
+                };
+            var p = vaults.Add(o.PositionalPath, settings);
+            if (vaults.Profiles.Count == 1) vaults.DefaultVaultId = p.Id;
+            vaults.Save(VaultsPath());
+            Console.WriteLine($"added \"{p.Name}\" ({p.Id})");
+            Console.Error.WriteLine($"Next: echo <password> | cryptomako cred set password --vault \"{p.Name}\"  (and secret-key for S3)");
+            return 0;
+        }
+        case "remove":
+        {
+            if (o.PositionalPath is null) return Fail(2, "vaults remove requires NAME");
+            var p = vaults.Remove(o.PositionalPath);
+            vaults.Save(VaultsPath());
+            VaultSecrets.DeleteAll(CompositeSecretStore.Default, p);
+            Console.WriteLine($"removed \"{p.Name}\" (nothing on the storage was deleted)");
+            return 0;
+        }
+        case "rename":
+        {
+            if (o.PositionalPath is null || o.RenameTo is null) return Fail(2, "vaults rename requires NAME NEW-NAME");
+            var old = vaults.Find(o.PositionalPath).Name;
+            var p = vaults.Rename(o.PositionalPath, o.RenameTo);
+            vaults.Save(VaultsPath());
+            Console.WriteLine($"renamed \"{old}\" -> \"{p.Name}\"");
+            return 0;
+        }
+        case "use":
+        {
+            if (o.PositionalPath is null) return Fail(2, "vaults use requires NAME");
+            var p = vaults.Use(o.PositionalPath);
+            vaults.Save(VaultsPath());
+            Console.WriteLine($"default vault: \"{p.Name}\"");
+            return 0;
+        }
+        default:
+            return Fail(2, $"unknown vaults subcommand: {args[0]}");
+    }
 }
 
 static VaultSettings LoadSettings(Opts o)
@@ -391,6 +520,7 @@ static int CmdCred(ReadOnlySpan<string> args)
               cryptomako cred get <account> --reveal   # prints secret; refuse without --reveal
               cryptomako cred set <account>     # secret on stdin (one line); never argv
               cryptomako cred delete <account>
+              (add --vault NAME to use that vault's password / secret key)
 
             Accounts:
               CRYPTOMAKO_PASSWORD | password
@@ -402,12 +532,26 @@ static int CmdCred(ReadOnlySpan<string> args)
 
     var store = CompositeSecretStore.Default;
     var op = args[0];
+    VaultProfile? credVault = null;
+    var rest = new List<string>();
+    for (var i = 0; i < args.Length; i++)
+    {
+        if (args[i] == "--vault")
+        {
+            if (i + 1 >= args.Length) return Fail(2, "missing value for --vault");
+            credVault = LoadVaults().Find(args[++i]);
+        }
+        else rest.Add(args[i]);
+    }
+    args = rest.ToArray();
+    string Scoped(string account) =>
+        account is SecretAccounts.Password or SecretAccounts.SecretKey ? VaultSecrets.Account(account, credVault) : account;
     switch (op)
     {
         case "list":
             foreach (var (label, account) in KnownAccounts())
             {
-                var present = !string.IsNullOrEmpty(store.GetSecret(account));
+                var present = !string.IsNullOrEmpty(store.GetSecret(Scoped(account)));
                 var backend = WindowsCredentialStore.IsSupported ? "credman|env" : "file|env";
                 Console.WriteLine($"{account}\t{(present ? "set" : "missing")}\t{backend}");
             }
@@ -415,7 +559,7 @@ static int CmdCred(ReadOnlySpan<string> args)
         case "get":
         {
             if (args.Length < 2) return Fail(2, "cred get requires <account>");
-            var account = NormalizeAccount(args[1]);
+            var account = Scoped(NormalizeAccount(args[1]));
             var reveal = false;
             for (var i = 2; i < args.Length; i++)
             {
@@ -436,7 +580,7 @@ static int CmdCred(ReadOnlySpan<string> args)
         case "set":
         {
             if (args.Length < 2) return Fail(2, "cred set requires <account>");
-            var account = NormalizeAccount(args[1]);
+            var account = Scoped(NormalizeAccount(args[1]));
             string? secret;
             if (!Console.IsInputRedirected && args.Length >= 3)
                 return Fail(2, "refusing secret on argv; pipe the secret on stdin");
@@ -459,7 +603,7 @@ static int CmdCred(ReadOnlySpan<string> args)
         case "delete":
         {
             if (args.Length < 2) return Fail(2, "cred delete requires <account>");
-            var account = NormalizeAccount(args[1]);
+            var account = Scoped(NormalizeAccount(args[1]));
             store.DeleteSecret(account);
             Console.Error.WriteLine($"deleted {account}");
             return 0;
@@ -499,12 +643,14 @@ static Opts ParseOpts(ReadOnlySpan<string> args)
     string? positional = null;
     string? renameTo = null;
     string? inputPath = null;
+    string? vault = null;
 
     for (var i = 0; i < args.Length; i++)
     {
         var a = args[i];
         switch (a)
         {
+            case "--vault": vault = NeedValue(args, ref i, a); break;
             case "--local": local = NeedValue(args, ref i, a); break;
             case "--endpoint": endpoint = NeedValue(args, ref i, a); break;
             case "--region": region = NeedValue(args, ref i, a); break;
@@ -546,7 +692,7 @@ static Opts ParseOpts(ReadOnlySpan<string> args)
 
     return new Opts(local, endpoint, region, bucket, prefix, accessKey, configPath, preferencesPath,
         passwordEnv, secretKeyEnv, path, recursive, virtualHosted, positional, output,
-        source, vaultFolder, syncStatePath, renameTo, inputPath);
+        source, vaultFolder, syncStatePath, renameTo, inputPath, vault);
 }
 
 static string NeedValue(ReadOnlySpan<string> args, ref int i, string flag)
@@ -591,9 +737,11 @@ static void PrintHelp()
           cryptomako mkdir  (...) <cleartext-path>
           cryptomako put    (...) <cleartext-path> [--input FILE | stdin]
           cryptomako cfapi  status|register|unregister|connect|platform
-          cryptomako cred   list|get|set|delete <account>
+          cryptomako cred   list|get|set|delete <account> [--vault NAME]
+          cryptomako vaults list|add|remove|rename|use
 
         Connection:
+          --vault NAME             Use this vault profile (default: 'vaults use' choice, else the first)
           --local DIR              Unlock a vault directory on disk
           --endpoint URL           S3 API URL (https only)
           --region NAME            AWS region (default us-east-1)
@@ -640,7 +788,8 @@ sealed record Opts(
     string? VaultFolder,
     string? SyncStatePath,
     string? RenameTo,
-    string? InputPath);
+    string? InputPath,
+    string? Vault);
 
 
 

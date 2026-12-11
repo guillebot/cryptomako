@@ -316,14 +316,114 @@ final class SlidingByteRateMeterTests: XCTestCase {
 }
 
 final class TransferMetricsTests: XCTestCase {
+    private var dir: URL!
+
     override func setUp() {
         super.setUp()
+        // Never touch the real App Group transfer-metrics.json from tests.
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("tm-\(UUID().uuidString)")
+        TransferMetrics.directoryOverride = dir
         TransferMetrics.reset()
     }
 
     override func tearDown() {
         TransferMetrics.reset()
+        TransferMetrics.directoryOverride = nil
+        try? FileManager.default.removeItem(at: dir)
         super.tearDown()
+    }
+
+    func testCountersAreSplitPerVault() {
+        let a = TransferMetrics.beginPut(name: "a.jpg", vaultID: "A")
+        let b = TransferMetrics.beginPut(name: "b.jpg", vaultID: "B")
+        var snap = TransferMetrics.load()
+        XCTAssertEqual(snap.inFlight, 2)
+        XCTAssertEqual(snap.counters(forVault: "A").inFlight, 1)
+        XCTAssertEqual(snap.counters(forVault: "A").currentName, "a.jpg")
+        XCTAssertEqual(snap.counters(forVault: "B").inFlight, 1)
+        TransferMetrics.endPutSuccess(token: a, bytes: 100)
+        TransferMetrics.endPutFailure(token: b, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))
+        TransferMetrics.recordDeleteSuccess(vaultID: "A")
+        TransferMetrics.recordDownload(bytes: 7, vaultID: "B")
+        snap = TransferMetrics.load()
+        XCTAssertEqual(snap.completedPuts, 1)
+        XCTAssertEqual(snap.failedPuts, 1)
+        let ca = snap.counters(forVault: "A"), cb = snap.counters(forVault: "B")
+        XCTAssertEqual(ca.inFlight, 0)
+        XCTAssertEqual(ca.completedPuts, 1)
+        XCTAssertEqual(ca.bytesUploaded, 100)
+        XCTAssertEqual(ca.completedDeletes, 1)
+        XCTAssertEqual(ca.failedPuts, 0)
+        XCTAssertEqual(cb.failedPuts, 1)
+        XCTAssertEqual(cb.completedPuts, 0)
+        XCTAssertEqual(cb.bytesDownloaded, 7)
+        XCTAssertNotNil(cb.lastError)
+        XCTAssertEqual(snap.counters(forVault: "C"), .empty)
+    }
+
+    func testUntaggedPutsOnlyCountInTotals() {
+        let t = TransferMetrics.beginPut(name: "x")
+        TransferMetrics.endPutSuccess(token: t, bytes: 5)
+        let snap = TransferMetrics.load()
+        XCTAssertEqual(snap.completedPuts, 1)
+        XCTAssertTrue(snap.perVault.isEmpty)
+    }
+
+    func testResetOneVaultKeepsOthersAndTotals() {
+        for v in ["A", "B"] {
+            let t = TransferMetrics.beginPut(name: "f", vaultID: v)
+            TransferMetrics.endPutSuccess(token: t, bytes: 10)
+        }
+        TransferMetrics.reset(vaultID: "A")
+        let snap = TransferMetrics.load()
+        XCTAssertEqual(snap.counters(forVault: "A").completedPuts, 0)
+        XCTAssertEqual(snap.counters(forVault: "B").completedPuts, 1)
+        XCTAssertEqual(snap.completedPuts, 2)
+        TransferMetrics.forget(vaultID: "B")
+        XCTAssertNil(TransferMetrics.load().perVault["B"])
+    }
+
+    /// The extension writes the same file from another process: our persist must
+    /// merge on top of what is on disk, not overwrite it.
+    func testPersistMergesWithAnotherWritersCounts() throws {
+        let t = TransferMetrics.beginPut(name: "app.jpg", vaultID: "A")
+        TransferMetrics.endPutSuccess(token: t, bytes: 10)
+        TransferMetrics.flush()
+        // Simulate the extension process adding its own uploads to the file.
+        let url = dir.appendingPathComponent("transfer-metrics.json")
+        var other = try JSONDecoder().decode(TransferSnapshot.self, from: Data(contentsOf: url))
+        other.completedPuts += 3
+        other.bytesUploaded += 300
+        var vb = VaultTransferCounters()
+        vb.completedPuts = 3
+        vb.bytesUploaded = 300
+        other.perVault["B"] = vb
+        try JSONEncoder().encode(other).write(to: url)
+        // load() sees the other writer's counts live (no stale in-memory cache).
+        XCTAssertEqual(TransferMetrics.load().completedPuts, 4)
+        // And our next mutation keeps them.
+        let t2 = TransferMetrics.beginPut(name: "app2.jpg", vaultID: "A")
+        TransferMetrics.endPutSuccess(token: t2, bytes: 1)
+        TransferMetrics.flush()
+        let snap = try JSONDecoder().decode(TransferSnapshot.self, from: Data(contentsOf: url))
+        XCTAssertEqual(snap.completedPuts, 5)
+        XCTAssertEqual(snap.counters(forVault: "A").completedPuts, 2)
+        XCTAssertEqual(snap.counters(forVault: "B").completedPuts, 3)
+    }
+
+    func testWaitUntilIdleScopedToVault() async {
+        let busyB = TransferMetrics.beginPut(name: "big", vaultID: "B")
+        let idleA = await TransferMetrics.waitUntilIdle(vaultID: "A", timeoutSeconds: 2, quietSeconds: 0.05)
+        XCTAssertTrue(idleA)
+        let idleAll = await TransferMetrics.waitUntilIdle(timeoutSeconds: 0.5, quietSeconds: 0.05)
+        XCTAssertFalse(idleAll)
+        TransferMetrics.endPutSuccess(token: busyB, bytes: 1)
+    }
+
+    func testOldSnapshotWithoutPerVaultDecodes() throws {
+        let json = #"{"inFlight":0,"completedPuts":1,"failedPuts":0,"completedDeletes":0,"bytesUploaded":1,"bytesDownloaded":0,"uploadBytesPerSecond":0,"updatedAt":0}"#
+        let snap = try JSONDecoder().decode(TransferSnapshot.self, from: Data(json.utf8))
+        XCTAssertTrue(snap.perVault.isEmpty)
     }
 
     func testLegacySnapshotDecodesWithoutFailureHistory() throws {
@@ -499,5 +599,16 @@ final class SyncPutWorkerCountsTests: XCTestCase {
         XCTAssertNotNil(NetworkFilesystem.typeName(atPath: tmp))
         XCTAssertFalse(NetworkFilesystem.isOnNetworkFilesystem(path: tmp))
         XCTAssertFalse(NetworkFilesystem.isOnNetworkFilesystem(path: "/definitely/not/here/\(UUID().uuidString)"))
+    }
+}
+
+final class PasswordStrengthTests: XCTestCase {
+    func testLevels() {
+        XCTAssertEqual(PasswordStrength.evaluate("short"), .tooShort)
+        XCTAssertEqual(PasswordStrength.evaluate("aaaaaaaaaaaa"), .weak)
+        XCTAssertEqual(PasswordStrength.evaluate("password1"), .weak)
+        XCTAssertEqual(PasswordStrength.evaluate("correcthorse"), .fair)
+        XCTAssertEqual(PasswordStrength.evaluate("correct horse battery staple"), .strong)
+        XCTAssertEqual(PasswordStrength.evaluate("Tr0ub4dor&3xyz"), .strong)
     }
 }

@@ -1,7 +1,7 @@
 import FileProvider
 import Foundation
 
-// CMProbe host: add [NAME] | rename NAME | list | remove | phase N | mode M | signal | url
+// CMProbe host: add [NAME] | rename NAME | list | remove | phase N | mode M | signal | url | store
 let args = Array(CommandLine.arguments.dropFirst())
 /// Display name used for add/rename (identifier stays "probe"); default "CMProbe".
 let probeName = (args.first == "add" || args.first == "rename") && args.count > 1 ? args[1] : "CMProbe"
@@ -31,10 +31,12 @@ func run() async throws {
         ProbeControl.write("mode", args[1]); print("mode=\(args[1])")
     case "signal":
         try await NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet); print("signalled")
+    case "store":
+        print(ProbeControl.dir?.appendingPathComponent("store").path ?? "no group container")
     case "url":
         print(try await NSFileProviderManager(for: domain)!.getUserVisibleURL(for: .rootContainer).path)
     default:
-        print("usage: add [NAME]|rename NAME|list|remove|phase N|mode M|signal|url")
+        print("usage: add [NAME]|rename NAME|list|remove|phase N|mode M|signal|url|store")
     }
 }
 

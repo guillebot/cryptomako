@@ -125,11 +125,14 @@ public struct VaultProfilesStore: Codable, Equatable, Sendable {
     public var profiles: [VaultProfile]
     /// Vault the optional macFUSE sync volume (rclone) is attached to.
     public var syncVolumeVaultID: String?
+    /// Vault the command-line tools use when none is named (`cryptomako vaults use`).
+    public var defaultVaultID: String?
 
-    public init(version: Int = VaultProfilesStore.currentVersion, profiles: [VaultProfile] = [], syncVolumeVaultID: String? = nil) {
+    public init(version: Int = VaultProfilesStore.currentVersion, profiles: [VaultProfile] = [], syncVolumeVaultID: String? = nil, defaultVaultID: String? = nil) {
         self.version = version
         self.profiles = profiles
         self.syncVolumeVaultID = syncVolumeVaultID
+        self.defaultVaultID = defaultVaultID
     }
 
     public static var defaultURL: URL? {
@@ -392,11 +395,35 @@ public enum VaultFinderName {
 // MARK: - Backup destinations
 
 public enum BackupDestinations {
-    /// Destination vault for a source: its own choice when that vault still exists,
-    /// otherwise the legacy vault (sources from 1.0.23 have none), otherwise the first.
+    /// Where a source's backup goes.
+    public enum Resolution: Equatable, Sendable {
+        /// This vault (its own pick, or vault #1 for sources from 1.0.23 that have none).
+        case vault(String)
+        /// It picked a vault that was removed: no backup until another is chosen.
+        /// (Before 1.2.0 it silently fell back to vault #1, sending data elsewhere.)
+        case missing(String)
+        /// No vaults configured.
+        case noVaults
+    }
+
+    public static func resolve(_ source: BackupSource, store: VaultProfilesStore) -> Resolution {
+        if let picked = source.destinationVaultID {
+            if let chosen = store.profile(id: picked) { return .vault(chosen.id) }
+            return .missing(picked)
+        }
+        if let first = (store.legacyProfile ?? store.profiles.first)?.id { return .vault(first) }
+        return .noVaults
+    }
+
+    /// Destination vault ID, or nil when it is missing / there are no vaults.
     public static func effectiveVaultID(for source: BackupSource, store: VaultProfilesStore) -> String? {
-        if let chosen = store.profile(id: source.destinationVaultID) { return chosen.id }
-        return (store.legacyProfile ?? store.profiles.first)?.id
+        if case .vault(let id) = resolve(source, store: store) { return id }
+        return nil
+    }
+
+    /// Sources whose destination vault no longer exists (shown as a warning; never run).
+    public static func missingDestination(_ sources: [BackupSource], store: VaultProfilesStore) -> [BackupSource] {
+        sources.filter { if case .missing = resolve($0, store: store) { return true } else { return false } }
     }
 
     /// Sources grouped by destination vault, in vault order, preserving source order.

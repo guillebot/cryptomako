@@ -228,6 +228,37 @@ struct VaultTabView: View {
 }
 
 /// One vault card. Observes only its own vault.
+/// This vault's own uploads (Finder + Backup), not the app-wide totals.
+struct VaultTransferLine: View {
+    let counters: VaultTransferCounters
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Label(
+                counters.inFlight > 0 ? "Uploading \(counters.inFlight)" : "Idle",
+                systemImage: counters.inFlight > 0 ? "arrow.up.circle.fill" : "checkmark.circle"
+            )
+            .foregroundStyle(counters.inFlight > 0 ? Color.orange : Color.secondary)
+            Text("\(counters.completedPuts) files · \(TransferSnapshot.formatBytes(counters.bytesUploaded))")
+                .foregroundStyle(.secondary)
+            let rate = counters.liveUploadBytesPerSecond()
+            if rate > 0 {
+                Text(TransferSnapshot.formatRate(rate)).foregroundStyle(.secondary)
+            }
+            if let name = counters.currentName, counters.inFlight > 0 {
+                Text(name).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+            }
+            if counters.failedPuts > 0 {
+                Text("\(counters.failedPuts) failed")
+                    .foregroundStyle(.red)
+                    .help(counters.lastError ?? "Upload failures in this vault")
+            }
+        }
+        .appFont(.caption)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct VaultCardView: View {
     @EnvironmentObject private var model: VaultAppModel
     @ObservedObject var vault: VaultController
@@ -272,6 +303,7 @@ struct VaultCardView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .textSelection(.enabled)
+            VaultTransferLine(counters: model.transfer.counters(forVault: vault.id))
             if !vault.connectivityBanner.isEmpty {
                 Label(vault.connectivityBanner, systemImage: "wifi.slash")
                     .appFont(.caption)
@@ -650,6 +682,11 @@ struct VaultEditorSheet: View {
     @State private var error: String?
     @State private var working = false
     @State private var loaded = false
+    // New-vault creation (Add mode, S3): what is at the bucket/prefix.
+    @State private var probe: VaultCreation.ProbeState = .unknown
+    @State private var probeGeneration = 0
+    @State private var confirmPassword = ""
+    @State private var acknowledgedNoRecovery = false
 
     private var editing: VaultController? {
         if case .edit(let v) = mode { return v }
@@ -700,7 +737,12 @@ struct VaultEditorSheet: View {
                         TextField("Access key", text: $settings.accessKey)
                         SecureField(editing == nil ? "Secret key" : "Secret key (leave empty to keep)", text: $secretKey)
                     }
-                    SecureField(editing == nil ? "Vault password" : "Vault password (leave empty to keep)", text: $password)
+                    if !creatingNew {
+                        SecureField(editing == nil ? "Vault password" : "Vault password (leave empty to keep)", text: $password)
+                    }
+                }
+                if editing == nil && settings.storageMode == .s3 {
+                    bucketCheckSection
                 }
                 if editing == nil {
                     Section("Finder") {
@@ -724,10 +766,17 @@ struct VaultEditorSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button(editing == nil ? "Add Vault" : "Save") { submit() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(working || connectionProblem != nil || (editing == nil && (nameProblem != nil || password.isEmpty)))
-                    .help(connectionProblem ?? nameProblem ?? "")
+                if creatingNew {
+                    Button(working ? "Creating…" : "Create New Vault") { submitCreate() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(working || connectionProblem != nil || nameProblem != nil || createProblem != nil)
+                        .help(connectionProblem ?? nameProblem ?? createProblem ?? "")
+                } else {
+                    Button(editing == nil ? "Add Vault" : "Save") { submit() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(working || connectionProblem != nil || (editing == nil && (nameProblem != nil || password.isEmpty || addBlockedByProbe)))
+                        .help(connectionProblem ?? nameProblem ?? (addBlockedByProbe ? "There is no vault at this location yet." : ""))
+                }
             }
         }
         .padding(20)
@@ -742,9 +791,150 @@ struct VaultEditorSheet: View {
                 name = ""
             }
         }
-        .onChange(of: settings.bucket) { _, _ in suggestName() }
-        .onChange(of: settings.prefix) { _, _ in suggestName() }
+        .onChange(of: settings.bucket) { _, _ in suggestName(); scheduleProbe() }
+        .onChange(of: settings.endpoint) { _, _ in scheduleProbe() }
+        .onChange(of: settings.region) { _, _ in scheduleProbe() }
+        .onChange(of: settings.accessKey) { _, _ in scheduleProbe() }
+        .onChange(of: secretKey) { _, _ in scheduleProbe() }
+        .onChange(of: settings.storageMode) { _, _ in scheduleProbe() }
+        .onChange(of: settings.prefix) { _, _ in suggestName(); scheduleProbe() }
         .onChange(of: settings.localVaultPath) { _, _ in suggestName() }
+    }
+
+    /// Add mode, S3, and the bucket/prefix has no vault: offer to create one.
+    private var creatingNew: Bool {
+        editing == nil && settings.storageMode == .s3 && probe == .empty
+    }
+
+    /// Add Vault only makes sense where a vault exists (or we could not check).
+    private var addBlockedByProbe: Bool {
+        guard editing == nil, settings.storageMode == .s3 else { return false }
+        switch probe {
+        case .empty, .partial, .checking: return true
+        default: return false
+        }
+    }
+
+    private var createProblem: String? {
+        if let p = VaultCreator.passwordProblem(password, confirm: confirmPassword) { return p }
+        if !acknowledgedNoRecovery { return "Confirm that you understand the password can't be recovered." }
+        return nil
+    }
+
+    @ViewBuilder
+    private var bucketCheckSection: some View {
+        Section("Vault at this location") {
+            HStack {
+                switch probe {
+                case .unknown:
+                    Label("Fill in the connection to check the bucket.", systemImage: "questionmark.circle")
+                        .foregroundStyle(.secondary)
+                case .checking:
+                    ProgressView().controlSize(.small)
+                    Text("Checking for vault.cryptomator…").foregroundStyle(.secondary)
+                case .existingVault:
+                    Label("Found an existing vault. Enter its password to add it.", systemImage: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                case .empty:
+                    Label("No vault here yet. You can create a new one.", systemImage: "plus.circle.fill")
+                        .foregroundStyle(.blue)
+                case .partial(let keys):
+                    Label("Some vault files exist (\(keys.joined(separator: ", "))) but no complete vault. Nothing will be created or changed here.", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                case .failed(let why):
+                    Label("Couldn't check: \(why)", systemImage: "wifi.exclamationmark")
+                        .foregroundStyle(.red)
+                        .lineLimit(3)
+                }
+                Spacer()
+                Button("Check Again") { runProbe() }
+                    .disabled(connectionProblem != nil || probe == .checking)
+            }
+            .appFont(.caption)
+            if creatingNew {
+                SecureField("New vault password", text: $password)
+                SecureField("Confirm password", text: $confirmPassword)
+                let strength = PasswordStrength.evaluate(password)
+                if !password.isEmpty {
+                    HStack(spacing: 6) {
+                        ProgressView(value: Double(strength.rawValue), total: 3)
+                            .frame(width: 90)
+                            .tint(strength >= .strong ? .green : (strength >= .fair ? .orange : .red))
+                        Text(strength.label).appFont(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                if !confirmPassword.isEmpty && confirmPassword != password {
+                    Text("The passwords don't match.").appFont(.caption2).foregroundStyle(.red)
+                }
+                Label {
+                    Text("This password can't be recovered or reset, by CryptoMako or anyone. If you lose it, or the vault's masterkey file, the files are gone. Store the password in your password manager, and after creating the vault use Back Up Vault Key… in its ••• menu to save a copy of the key files.")
+                } icon: {
+                    Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
+                }
+                .appFont(.caption)
+                Toggle("I understand the password can't be recovered", isOn: $acknowledgedNoRecovery)
+            }
+        }
+    }
+
+    private func scheduleProbe() {
+        guard editing == nil else { return }
+        probeGeneration += 1
+        let generation = probeGeneration
+        probe = .unknown
+        guard settings.storageMode == .s3, connectionProblem == nil else { return }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard generation == probeGeneration else { return }
+            runProbe()
+        }
+    }
+
+    private func runProbe() {
+        guard editing == nil, settings.storageMode == .s3, connectionProblem == nil else { return }
+        probeGeneration += 1
+        let generation = probeGeneration
+        probe = .checking
+        var snapshot = settings
+        snapshot.normalizeForSave()
+        let secret = secretKey
+        Task { @MainActor in
+            let result = await VaultCreation.probe(settings: snapshot, secretKey: secret)
+            guard generation == probeGeneration else { return }
+            probe = result
+        }
+    }
+
+    private func submitCreate() {
+        error = nil
+        guard createProblem == nil, nameProblem == nil, connectionProblem == nil else { return }
+        working = true
+        var snapshot = settings
+        snapshot.normalizeForSave()
+        let secret = secretKey
+        let pass = password
+        let finderName = name
+        let mount = unlockNow
+        Task { @MainActor in
+            defer { working = false }
+            do {
+                _ = try await VaultCreation.create(settings: snapshot, secretKey: secret, password: pass)
+            } catch {
+                self.error = error.localizedDescription
+                runProbe()
+                return
+            }
+            do {
+                let vault = try model.addVault(name: finderName, settings: snapshot, secretKey: secret, password: pass)
+                vault.detail = "Created a new vault. Use Back Up Vault Key… in the ••• menu to keep a copy of its key files."
+                if mount {
+                    Task { await vault.unlock(listMode: .root) }
+                }
+                dismiss()
+            } catch {
+                self.error = "The vault was created on the bucket, but adding it here failed: \(error.localizedDescription). Use Add Vault with the same connection to open it."
+            }
+        }
     }
 
     private func suggestName() {
@@ -930,6 +1120,7 @@ struct BackupView: View {
     @State private var smbFormError = ""
     @State private var prefs = AppPreferences.load()
     @State private var prefsReady = false
+    @State private var confirmRunAll = false
 
     private var transferMode: AppPreferences.BackupTransferMode {
         prefs.backupTransferMode
@@ -1048,18 +1239,20 @@ struct BackupView: View {
                                             .lineLimit(1)
                                             .textSelection(.enabled)
                                     }
-                                    if model.vaults.count > 1 {
-                                        BackupDestinationMenu(
-                                            vaults: model.vaults.map { VaultChoice(id: $0.id, name: $0.name, unlocked: $0.isUnlocked) },
-                                            selectedID: model.destinationVault(for: source)?.id,
-                                            folder: source.vaultFolderName,
-                                            disabled: syncEngine.isRunning,
-                                            onSelect: { model.setDestination($0, for: source.id) }
-                                        )
-                                    } else {
-                                        Text("→ Backups/\(source.vaultFolderName)/")
-                                            .appFont(.caption2)
-                                            .foregroundStyle(.tertiary)
+                                    let destination = model.destinationState(for: source)
+                                    HStack(spacing: 6) {
+                                        BackupDestinationChip(state: destination, folder: source.vaultFolderName)
+                                            .equatable()
+                                        if model.vaults.count > 1 || destination == .removed {
+                                            BackupDestinationMenu(
+                                                vaults: model.vaults.map { VaultChoice(id: $0.id, name: $0.name, unlocked: $0.isUnlocked) },
+                                                selectedID: model.destinationVault(for: source)?.id,
+                                                folder: source.vaultFolderName,
+                                                disabled: syncEngine.isRunning,
+                                                onSelect: { model.setDestination($0, for: source.id) }
+                                            )
+                                            .equatable()
+                                        }
                                     }
                                     // Previous successful completion stays visible while this
                                     // source (or another) is mid-run; live phase is on the right.
@@ -1101,9 +1294,9 @@ struct BackupView: View {
                                     model.startBackupSync(sourceID: source.id)
                                 }
                                 .disabled(model.destinationVault(for: source)?.isUnlocked != true || syncEngine.isRunning)
-                                .help(startBlockedReason ?? (transferMode == .sync
-                                      ? "Sync this folder into Backups/\(source.vaultFolderName)/ (puts + delete vault-only files under that folder)"
-                                      : "Backup this folder into Backups/\(source.vaultFolderName)/ (put/update only; no vault deletes)"))
+                                .help(model.destinationState(for: source).blockedReason ?? startBlockedReason ?? (transferMode == .sync
+                                      ? "Sync this folder into \(model.destinationVault(for: source)?.name ?? "the vault") › Backups/\(source.vaultFolderName)/ (puts + delete vault-only files under that folder)"
+                                      : "Backup this folder into \(model.destinationVault(for: source)?.name ?? "the vault") › Backups/\(source.vaultFolderName)/ (put/update only; no vault deletes)"))
                                 Button(role: .destructive) {
                                     model.removeBackupSource(source.id)
                                 } label: {
@@ -1138,8 +1331,14 @@ struct BackupView: View {
                             Button("Cancel", role: .destructive) { model.cancelBackupSync() }
                                 .help("Stop the in-progress transfer (vault data already uploaded is kept; source is never deleted)")
                         }
-                        Button(runAllLabel) { model.startBackupSync() }
+                        Button(runAllLabel) { confirmRunAll = true }
                             .disabled(startBlockedReason != nil)
+                            .confirmationDialog("\(runAllLabel)?", isPresented: $confirmRunAll, titleVisibility: .visible) {
+                                Button(runAllLabel) { model.startBackupSync() }
+                                Button("Cancel", role: .cancel) {}
+                            } message: {
+                                Text(model.backupPlanSummary().joined(separator: "\n"))
+                            }
                             .help(startBlockedReason ?? (transferMode == .sync
                                   ? "Sync every listed folder: put/update then delete vault-only files under each Backups/<folder>/"
                                   : "Backup every listed folder: put/update only (no vault deletes, no source deletes)"))
@@ -1280,8 +1479,15 @@ struct BackupView: View {
     @ViewBuilder
     private func backupProgressLabels(_ engine: BackupSyncEngine) -> some View {
         HStack {
-            Text("\(engine.phaseLabel.isEmpty ? "Syncing…" : engine.phaseLabel) · \(engine.progressPercentLabel)")
-                .appFont(.body, weight: .semibold)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(engine.phaseLabel.isEmpty ? "Syncing…" : engine.phaseLabel) · \(engine.progressPercentLabel)")
+                    .appFont(.body, weight: .semibold)
+                if let into = model.lastBackupVaultName {
+                    Text("\(engine.currentSourceName.isEmpty ? "Backup" : engine.currentSourceName) → \(into)")
+                        .appFont(.caption, weight: .medium)
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
             Spacer()
             if engine.walkFinished {
                 Text("\(engine.filesUploaded)/\(max(engine.filesToUpload, engine.filesUploaded)) files · \(TransferSnapshot.formatBytes(engine.bytesUploaded))/\(TransferSnapshot.formatBytes(max(engine.bytesToUpload, engine.bytesUploaded)))")
@@ -1296,7 +1502,7 @@ struct BackupView: View {
     @ViewBuilder
     private var syncStatus: some View {
         let engine = syncEngine
-        GroupBox("Last transfer") {
+        GroupBox(model.lastBackupVaultName.map { "Last transfer → \($0)" } ?? "Last transfer") {
             VStack(alignment: .leading, spacing: 6) {
                 switch engine.state {
                 case .idle:
@@ -1451,6 +1657,77 @@ struct FreeUpSpaceStatusView: View {
 
 // MARK: - Backup destination pickers
 
+/// Destination shown next to each Backup source ("folder → vault").
+enum BackupDestinationState: Equatable {
+    case ready(name: String, detail: String)
+    case locked(name: String, detail: String)
+    case removed
+    case noVaults
+
+    /// Why this source can't run (nil = ready).
+    var blockedReason: String? {
+        switch self {
+        case .ready: return nil
+        case .locked(let name, _): return "Unlock \(name) to back up this folder."
+        case .removed: return "Its destination vault was removed. Pick another vault."
+        case .noVaults: return "Add a vault first."
+        }
+    }
+}
+
+/// Prominent "→ Vault" chip with the bucket in secondary text, plus a warning
+/// state when the vault is locked, removed, or there are none.
+struct BackupDestinationChip: View, Equatable {
+    let state: BackupDestinationState
+    let folder: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.right")
+                .foregroundStyle(.secondary)
+            switch state {
+            case .ready(let name, let detail):
+                chip(name, icon: "externaldrive.fill", tint: .accentColor)
+                Text("Backups/\(folder)/ · \(detail)")
+                    .appFont(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            case .locked(let name, let detail):
+                chip(name, icon: "lock.fill", tint: .orange)
+                Text("Locked: unlock to back up · \(detail)")
+                    .appFont(.caption2).foregroundStyle(.orange).lineLimit(1).truncationMode(.middle)
+            case .removed:
+                chip("Destination removed", icon: "exclamationmark.triangle.fill", tint: .red)
+                Text("Pick a vault; this folder won't back up until then")
+                    .appFont(.caption2).foregroundStyle(.red).lineLimit(1)
+            case .noVaults:
+                chip("No vault", icon: "exclamationmark.triangle.fill", tint: .red)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityText)
+        .help(state.blockedReason ?? "Backs up into this vault")
+    }
+
+    var accessibilityText: String {
+        switch state {
+        case .ready(let name, _): return "Destination \(name), Backups/\(folder)"
+        case .locked(let name, _): return "Destination \(name), locked"
+        case .removed: return "Destination vault removed"
+        case .noVaults: return "No destination vault"
+        }
+    }
+
+    private func chip(_ text: String, icon: String, tint: Color) -> some View {
+        Label(text, systemImage: icon)
+            .appFont(.caption, weight: .semibold)
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.15))
+            .foregroundStyle(tint)
+            .clipShape(Capsule())
+    }
+}
+
 /// Plain value for pickers so rows re-render only when names / lock state change.
 struct VaultChoice: Equatable, Identifiable {
     let id: String
@@ -1486,7 +1763,8 @@ struct BackupDestinationMenu: View, Equatable {
                 }
             }
         } label: {
-            Text("→ \(selected?.name ?? "Choose…") › Backups/\(folder)/" + (selected?.unlocked == false ? " (locked)" : ""))
+            // The chip next to it shows the destination; this only changes it.
+            Text(selected == nil ? "Choose vault…" : "Change…")
                 .appFont(.caption2)
         }
         .menuStyle(.borderlessButton)

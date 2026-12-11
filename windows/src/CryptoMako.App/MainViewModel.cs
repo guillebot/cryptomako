@@ -47,9 +47,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public MainViewModel(ISecretStore? secrets = null)
     {
         _secrets = secrets ?? CompositeSecretStore.Default;
-        Settings = File.Exists(AppPaths.SettingsPath)
-            ? VaultSettings.LoadFromFile(AppPaths.SettingsPath)
-            : new VaultSettings();
+        Vaults = LoadVaultsSafe();
+        Settings = ActiveVault is { } active
+            ? VaultProfilesStore.SettingsFor(active, AppPaths.SettingsPath).Clone()
+            : File.Exists(AppPaths.SettingsPath)
+                ? VaultSettings.LoadFromFile(AppPaths.SettingsPath)
+                : new VaultSettings();
         Preferences = File.Exists(AppPaths.PreferencesPath)
             ? AppPreferences.Deserialize(File.ReadAllText(AppPaths.PreferencesPath))
             : new AppPreferences();
@@ -67,6 +70,84 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     }
 
     public VaultSettings Settings { get; private set; }
+
+    // ---- vault profiles (multi-vault) -------------------------------------
+
+    /// <summary>All configured vaults (vaults.json). Vault #1 is the migrated settings.json.</summary>
+    public VaultProfilesStore Vaults { get; private set; }
+
+    /// <summary>The vault this window unlocks / mounts (the default vault).</summary>
+    public VaultProfile? ActiveVault => Vaults.Default;
+
+    public IReadOnlyList<VaultProfile> VaultProfiles => Vaults.Profiles;
+
+    public string ActiveVaultName => ActiveVault?.Name ?? "";
+
+    private static VaultProfilesStore LoadVaultsSafe()
+    {
+        try { return VaultProfilesStore.LoadOrMigrate(AppPaths.VaultsPath, AppPaths.SettingsPath); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return new VaultProfilesStore(); }
+    }
+
+    private string? VaultSecret(string baseAccount) => VaultSecrets.Get(_secrets, baseAccount, ActiveVault);
+
+    private void RaiseVaultsChanged()
+    {
+        OnPropertyChanged(nameof(Vaults));
+        OnPropertyChanged(nameof(VaultProfiles));
+        OnPropertyChanged(nameof(ActiveVault));
+        OnPropertyChanged(nameof(ActiveVaultName));
+        OnPropertyChanged(nameof(Settings));
+    }
+
+    /// <summary>Choose which vault to unlock / mount. Locks the current vault first.</summary>
+    public async Task SelectVaultAsync(string idOrName)
+    {
+        var target = Vaults.Find(idOrName);
+        if (target.Id == ActiveVault?.Id) return;
+        if (IsUnlocked) await LockAsync();
+        Vaults.Use(target.Id);
+        Vaults.Save(AppPaths.VaultsPath);
+        Settings = VaultProfilesStore.SettingsFor(target, AppPaths.SettingsPath).Clone();
+        RaiseVaultsChanged();
+        AppendLog($"vault: {target.Name}");
+    }
+
+    /// <summary>Add a vault (name defaults to the bucket). Secrets are stored per vault.</summary>
+    public VaultProfile AddVault(string? name, VaultSettings settings, string? password = null, string? secretKey = null)
+    {
+        var p = Vaults.Add(name, settings);
+        if (Vaults.Profiles.Count == 1) Vaults.DefaultVaultId = p.Id;
+        Vaults.Save(AppPaths.VaultsPath);
+        if (!string.IsNullOrEmpty(password)) VaultSecrets.Set(_secrets, SecretAccounts.Password, p, password);
+        if (!string.IsNullOrEmpty(secretKey)) VaultSecrets.Set(_secrets, SecretAccounts.SecretKey, p, secretKey);
+        RaiseVaultsChanged();
+        AppendLog($"added vault \"{p.Name}\"");
+        return p;
+    }
+
+    public void RenameVault(string idOrName, string newName)
+    {
+        var p = Vaults.Rename(idOrName, newName);
+        Vaults.Save(AppPaths.VaultsPath);
+        RaiseVaultsChanged();
+        AppendLog($"renamed vault → \"{p.Name}\"");
+    }
+
+    /// <summary>Remove a vault profile and its stored secrets. Nothing on the storage is deleted.</summary>
+    public async Task RemoveVaultAsync(string idOrName)
+    {
+        var p = Vaults.Find(idOrName);
+        var wasActive = p.Id == ActiveVault?.Id;
+        if (wasActive && IsUnlocked) await LockAsync();
+        Vaults.Remove(p.Id);
+        Vaults.Save(AppPaths.VaultsPath);
+        VaultSecrets.DeleteAll(_secrets, p);
+        if (wasActive && ActiveVault is { } next)
+            Settings = VaultProfilesStore.SettingsFor(next, AppPaths.SettingsPath).Clone();
+        RaiseVaultsChanged();
+        AppendLog($"removed vault \"{p.Name}\" (nothing on the storage was deleted)");
+    }
     public AppPreferences Preferences { get; private set; }
     /// <summary>Windows-local list (backup-sources.json); not settings.json.</summary>
     public BackupSourcesStore BackupSources { get; private set; }
@@ -325,7 +406,21 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public void SaveSettings()
     {
         Settings.NormalizeForSave();
-        Settings.SaveToFile(AppPaths.SettingsPath);
+        if (ActiveVault is { UsesLegacyStorage: false } active)
+        {
+            active.Settings = Settings.Clone();
+            Vaults.Save(AppPaths.VaultsPath);
+        }
+        else
+        {
+            // Vault #1 (or no vault yet) keeps settings.json; a first save migrates it into vault #1.
+            Settings.SaveToFile(AppPaths.SettingsPath);
+            if (ActiveVault is null)
+            {
+                Vaults = LoadVaultsSafe();
+                RaiseVaultsChanged();
+            }
+        }
         Preferences.ClampSyncWorkers();
         Directory.CreateDirectory(Path.GetDirectoryName(AppPaths.PreferencesPath)!);
         File.WriteAllText(AppPaths.PreferencesPath, Preferences.Serialize());
@@ -345,7 +440,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         if (string.IsNullOrEmpty(Password))
             throw new InvalidOperationException("password empty");
-        _secrets.SetSecret(SecretAccounts.Password, Password);
+        VaultSecrets.Set(_secrets, SecretAccounts.Password, ActiveVault, Password);
         Password = ""; // drop plaintext from UI binding after persist
         AppendLog($"saved {SecretAccounts.Password} to {(WindowsCredentialStore.IsSupported ? "Credential Manager" : "process env")}");
     }
@@ -357,7 +452,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             await LockAsync(clearWantUnlocked: false);
             var password = string.IsNullOrEmpty(Password)
-                ? _secrets.GetSecret(SecretAccounts.Password)
+                ? VaultSecret(SecretAccounts.Password)
                 : Password;
             if (string.IsNullOrEmpty(password))
                 throw new InvalidOperationException("vault password required");
@@ -370,7 +465,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             }
             else
             {
-                var secretKey = _secrets.GetSecret(SecretAccounts.SecretKey)
+                var secretKey = VaultSecret(SecretAccounts.SecretKey)
                     ?? throw new InvalidOperationException("CRYPTOMAKO_SECRET_KEY required");
                 var proxyPass = _secrets.GetSecret(SecretAccounts.ProxyPassword);
                 var s3 = S3Settings.From(
@@ -535,7 +630,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             return;
         try
         {
-            var secretKey = _secrets.GetSecret(SecretAccounts.SecretKey);
+            var secretKey = VaultSecret(SecretAccounts.SecretKey);
             var proxyPass = _secrets.GetSecret(SecretAccounts.ProxyPassword);
             S3ProbeResult result;
             try
@@ -597,7 +692,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
         // Soft preflight — stay Locked with a clear status; never wipe CredMan.
         var hasPassword = !string.IsNullOrEmpty(Password)
-            || !string.IsNullOrEmpty(_secrets.GetSecret(SecretAccounts.Password));
+            || !string.IsNullOrEmpty(VaultSecret(SecretAccounts.Password));
         if (!hasPassword)
         {
             Status = "locked";
@@ -615,7 +710,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
         else if (string.IsNullOrWhiteSpace(Settings.Endpoint)
                  || string.IsNullOrWhiteSpace(Settings.Bucket)
-                 || string.IsNullOrEmpty(_secrets.GetSecret(SecretAccounts.SecretKey)))
+                 || string.IsNullOrEmpty(VaultSecret(SecretAccounts.SecretKey)))
         {
             Status = "locked";
             AppendLog("Automatic unlock skipped — S3 settings or CRYPTOMAKO_SECRET_KEY incomplete");
@@ -638,7 +733,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         Busy = true;
         try
         {
-            var secretKey = _secrets.GetSecret(SecretAccounts.SecretKey);
+            var secretKey = VaultSecret(SecretAccounts.SecretKey);
             var proxyPass = _secrets.GetSecret(SecretAccounts.ProxyPassword);
             LastProbe = await S3Probe.ProbeAsync(Settings, secretKey, Preferences, proxyPass, ct);
             AppendLog($"probe dns={LastProbe.Dns} tcp={LastProbe.Tcp} https={LastProbe.Https} list={LastProbe.List} {LastProbe.Detail}");
@@ -1015,8 +1110,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public void ReloadSettingsFromDisk()
     {
-        if (File.Exists(AppPaths.SettingsPath))
+        Vaults = LoadVaultsSafe();
+        if (ActiveVault is { } active)
+            Settings = VaultProfilesStore.SettingsFor(active, AppPaths.SettingsPath).Clone();
+        else if (File.Exists(AppPaths.SettingsPath))
             Settings = VaultSettings.LoadFromFile(AppPaths.SettingsPath);
+        RaiseVaultsChanged();
         if (File.Exists(AppPaths.PreferencesPath))
             Preferences = AppPreferences.Deserialize(File.ReadAllText(AppPaths.PreferencesPath));
         OnPropertyChanged(nameof(Settings));
