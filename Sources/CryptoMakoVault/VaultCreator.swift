@@ -9,7 +9,7 @@ import Foundation
 ///
 /// Never overwrites: it refuses when any vault file or anything under `d/`
 /// already exists at the prefix, and checks each key again right before writing
-/// it. Nothing is ever deleted.
+/// it. The only object it ever deletes is its own freshly uploaded write-check file.
 public enum VaultCreator {
     public static let scryptCostParam = 1 << 15
     public static let minimumPasswordLength = 8
@@ -27,6 +27,10 @@ public enum VaultCreator {
         case notEmpty([String])
         case weakPassword(String)
         case verifyFailed(String)
+        /// The write check could not upload its test object. Nothing was created.
+        case notWritable(String)
+        /// The test object was uploaded but could not be deleted; `leftover` is its key.
+        case notDeletable(reason: String, leftover: String)
 
         public var errorDescription: String? {
             switch self {
@@ -36,6 +40,10 @@ public enum VaultCreator {
                 return why
             case .verifyFailed(let why):
                 return "The new vault was written but could not be opened again (\(why)). Nothing was deleted."
+            case .notWritable(let why):
+                return "\(why) Nothing was created."
+            case .notDeletable(let why, let leftover):
+                return "\(why) No vault was created. A small test file (\(leftover)) was left in the bucket; delete it once the key has delete rights, or leave it, it does no harm."
             }
         }
     }
@@ -69,6 +77,32 @@ public enum VaultCreator {
         }
     }
 
+    /// Name prefix of the write check's temporary object (a fresh UUID follows).
+    public static let writeCheckPrefix = ".cryptomako-write-check-"
+
+    /// Cheap preflight before any vault file is written: put a tiny, uniquely named object under
+    /// the prefix and delete it again. Run only after the prefix was found free of vault files;
+    /// it never touches an existing object (the name is new and checked first), so a read-only
+    /// key fails here, with a clear message, instead of halfway through creating the vault.
+    public static func checkWriteAccess(store: any ObjectStore, location: VaultLocation) async throws {
+        let name = writeCheckPrefix + UUID().uuidString.lowercased()
+        let key = location.key(name)
+        if try await exists(store: store, key: key) { throw CreateError.notEmpty([name]) }
+        do {
+            try await store.putObject(key: key, data: Data("CryptoMako write check; safe to delete.\n".utf8))
+        } catch {
+            throw CreateError.notWritable(S3ErrorExplainer.humanReadable(error, bucket: location.bucket))
+        }
+        do {
+            try await store.deleteObject(key: key)
+        } catch {
+            throw CreateError.notDeletable(
+                reason: S3ErrorExplainer.humanReadable(error, bucket: location.bucket),
+                leftover: key
+            )
+        }
+    }
+
     /// nil = acceptable. Not a strength meter, just the hard floor.
     public static func passwordProblem(_ password: String, confirm: String) -> String? {
         if password.count < minimumPasswordLength {
@@ -88,6 +122,7 @@ public enum VaultCreator {
         guard !passphrase.isEmpty else { throw CreateError.weakPassword("Enter a password.") }
         let existing = try await existingVaultKeys(store: store, location: location)
         guard existing.isEmpty else { throw CreateError.notEmpty(existing) }
+        try await checkWriteAccess(store: store, location: location)
 
         let masterkey = try Masterkey.createNew()
         let masterJSON = try MasterkeyFile.lock(

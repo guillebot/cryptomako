@@ -51,7 +51,7 @@ enum VaultCreation {
             case .partialVault(let keys): return .partial(keys)
             }
         } catch {
-            return .failed(error.localizedDescription)
+            return .failed(S3ErrorExplainer.humanReadable(error, bucket: settings.bucket))
         }
     }
 
@@ -59,7 +59,16 @@ enum VaultCreation {
     static func create(settings: VaultSettings, secretKey: String, password: String) async throws -> String? {
         let (store, location) = try makeStore(settings: settings, secretKey: secretKey)
         defer { Task { try? await store.shutdown() } }
-        let session = try await VaultCreator.create(store: store, location: location, passphrase: password)
-        return session.config.jti
+        do {
+            let session = try await VaultCreator.create(store: store, location: location, passphrase: password)
+            return session.config.jti
+        } catch let error as VaultCreator.CreateError {
+            throw error
+        } catch {
+            // Raw S3 failures (e.g. 403 AccessDenied XML) become a plain sentence.
+            throw NSError(domain: "CryptoMako", code: 21, userInfo: [
+                NSLocalizedDescriptionKey: S3ErrorExplainer.humanReadable(error, bucket: settings.bucket),
+            ])
+        }
     }
 }

@@ -212,4 +212,41 @@ final class S3ObjectStoreTests: XCTestCase {
         }
     }
 
+
+    func testForbiddenPutCarriesMethodAndParsedCodeNotXML() async throws {
+        MockURLProtocol.handler = { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!
+            let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied.</Message><BucketName>cryptomako-poc</BucketName></Error>"
+            return (response, Data(xml.utf8))
+        }
+        do {
+            try await store.putObject(key: "family/masterkey.cryptomator", data: Data("{}".utf8))
+            XCTFail("expected transport error")
+        } catch ObjectStoreError.transport(let message) {
+            XCTAssertEqual(message, "access denied for family/masterkey.cryptomator (HTTP 403, PUT) AccessDenied: Access Denied.")
+        }
+    }
+
+    func testNoSuchBucketIsNotReportedAsMissingObject() async throws {
+        MockURLProtocol.handler = { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (response, Data("<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>".utf8))
+        }
+        do {
+            _ = try await store.listImmediate(prefix: "family/d/")
+            XCTFail("expected transport error")
+        } catch ObjectStoreError.transport(let message) {
+            XCTAssertEqual(message, "HTTP 404 for family/d/ (GET) NoSuchBucket: The specified bucket does not exist")
+        }
+        MockURLProtocol.handler = { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (response, Data("<Error><Code>NoSuchKey</Code></Error>".utf8))
+        }
+        do {
+            _ = try await store.getObject(key: "family/nope")
+            XCTFail("expected notFound")
+        } catch ObjectStoreError.notFound(let key) {
+            XCTAssertEqual(key, "family/nope")
+        }
+    }
 }

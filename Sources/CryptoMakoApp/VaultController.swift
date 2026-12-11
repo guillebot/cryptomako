@@ -639,7 +639,8 @@ final class VaultController: ObservableObject, Identifiable {
             } else {
                 status = .unlocked
             }
-            detail = error.localizedDescription
+            // Plain language for S3 failures (403 AccessDenied, bad secret, missing bucket).
+            detail = S3ErrorExplainer.humanReadable(error, bucket: snapshotSettings.storageMode == .s3 ? snapshotSettings.bucket : nil)
         }
     }
 
