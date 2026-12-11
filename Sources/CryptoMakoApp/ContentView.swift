@@ -1,5 +1,6 @@
 import AppKit
 import CryptoMakoShared
+import CryptoMakoVault
 import SwiftUI
 
 /// Window shell. Deliberately does **not** observe `VaultAppModel`: on macOS 26 every
@@ -415,6 +416,10 @@ struct VaultCardView: View {
                 .disabled(!vault.isUnlocked || !vault.isMounted)
             Button("Refresh Finder Permissions (Remove Download)") { Task { await vault.requestFinderCapabilityRefresh() } }
                 .disabled(!vault.isUnlocked || !vault.isMounted)
+            Divider()
+            Button("Back Up Vault Key…") { Task { await vault.backUpVaultKeyAndReport() } }
+                .disabled(vault.busy)
+                .help(VaultKeyBackup.explanation)
             Divider()
             Button("Remove Vault…", role: .destructive) {
                 if let reason = model.removeBlockedReason(vault) {

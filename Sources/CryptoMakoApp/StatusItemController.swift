@@ -244,6 +244,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             let finderItem = NSMenuItem(title: "Finder", action: nil, keyEquivalent: "")
             finderItem.submenu = finderSubmenu(for: sole, title: "Finder")
             menu.addItem(finderItem)
+            menu.addItem(actionItem("Back Up Vault Key…", #selector(backUpVaultKey(_:)), vault: sole, enabled: !sole.busy))
         } else {
             for vault in model.vaults {
                 let item = NSMenuItem(title: "\(vault.name) — \(vault.pill.label)", action: nil, keyEquivalent: "")
@@ -383,6 +384,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let finder = NSMenuItem(title: "Finder", action: nil, keyEquivalent: "")
         finder.submenu = finderSubmenu(for: vault, title: "Finder")
         sub.addItem(finder)
+        sub.addItem(actionItem("Back Up Vault Key…", #selector(backUpVaultKey(_:)), vault: vault, enabled: !vault.busy))
         let loc = NSMenuItem(title: truncate(vault.profile.locationSummary, limit: 60), action: nil, keyEquivalent: "")
         loc.isEnabled = false
         sub.addItem(loc)
@@ -432,6 +434,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     @objc private func showInFinder(_ sender: Any?) {
         guard let vault = vault(from: sender) else { return }
         Task { @MainActor in await vault.showInFinder() }
+    }
+
+    @objc private func backUpVaultKey(_ sender: Any?) {
+        guard let vault = vault(from: sender) else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        Task { @MainActor in await vault.backUpVaultKeyAndReport() }
     }
 
     @objc private func mountVault(_ sender: Any?) {
