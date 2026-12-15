@@ -47,7 +47,7 @@ public sealed class Cryptor : IDisposable
         var clear = Encoding.UTF8.GetBytes(normalized);
         var ciphertext = new byte[clear.Length + 16];
         _siv.Encrypt(clear, ciphertext, dirId.ToArray());
-        return EncodingUtil.ToBase64Url(ciphertext);
+        return EncodingUtil.ToBase64UrlPadded(ciphertext);
     }
 
     public string DecryptFileName(string ciphertextName, ReadOnlySpan<byte> dirId)
