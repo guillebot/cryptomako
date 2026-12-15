@@ -1,0 +1,9 @@
+# Public interop test vaults: their masterkey.cryptomator files are wrapped with public
+# test passwords (fixtures/interop/*/PASSWORD.txt) and vault.cryptomator is a signed
+# vault config (JWT). Neither is a secret; everything else uses gitleaks' default rules.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "interop test vaults (public test passwords)"
+paths = ['''^fixtures/interop/[^/]+/vault/(masterkey|vault)\.cryptomator$''']
