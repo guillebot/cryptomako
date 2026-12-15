@@ -12,7 +12,7 @@ enum UpdateChecker {
     static let releasesPageURL = URL(string: "https://github.com/\(owner)/\(repo)/releases")!
 
     private static let latestAPI = URL(
-        string: "https://api.github.com/repos/\(owner)/\(repo)/releases/latest"
+        string: "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=30"
     )!
 
     enum Outcome: Sendable {
@@ -107,10 +107,10 @@ enum UpdateChecker {
                 return .unexpected("HTTP \(http.statusCode)\(body.isEmpty ? "" : ": \(body.prefix(120))")")
             }
 
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
                 return .unexpected("invalid JSON")
             }
-            switch ReleaseVersion.evaluate(release: json, currentMarketing: AppVersion.marketing) {
+            switch ReleaseVersion.evaluate(releases: json, currentMarketing: AppVersion.marketing) {
             case .noRelease:
                 return .noReleases
             case let .updateAvailable(latest, htmlURL):

@@ -117,17 +117,17 @@ else
     check "rename a folder" mv "$M/Projects" "$M/Work"
     check "read back" grep -q IT-CLEARTEXT-MARKER "$M/report.txt"
 
-    # Known bugs: reported, fatal only with STRICT=1.
+    # Regressions for L1/L2/L11 (fixed in 1.2.7): these now fail the run.
     echo "XXXXX" > "$M/append.txt"; echo "YY" >> "$M/append.txt"
-    if [[ "$(cat "$M/append.txt")" == $'XXXXX\nYY' ]]; then ok "append (L1 fixed)"; else bug "L1 '>>' overwrites the start of the file"; fi
+    if [[ "$(cat "$M/append.txt")" == $'XXXXX\nYY' ]]; then ok "append (L1)"; else bad "L1 '>>' overwrites the start of the file"; fi
     echo old > "$M/save.txt"; echo new > "$M/.save.txt.swp"
     if mv -f "$M/.save.txt.swp" "$M/save.txt" 2>/dev/null && [[ "$(cat "$M/save.txt")" == new ]]; then
-      ok "rename over an existing file (L2 fixed)"
+      ok "rename over an existing file (L2)"
     else
-      bug "L2 rename over an existing file fails"
+      bad "L2 rename over an existing file fails"
     fi
     mkdir "$M/full" && echo keep > "$M/full/keep.txt"
-    if rmdir "$M/full" 2>/dev/null; then bug "L11 rmdir on a non-empty folder deletes its contents"; else ok "rmdir refuses a non-empty folder (L11 fixed)"; fi
+    if rmdir "$M/full" 2>/dev/null; then bad "L11 rmdir on a non-empty folder deletes its contents"; else ok "rmdir refuses a non-empty folder (L11)"; fi
     unmount_vault
     ok "lock (SIGINT)"
 

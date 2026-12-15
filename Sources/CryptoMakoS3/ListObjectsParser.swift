@@ -14,6 +14,15 @@ final class ListObjectsParser: NSObject, XMLParserDelegate {
     private var key = ""
     private var size: Int64 = 0
     private var eTag: String?
+    private var lastModified: Date?
+
+    private static func parseDate(_ value: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: value) { return d }
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: value)
+    }
 
     struct Result {
         var listing: PrefixListing
@@ -75,10 +84,13 @@ final class ListObjectsParser: NSObject, XMLParserDelegate {
             size = Int64(value) ?? 0
         case "ETag" where inContents:
             eTag = value.replacingOccurrences(of: "\"", with: "")
+        case "LastModified" where inContents:
+            lastModified = Self.parseDate(value)
         case "Contents":
             inContents = false
             if !key.isEmpty {
-                objects.append(ListedObject(key: key, size: size, eTag: eTag))
+                objects.append(ListedObject(key: key, size: size, eTag: eTag, lastModified: lastModified))
+                lastModified = nil
             }
         // `Prefix` appears both at the top level and inside `CommonPrefixes`.
         case "Prefix" where inCommonPrefixes:

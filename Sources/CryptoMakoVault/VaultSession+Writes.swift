@@ -175,6 +175,11 @@ extension VaultSession {
             try await store.deleteObject(key: node.ciphertextKey)
         } else {
             try await store.deleteObject(key: node.ciphertextKey)
+            // A padded/unpadded twin of the same file (older Windows builds wrote
+            // unpadded names) would otherwise reappear after the delete.
+            if let twin = CipherNamePadding.twinKey(node.ciphertextKey) {
+                try? await store.deleteObject(key: twin)
+            }
         }
         TransferMetrics.recordDeleteSuccess(vaultID: metricsVaultID)
     }

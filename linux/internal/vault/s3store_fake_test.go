@@ -219,8 +219,7 @@ func TestS3StoreWipeSecrets(t *testing.T) {
 }
 
 // Known bug (review L2): POSIX rename replaces an existing target; Session.Rename refuses.
-func TestKnownBugRenameOverExistingFile(t *testing.T) {
-	knownBug(t, "L2", "Session.Rename refuses an existing target (writes.go:610), so editor-style saves fail")
+func TestRegressionRenameOverExistingFile(t *testing.T) {
 	_, store, cfg := fakeS3Store(t, "")
 	s, err := createVaultWithCost(store, cfg, fakePassword, fakePassword, cfg.Bucket, 1<<10)
 	if err != nil {

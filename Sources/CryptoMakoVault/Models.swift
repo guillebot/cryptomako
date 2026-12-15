@@ -63,6 +63,8 @@ public struct VaultNode: Sendable {
     public var ciphertextKey: String
     public var size: Int64?
     public var eTag: String?
+    /// Last-Modified of the ciphertext object when the listing reported it.
+    public var modified: Date? = nil
 
     public var itemId: String {
         switch kind {

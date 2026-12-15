@@ -82,8 +82,7 @@ func TestInteropVaultsJSONRoundTripKeepsSharedKeys(t *testing.T) {
 	}
 }
 
-func TestKnownBugUnknownVaultsJSONKeysDroppedOnSave(t *testing.T) {
-	knownBug(t, "M6", "Go drops keys it doesn't know (Windows pathStyle, macOS finderName) when it saves vaults.json (config/vaults.go:80)")
+func TestRegressionUnknownVaultsJSONKeysKeptOnSave(t *testing.T) {
 	for _, tc := range []struct{ file, key string }{{"windows.json", "pathStyle"}, {"macos.json", "finderName"}} {
 		path := copyInterop(t, tc.file)
 		v, err := LoadOrMigrateVaults(path, filepath.Join(t.TempDir(), "none.json"))

@@ -53,15 +53,29 @@ final class ReleaseVersionTests: XCTestCase {
         )
     }
 
-    /// Known bug M5: the check reads the repo-wide latest release, so a Linux/Windows-only
-    /// release (v1.2.5 shipped no Mac build) is offered to Mac users.
-    func testKnownBugReleaseWithoutMacAssetIsOffered() throws {
-        try knownBug("M5", "update check ignores release assets, so a Linux/Windows-only release is offered on macOS")
+    /// Regression M5: a Linux/Windows-only release (v1.2.5 shipped no Mac build) is not offered on macOS.
+    func testRegressionReleaseWithoutMacAssetIsNotOffered() throws {
         let json: [String: Any] = [
             "tag_name": "v1.2.5",
             "assets": [["name": "cryptomako_1.2.5_amd64.deb"], ["name": "CryptoMako-1.2.5-x64.msix"]],
         ]
-        XCTAssertNotEqual(ReleaseVersion.evaluate(release: json, currentMarketing: "1.2.4"), .updateAvailable(latest: "1.2.5", htmlURL: nil))
+        XCTAssertEqual(ReleaseVersion.evaluate(release: json, currentMarketing: "1.2.4"), .noRelease)
+    }
+
+    func testReleasesListPicksNewestWithMacDmg() {
+        let releases: [[String: Any]] = [
+            ["tag_name": "v1.2.9", "assets": [["name": "cryptomako_1.2.9_amd64.deb"]]],
+            ["tag_name": "v1.2.8", "prerelease": true, "assets": [["name": "CryptoMako-1.2.8.dmg"]]],
+            ["tag_name": "v1.2.7", "html_url": "https://example.com/r", "assets": [["name": "CryptoMako-1.2.7.dmg"], ["name": "x.zip"]]],
+            ["tag_name": "v1.2.6", "assets": [["name": "CryptoMako-1.2.6.dmg"]]],
+        ]
+        XCTAssertEqual(
+            ReleaseVersion.evaluate(releases: releases, currentMarketing: "1.2.6"),
+            .updateAvailable(latest: "1.2.7", htmlURL: URL(string: "https://example.com/r"))
+        )
+        XCTAssertEqual(ReleaseVersion.evaluate(releases: releases, currentMarketing: "1.2.7"), .upToDate(latest: "1.2.7"))
+        XCTAssertEqual(ReleaseVersion.evaluate(releases: [releases[0]], currentMarketing: "1.2.6"), .noRelease)
+        XCTAssertEqual(ReleaseVersion.evaluate(releases: [], currentMarketing: "1.2.6"), .noRelease)
     }
 }
 

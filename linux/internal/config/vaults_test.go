@@ -45,16 +45,39 @@ func TestVaultsFreshInstallEmpty(t *testing.T) {
 	}
 }
 
-func TestVaultsUnreadableMovedAside(t *testing.T) {
+func TestVaultsUnreadableIsReportedAndLeftAlone(t *testing.T) {
 	dir := t.TempDir()
 	store := filepath.Join(dir, "vaults.json")
 	_ = os.WriteFile(store, []byte("{truncated"), 0o600)
-	if _, err := LoadOrMigrateVaults(store, filepath.Join(dir, "none.json")); err != nil {
+	_, err := LoadOrMigrateVaults(store, filepath.Join(dir, "none.json"))
+	if err == nil || !strings.Contains(err.Error(), "Nothing was changed") {
+		t.Fatalf("want a clear error, got %v", err)
+	}
+	if data, _ := os.ReadFile(store); string(data) != "{truncated" {
+		t.Fatalf("vaults.json must stay untouched, got %q", data)
+	}
+	if matches, _ := filepath.Glob(store + "*"); len(matches) != 1 {
+		t.Fatalf("no new files expected: %v", matches)
+	}
+}
+
+func TestVaultsMissingFieldsGetDefaults(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "vaults.json")
+	_ = os.WriteFile(store, []byte(`{"profiles":[{"name":"A","settings":{"endpoint":"https://s3.example","bucket":"b","accessKey":"k"}},{"name":"L","settings":{"localVaultPath":"/v"}}]}`), 0o600)
+	v, err := LoadOrMigrateVaults(store, filepath.Join(dir, "none.json"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	matches, _ := filepath.Glob(store + ".unreadable-*")
-	if len(matches) != 1 {
-		t.Fatalf("unreadable file not kept aside: %v", matches)
+	if v.Version != 1 || len(v.Profiles) != 2 {
+		t.Fatalf("store: %+v", v)
+	}
+	a, l := v.Profiles[0], v.Profiles[1]
+	if a.ID == "" || a.Settings.StorageMode != "s3" || a.Settings.Region != "us-east-1" {
+		t.Fatalf("s3 defaults: %+v", a)
+	}
+	if l.Settings.StorageMode != "local" || l.Settings.Region != "" {
+		t.Fatalf("local defaults: %+v", l)
 	}
 }
 
@@ -85,10 +108,10 @@ func TestVaultsAddRemoveRenameUse(t *testing.T) {
 		t.Fatalf("add default name: %+v %v", a, err)
 	}
 	aID := a.ID
-	if _, err := v.Add("ALPHA", VaultSettings{Bucket: "x"}); err == nil {
+	if _, err := v.Add("ALPHA", VaultSettings{Endpoint: "https://e", Bucket: "x"}); err == nil {
 		t.Fatal("duplicate name accepted")
 	}
-	b, _ := v.Add("Beta", VaultSettings{Bucket: "beta"})
+	b, _ := v.Add("Beta", VaultSettings{Endpoint: "https://e", Bucket: "beta"})
 	bID := b.ID
 	if err := v.Use("beta"); err != nil || v.Default().ID != bID {
 		t.Fatal("use")
@@ -161,5 +184,23 @@ func TestVaultsRemoveWhenLockedKey(t *testing.T) {
 	b2, _ := v2.Find("Old")
 	if a2.RemoveFromMacWhenLocked || !b2.RemoveFromMacWhenLocked {
 		t.Fatalf("round trip %+v %+v", a2, b2)
+	}
+}
+
+func TestVaultsAddRefusesPlainHTTP(t *testing.T) {
+	v := &VaultProfiles{Version: 1}
+	for _, ep := range []string{"http://s3.example.com", "HTTP://127.0.0.1:9000", "https://key:secret@s3.example.com", ""} {
+		if _, err := v.Add("x", VaultSettings{StorageMode: "s3", Endpoint: ep, Bucket: "b", AccessKey: "k"}); err == nil {
+			t.Errorf("%q was accepted", ep)
+		}
+	}
+	if len(v.Profiles) != 0 {
+		t.Fatalf("nothing may be added: %+v", v.Profiles)
+	}
+	if _, err := v.Add("ok", VaultSettings{StorageMode: "s3", Endpoint: "https://s3.example.com", Bucket: "b", AccessKey: "k"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Add("local", VaultSettings{StorageMode: "local", LocalVaultPath: "/v"}); err != nil {
+		t.Fatal(err)
 	}
 }
