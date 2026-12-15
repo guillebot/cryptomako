@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "id": "9F2C4B1E-7D3A-4E8B-A1C2-5D6E7F8091AB",
+      "name": "Home",
+      "settings": {
+        "storageMode": "s3",
+        "endpoint": "https://truenas.example:9000",
+        "region": "us-east-1",
+        "bucket": "vault",
+        "prefix": "",
+        "accessKey": "AKIAEXAMPLE",
+        "localVaultPath": "",
+        "autoReconnect": true,
+        "pathStyle": true
+      },
+      "usesLegacyStorage": false,
+      "addedAt": "2026-12-15T21:19:07.1234567+00:00",
+      "removeFromMacWhenLocked": true
+    }
+  ],
+  "defaultVaultID": "9F2C4B1E-7D3A-4E8B-A1C2-5D6E7F8091AB"
+}

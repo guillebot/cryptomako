@@ -1,0 +1,24 @@
+{
+  "defaultVaultID" : "6B1D7E0A-3C1F-4C55-9B7A-2F0E9D1C4A11",
+  "profiles" : [
+    {
+      "addedAt" : "2026-12-15T21:10:00Z",
+      "domainIdentifier" : "6B1D7E0A-3C1F-4C55-9B7A-2F0E9D1C4A11",
+      "finderName" : "CryptoMako - Home",
+      "id" : "6B1D7E0A-3C1F-4C55-9B7A-2F0E9D1C4A11",
+      "name" : "Home",
+      "removeFromMacWhenLocked" : true,
+      "settings" : {
+        "accessKey" : "AKIAEXAMPLE",
+        "autoReconnect" : true,
+        "bucket" : "vault",
+        "endpoint" : "https://truenas.example:9000",
+        "prefix" : "",
+        "region" : "us-east-1",
+        "storageMode" : "s3"
+      },
+      "usesLegacyStorage" : false
+    }
+  ],
+  "version" : 1
+}
