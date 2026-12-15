@@ -28,7 +28,57 @@ type Options struct {
 // NewCleartextRoot returns the FUSE root inode embedder for an unlocked session.
 // Useful for tests that exercise the tree without a live /dev/fuse mount.
 func NewCleartextRoot(session *vault.Session, readWrite bool) fs.InodeEmbedder {
-	return &dirNode{session: session, clearPath: "/", rw: readWrite}
+	return NewCleartextRootTracked(session, readWrite, nil)
+}
+
+// NewCleartextRootTracked is NewCleartextRoot with an upload Tracker (pending
+// uploads, unsynced buffers, cache wipe) for "remove when locked".
+func NewCleartextRootTracked(session *vault.Session, readWrite bool, t *Tracker) fs.InodeEmbedder {
+	return &dirNode{session: session, clearPath: "/", rw: readWrite, tracker: t}
+}
+
+// Mounted is a live mount started with Start.
+type Mounted struct {
+	server  *fuse.Server
+	Tracker *Tracker
+	done    chan struct{}
+}
+
+// Start mounts session at mountpoint and returns at once. Mounted.Done closes
+// when the kernel unmounts (Unmount, fusermount -u, or umount).
+func Start(mountpoint string, session *vault.Session, opts Options) (*Mounted, error) {
+	t := NewTracker()
+	root := NewCleartextRootTracked(session, opts.ReadWrite, t)
+	mountOpts := fuse.MountOptions{
+		FsName:     "cryptomako",
+		Name:       "cryptomako",
+		AllowOther: opts.AllowOther,
+	}
+	if !opts.ReadWrite {
+		mountOpts.Options = []string{"ro"}
+	}
+	server, err := fs.Mount(mountpoint, root, &fs.Options{MountOptions: mountOpts})
+	if err != nil {
+		return nil, err
+	}
+	m := &Mounted{server: server, Tracker: t, done: make(chan struct{})}
+	go func() {
+		server.Wait()
+		close(m.done)
+	}()
+	return m, nil
+}
+
+// Done closes after the filesystem is unmounted.
+func (m *Mounted) Done() <-chan struct{} { return m.done }
+
+// Unmount asks the kernel to unmount and waits until it has.
+func (m *Mounted) Unmount() error {
+	err := m.server.Unmount()
+	if err == nil {
+		<-m.done
+	}
+	return err
 }
 
 // Mount mounts session at mountpoint. Blocks until unmount unless ctx is cancelled.
@@ -60,6 +110,7 @@ type dirNode struct {
 	session   *vault.Session
 	clearPath string
 	rw        bool
+	tracker   *Tracker
 }
 
 var _ fs.NodeReaddirer = (*dirNode)(nil)
@@ -121,10 +172,11 @@ func (d *dirNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (
 	var child fs.InodeEmbedder
 	var mode uint32
 	if match.IsDir {
-		child = &dirNode{session: d.session, clearPath: childPath, rw: d.rw}
+		child = &dirNode{session: d.session, clearPath: childPath, rw: d.rw, tracker: d.tracker}
 		mode = (&dirNode{rw: d.rw}).mode()
 	} else {
-		fn := &fileNode{session: d.session, clearPath: childPath, rw: d.rw}
+		fn := &fileNode{session: d.session, clearPath: childPath, rw: d.rw, tracker: d.tracker}
+		d.tracker.addNode(fn)
 		child = fn
 		mode = fn.mode()
 	}
@@ -147,9 +199,11 @@ func (d *dirNode) Create(ctx context.Context, name string, flags uint32, mode ui
 		session:   d.session,
 		clearPath: childPath,
 		rw:        true,
+		tracker:   d.tracker,
 		data:      nil,
 		loaded:    true,
 	}
+	d.tracker.addNode(fn)
 	out.Mode = fn.mode()
 	inode := d.NewInode(ctx, fn, fs.StableAttr{Mode: out.Mode})
 	fh := &openFile{node: fn, data: nil, dirty: false}
@@ -164,7 +218,7 @@ func (d *dirNode) Mkdir(ctx context.Context, name string, mode uint32, out *fuse
 	if err := d.session.EnsureDir(childPath); err != nil {
 		return nil, syscall.EIO
 	}
-	child := &dirNode{session: d.session, clearPath: childPath, rw: true}
+	child := &dirNode{session: d.session, clearPath: childPath, rw: true, tracker: d.tracker}
 	out.Mode = child.mode()
 	inode := d.NewInode(ctx, child, fs.StableAttr{Mode: out.Mode})
 	return inode, 0
@@ -214,6 +268,7 @@ type fileNode struct {
 	session   *vault.Session
 	clearPath string
 	rw        bool
+	tracker   *Tracker
 
 	mu     sync.Mutex
 	data   []byte
@@ -349,6 +404,7 @@ func (f *fileNode) Write(ctx context.Context, fh fs.FileHandle, data []byte, off
 	}
 	copy(of.data[off:], data)
 	of.dirty = true
+	f.tracker.markDirty(of)
 	return uint32(len(data)), 0
 }
 
@@ -371,10 +427,15 @@ func (f *fileNode) commit(fh fs.FileHandle) syscall.Errno {
 		return 0
 	}
 	// Fail-closed: cleartext write only succeeds after store Put.
-	if err := f.session.PutFile(f.clearPath, of.data); err != nil {
+	f.tracker.begin()
+	err := f.session.PutFile(f.clearPath, of.data)
+	f.tracker.end()
+	if err != nil {
+		f.tracker.markDirty(of) // kept until a retry succeeds or it is preserved at unmount
 		return syscall.EIO
 	}
 	of.dirty = false
+	f.tracker.clearDirty(of)
 	f.mu.Lock()
 	f.data = append([]byte(nil), of.data...)
 	f.loaded = true

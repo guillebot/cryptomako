@@ -45,6 +45,10 @@ type VaultProfile struct {
 	DomainIdentifier  *string       `json:"domainIdentifier,omitempty"`
 	UsesLegacyStorage bool          `json:"usesLegacyStorage"`
 	AddedAt           time.Time     `json:"addedAt"`
+	// RemoveFromMacWhenLocked is the shared vaults.json key (macOS name) for
+	// "remove from this computer when locked": on unmount, wait for uploads,
+	// then wipe local copies. Off by default.
+	RemoveFromMacWhenLocked bool `json:"removeFromMacWhenLocked"`
 }
 
 // VaultProfiles is the vaults.json file.

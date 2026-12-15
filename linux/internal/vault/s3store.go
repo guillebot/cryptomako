@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/guillebot/cryptomako/linux/internal/s3"
@@ -99,6 +100,10 @@ func (s *s3Store) ListImmediate(prefix string) (objects []string, prefixes []str
 func isNotFound(err error) bool {
 	if err == nil {
 		return false
+	}
+	var he *s3.HTTPError
+	if errors.As(err, &he) {
+		return he.IsNotFound()
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "HTTP 404") || strings.Contains(msg, "NoSuchKey")

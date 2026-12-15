@@ -48,7 +48,8 @@ var vaultsListCmd = &cobra.Command{
 			if !s.IsLocal() {
 				loc = fmt.Sprintf("%s/%s · %s", s.Bucket, s.Prefix, s.Endpoint)
 			}
-			fmt.Printf("%s %s\t%s\tid=%s\tpassword env: %s or %s\n", mark, p.Name, loc, p.ID,
+			fmt.Printf("%s %s\t%s\tid=%s\tauto-connect %s\tremove when locked %s\tpassword env: %s or %s\n", mark, p.Name, loc, p.ID,
+				onOff(p.Settings.AutoReconnect), onOff(p.RemoveFromMacWhenLocked),
 				config.VaultEnvName(config.EnvPassword, p), config.EnvPassword)
 		}
 		return nil

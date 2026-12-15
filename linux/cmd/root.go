@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/guillebot/cryptomako/linux/internal/config"
+	"github.com/guillebot/cryptomako/linux/internal/s3"
 
 	"github.com/spf13/cobra"
 )
@@ -78,26 +79,44 @@ func connectionRequest() (config.Request, error) {
 	if explicit && flagVault == "" {
 		return flagsReq, nil
 	}
-	store, err := config.LoadOrMigrateVaults(config.DefaultVaultsPath(), config.DefaultConfigPath())
+	p, err := selectedProfile()
 	if err != nil {
 		return config.Request{}, err
 	}
-	var p *config.VaultProfile
-	if flagVault != "" {
-		if p, err = store.Find(flagVault); err != nil {
-			return config.Request{}, err
-		}
-	} else if p = store.Default(); p == nil {
+	if p == nil {
 		return flagsReq, nil
 	}
-	s := config.SettingsFor(*p, config.DefaultConfigPath())
+	return requestForProfile(*p), nil
+}
+
+// selectedProfile is the vault --vault names, else the default vault (nil when
+// there are no profiles, or explicit connection flags were given without --vault).
+func selectedProfile() (*config.VaultProfile, error) {
+	explicit := flagLocal != "" || flagConfig != "" || flagEndpoint != ""
+	if explicit && flagVault == "" {
+		return nil, nil
+	}
+	store, err := config.LoadOrMigrateVaults(config.DefaultVaultsPath(), config.DefaultConfigPath())
+	if err != nil {
+		return nil, err
+	}
+	if flagVault != "" {
+		return store.Find(flagVault)
+	}
+	return store.Default(), nil
+}
+
+// requestForProfile builds the connection request of one vault profile; per-vault
+// env vars (CRYPTOMAKO_PASSWORD_<NAME> …) win over the unsuffixed ones.
+func requestForProfile(p config.VaultProfile) config.Request {
+	s := config.SettingsFor(p, config.DefaultConfigPath())
 	req := config.Request{
-		PasswordEnv:  config.VaultEnvVar(flagPasswordEnv, *p),
-		SecretKeyEnv: config.VaultEnvVar(flagSecretKeyEnv, *p),
+		PasswordEnv:  config.VaultEnvVar(flagPasswordEnv, p),
+		SecretKeyEnv: config.VaultEnvVar(flagSecretKeyEnv, p),
 	}
 	if s.IsLocal() {
 		req.LocalPath = s.LocalVaultPath
-		return req, nil
+		return req
 	}
 	// Profile values only (never merged with config.json), flags override.
 	req.ConfigPath = filepath.Join(os.TempDir(), "cryptomako-no-config.json")
@@ -106,7 +125,7 @@ func connectionRequest() (config.Request, error) {
 	req.Bucket = firstSet(flagBucket, s.Bucket)
 	req.Prefix = firstSet(flagPrefix, s.Prefix)
 	req.AccessKey = firstSet(flagAccessKey, s.AccessKey)
-	return req, nil
+	return req
 }
 
 func firstSet(a, b string) string {
@@ -119,7 +138,8 @@ func firstSet(a, b string) string {
 // Execute runs the root command.
 func Execute() error {
 	if err := Root.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		// Plain-language S3 errors (AccessDenied, SignatureDoesNotMatch, NoSuchBucket, clock skew…).
+		fmt.Fprintln(os.Stderr, s3.Explain(err, flagBucket))
 		return err
 	}
 	return nil

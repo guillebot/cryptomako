@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/guillebot/cryptomako/linux/internal/config"
-	"github.com/guillebot/cryptomako/linux/internal/s3"
 )
 
 // Format8 is the locked Cryptomator vault format version for CryptoMako.
@@ -59,28 +58,11 @@ func Unlock(cfg config.Config) (*Session, error) {
 	if cfg.Passphrase == "" {
 		return nil, fmt.Errorf("vault: missing passphrase")
 	}
-	if cfg.IsLocal() {
-		store, err := newLocalStore(cfg.LocalRoot)
-		if err != nil {
-			return nil, err
-		}
-		return unlockWithStore(cfg, store)
-	}
-	client, err := s3.New(s3.Settings{
-		Endpoint:  cfg.Endpoint,
-		Region:    cfg.Region,
-		Bucket:    cfg.Bucket,
-		AccessKey: cfg.AccessKey,
-		SecretKey: cfg.SecretKey,
-		PathStyle: cfg.PathStyle,
-	})
+	store, err := OpenStore(cfg)
 	if err != nil {
 		return nil, err
 	}
-	// AppPreferences proxyMode → HTTP(S) transport (system/direct/custom).
-	prefs := config.LoadAppPreferences("")
-	client.SetHTTPClient(config.NewHTTPClient(prefs))
-	return unlockWithStore(cfg, newS3StoreFrom(client, cfg.Prefix))
+	return unlockWithStore(cfg, store)
 }
 
 func unlockWithStore(cfg config.Config, store objectStore) (*Session, error) {
