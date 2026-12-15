@@ -90,7 +90,13 @@
     CryptoMakoFuseAdapter *_adapter;
 }
 
-- (instancetype)initWithVaultFS:(id<CryptoMakoVaultFS>)vaultFS {
++ (BOOL)isAvailable {
+    // macFUSE is weak-linked: without the framework the class reference resolves to nil.
+    return [GMUserFileSystem class] != nil;
+}
+
+- (nullable instancetype)initWithVaultFS:(id<CryptoMakoVaultFS>)vaultFS {
+    if (![CryptoMakoFuseHost isAvailable]) return nil;
     self = [super init];
     if (self) {
         _adapter = [[CryptoMakoFuseAdapter alloc] init];
@@ -108,9 +114,18 @@
     [_fs unmount];
 }
 
-+ (NSNotificationName)didMountNotification { return kGMUserFileSystemDidMount; }
-+ (NSNotificationName)mountFailedNotification { return kGMUserFileSystemMountFailed; }
-+ (NSNotificationName)didUnmountNotification { return kGMUserFileSystemDidUnmount; }
-+ (NSString *)errorUserInfoKey { return kGMUserFileSystemErrorKey; }
+// Weak-linked constants are NULL when macFUSE is missing: never dereference them then.
++ (NSNotificationName)didMountNotification {
+    return &kGMUserFileSystemDidMount != NULL ? kGMUserFileSystemDidMount : @"kGMUserFileSystemDidMount";
+}
++ (NSNotificationName)mountFailedNotification {
+    return &kGMUserFileSystemMountFailed != NULL ? kGMUserFileSystemMountFailed : @"kGMUserFileSystemMountFailed";
+}
++ (NSNotificationName)didUnmountNotification {
+    return &kGMUserFileSystemDidUnmount != NULL ? kGMUserFileSystemDidUnmount : @"kGMUserFileSystemDidUnmount";
+}
++ (NSString *)errorUserInfoKey {
+    return &kGMUserFileSystemErrorKey != NULL ? kGMUserFileSystemErrorKey : @"error";
+}
 
 @end

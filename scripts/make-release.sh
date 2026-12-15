@@ -14,7 +14,7 @@
 #      unset and keep AuthKey_*.p8 under ~/.appstoreconnect/private_keys/ with
 #      APP_STORE_CONNECT_ISSUER_ID (or release/notary.env) set.
 #      Keychain profile CryptoMakoNotary is a last resort (often stale).
-#   3. macFUSE.framework present at /Library/Frameworks (linked, not embedded).
+#   3. macFUSE.framework present at /Library/Frameworks (weak-linked, not embedded; optional at runtime).
 #   4. Xcode-managed Mac Team Direct profiles for
 #      net.gschimmel.cryptomako and net.gschimmel.cryptomako.FileProvider
 #      (created automatically when the app IDs exist on the team).
@@ -151,6 +151,9 @@ APP_SRC="$EXPORT_DIR/CryptoMako.app"
 
 echo "==> Staging app → $STAGE/CryptoMako.app"
 ditto "$APP_SRC" "$STAGE/CryptoMako.app"
+
+echo "==> Checking macFUSE is weak-linked (app must launch without macFUSE)"
+"$ROOT/scripts/check-macfuse-weak-link.sh" "$STAGE/CryptoMako.app"
 
 echo "==> Verifying signature"
 codesign --verify --deep --strict --verbose=2 "$STAGE/CryptoMako.app"

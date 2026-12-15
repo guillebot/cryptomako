@@ -9,9 +9,11 @@ final class FuseMountController: ObservableObject {
         URL(fileURLWithPath: "/Volumes/CryptoMakoSync", isDirectory: true)
     }
 
+    /// macFUSE is weak-linked and optional: true only when the framework actually loaded
+    /// and the file system bundle is installed. File Provider never depends on it.
     static var macFUSEInstalled: Bool {
-        FileManager.default.fileExists(atPath: "/Library/Filesystems/macfuse.fs")
-            || FileManager.default.fileExists(atPath: "/Library/Frameworks/macFUSE.framework")
+        CryptoMakoFuseHost.isAvailable()
+            && FileManager.default.fileExists(atPath: "/Library/Filesystems/macfuse.fs")
     }
 
     @Published private(set) var isMounted: Bool = false
@@ -23,7 +25,7 @@ final class FuseMountController: ObservableObject {
 
     var statusSummary: String {
         var parts: [String] = []
-        parts.append(Self.macFUSEInstalled ? "macFUSE installed" : "macFUSE missing")
+        parts.append(Self.macFUSEInstalled ? "macFUSE installed" : "macFUSE missing or not allowed yet")
         parts.append(RcloneDriver.isAvailable ? RcloneDriver.versionLine : "rclone missing (brew install rclone)")
         parts.append(isMounted ? "mounted at \(Self.preferredMountURL.path)" : "not mounted")
         if let lastError { parts.append(lastError) }
@@ -32,7 +34,7 @@ final class FuseMountController: ObservableObject {
 
     func mount(session: VaultSession) {
         guard Self.macFUSEInstalled else {
-            lastError = "Install macFUSE from https://macfuse.github.io"
+            lastError = "macFUSE is not installed or not allowed yet (brew install --cask macfuse, then allow it in System Settings > Privacy & Security)"
             return
         }
         if isMounted { return }
@@ -41,7 +43,10 @@ final class FuseMountController: ObservableObject {
 
         let bridge = VaultFuseBridge(session: session)
         let del = VaultFuseDelegate(bridge: bridge)
-        let host = CryptoMakoFuseHost(vaultFS: del)
+        guard let host = CryptoMakoFuseHost(vaultFS: del) else {
+            lastError = "macFUSE could not be loaded"
+            return
+        }
         self.fuseDelegate = del
         self.host = host
 
