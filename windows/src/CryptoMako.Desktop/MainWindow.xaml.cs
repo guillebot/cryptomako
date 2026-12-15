@@ -18,7 +18,6 @@ public sealed partial class MainWindow : Window
     private readonly AppWindow _appWindow;
     private bool _forceClose;
     private bool _syncingUi;
-    private bool _progressUiQueued;
     private bool _fullUiQueued;
 
     public MainWindow(MainViewModel vm)
@@ -67,6 +66,38 @@ public sealed partial class MainWindow : Window
         UpdateFieldWarnings();
         _vm.PropertyChanged += OnVmPropertyChanged;
         RefreshStatusStrip();
+
+        // Backup progress and log lines arrive from worker threads. Instead of touching the UI
+        // for every line/tick (which hogged the UI thread and made tab switching crawl), mark
+        // them dirty and apply the latest state ~5 times a second.
+        _backupUiTimer = DispatcherQueue.CreateTimer();
+        _backupUiTimer.Interval = TimeSpan.FromMilliseconds(200);
+        _backupUiTimer.IsRepeating = true;
+        _backupUiTimer.Tick += (_, _) => FlushBackupUi();
+        _backupUiTimer.Start();
+    }
+
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _backupUiTimer;
+    private int _logDirty;
+    private int _progressDirty;
+    private long _shownLogVersion = -1;
+
+    private void FlushBackupUi()
+    {
+        if (Interlocked.Exchange(ref _progressDirty, 0) == 1)
+        {
+            RefreshBackupProgressUi();
+            RefreshCommandEnablement();
+        }
+        if (Interlocked.Exchange(ref _logDirty, 0) == 1)
+        {
+            var v = _vm.LogVersion;
+            if (v != _shownLogVersion)
+            {
+                _shownLogVersion = v;
+                LogBox.Text = _vm.Log;
+            }
+        }
     }
 
     internal void RefreshStatusStrip()
@@ -144,6 +175,8 @@ public sealed partial class MainWindow : Window
         AddBackupSourceButton.IsEnabled = !syncRunning;
 
         ExplorerPathLink.IsEnabled = explorer;
+        ListRootButton.IsEnabled = unlocked;
+        ListRecursiveButton.IsEnabled = unlocked;
         RefreshTransferModeUi();
     }
 
@@ -369,20 +402,17 @@ public sealed partial class MainWindow : Window
 
     private void OnVmPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        // Backup Sync Counting posts ~10 PropertyChanged events per progress tick.
-        // Enqueuing a full RefreshStatusStrip (rebuilds sources list + LogBox) for each
-        // one freezes WinUI (Responding=false) while CollectJobs walks a home folder.
+        // Backup Sync posts progress and one log line per file. Never enqueue UI work per
+        // event: just flag it; the 200 ms timer applies the newest state (about 5 updates/s).
         var name = e.PropertyName ?? "";
         if (IsBackupProgressProperty(name))
         {
-            if (_progressUiQueued) return;
-            _progressUiQueued = true;
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                _progressUiQueued = false;
-                RefreshBackupProgressUi();
-                RefreshCommandEnablement();
-            });
+            Interlocked.Exchange(ref _progressDirty, 1);
+            return;
+        }
+        if (name == nameof(MainViewModel.Log))
+        {
+            Interlocked.Exchange(ref _logDirty, 1);
             return;
         }
 
@@ -525,6 +555,32 @@ public sealed partial class MainWindow : Window
     {
         try { await _vm.LockAsync(); }
         catch (Exception ex) { VmLog(ex); }
+    }
+
+    private void OnListRoot(object sender, RoutedEventArgs e) => _ = ListSelectedVaultAsync(recursive: false);
+
+    private void OnListRecursive(object sender, RoutedEventArgs e) => _ = ListSelectedVaultAsync(recursive: true);
+
+    private async Task ListSelectedVaultAsync(bool recursive)
+    {
+        ListRootButton.IsEnabled = false;
+        ListRecursiveButton.IsEnabled = false;
+        try
+        {
+            var (text, summary) = await _vm.ListSelectedVaultAsync(recursive);
+            ListingBox.Text = text;
+            ListingBox.Visibility = Visibility.Visible;
+            ListingCountText.Text = summary;
+        }
+        catch (Exception ex)
+        {
+            ListingCountText.Text = "List failed: " + ex.Message;
+            _vm.LogLine("List failed: " + ex.Message);
+        }
+        finally
+        {
+            RefreshCommandEnablement();
+        }
     }
 
     private async void OnProbe(object sender, RoutedEventArgs e)
