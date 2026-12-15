@@ -260,8 +260,7 @@ func TestLiveMountS3UploadFailureIsReportedAndKept(t *testing.T) {
 
 // --- Known bugs from the Phase 1 review (skipped unless CRYPTOMAKO_KNOWN_BUGS=1) ---
 
-func TestKnownBugAppendOverwritesStart(t *testing.T) {
-	knownBug(t, "L1", "O_APPEND is ignored, so '>>' overwrites the start of the file (fs.go:331, :389)")
+func TestRegressionAppendOverwritesStart(t *testing.T) {
 	s := localVault(t)
 	mp, _ := mountSession(t, s, true)
 	p := filepath.Join(mp, "app.txt")
@@ -281,8 +280,7 @@ func TestKnownBugAppendOverwritesStart(t *testing.T) {
 	}
 }
 
-func TestKnownBugRenameOverExistingFails(t *testing.T) {
-	knownBug(t, "L2", "rename onto an existing file returns EIO, so editor saves fail (writes.go:610)")
+func TestRegressionRenameOverExistingFails(t *testing.T) {
 	s := localVault(t)
 	mp, _ := mountSession(t, s, true)
 	_ = os.WriteFile(filepath.Join(mp, "doc.txt"), []byte("old"), 0o644)
@@ -295,8 +293,7 @@ func TestKnownBugRenameOverExistingFails(t *testing.T) {
 	}
 }
 
-func TestKnownBugStalePathAfterRename(t *testing.T) {
-	knownBug(t, "L3", "nodes keep their old path after rename; writes through an open handle go to the old name (fs.go:250)")
+func TestRegressionStalePathAfterRename(t *testing.T) {
 	s := localVault(t)
 	mp, _ := mountSession(t, s, true)
 	a, b := filepath.Join(mp, "a.txt"), filepath.Join(mp, "b.txt")
@@ -318,8 +315,7 @@ func TestKnownBugStalePathAfterRename(t *testing.T) {
 	}
 }
 
-func TestKnownBugTruncateUploadsEmptyFileFirst(t *testing.T) {
-	knownBug(t, "L6", "O_TRUNC uploads an empty object at open; if the next upload fails the remote file is left empty (fs.go:343)")
+func TestRegressionTruncateUploadsEmptyFileFirst(t *testing.T) {
 	s, _ := s3Vault(t)
 	mp, _ := mountSession(t, s, true)
 	p := filepath.Join(mp, "report.txt")
@@ -344,8 +340,7 @@ func TestKnownBugTruncateUploadsEmptyFileFirst(t *testing.T) {
 	}
 }
 
-func TestKnownBugStatDownloadsWholeFile(t *testing.T) {
-	knownBug(t, "L4", "Getattr downloads and decrypts the whole file to report its size (fs.go:313)")
+func TestRegressionStatDownloadsWholeFile(t *testing.T) {
 	s, _ := s3Vault(t)
 	if err := s.PutFile("/big.bin", bytes.Repeat([]byte{7}, 256<<10)); err != nil {
 		t.Fatal(err)
@@ -365,8 +360,7 @@ func TestKnownBugStatDownloadsWholeFile(t *testing.T) {
 	}
 }
 
-func TestKnownBugOwnerAndMtime(t *testing.T) {
-	knownBug(t, "L9", "files report uid 0 and a 1970 mtime because Getattr only sets mode and size (fs.go:313)")
+func TestRegressionOwnerAndMtime(t *testing.T) {
 	s := localVault(t)
 	mp, _ := mountSession(t, s, false)
 	st, err := os.Stat(filepath.Join(mp, "hello.txt"))
@@ -382,8 +376,7 @@ func TestKnownBugOwnerAndMtime(t *testing.T) {
 	}
 }
 
-func TestKnownBugRmdirIsRecursive(t *testing.T) {
-	knownBug(t, "L11", "rmdir on a non-empty folder deletes everything in it instead of failing with ENOTEMPTY (fs.go:238 calls DeletePath recursively)")
+func TestRegressionRmdirIsRecursive(t *testing.T) {
 	s := localVault(t)
 	mp, _ := mountSession(t, s, true)
 	_ = os.MkdirAll(filepath.Join(mp, "keep"), 0o755)

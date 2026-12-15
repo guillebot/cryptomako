@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Server is a fake S3 endpoint holding one bucket in memory.
@@ -20,12 +21,16 @@ type Server struct {
 	*httptest.Server
 	Bucket string
 
-	mu       sync.Mutex
-	objects  map[string][]byte
-	PageSize int // ListObjectsV2 page size (default 1000)
-	fail     func(r *http.Request) (int, string)
-	requests map[string]int
-	lastAuth string
+	mu      sync.Mutex
+	objects map[string][]byte
+	mtimes  map[string]time.Time
+	// NoConditional makes PUT ignore If-Match / If-None-Match (providers
+	// without conditional writes).
+	NoConditional bool
+	PageSize      int // ListObjectsV2 page size (default 1000)
+	fail          func(r *http.Request) (int, string)
+	requests      map[string]int
+	lastAuth      string
 }
 
 // SetFail installs a hook that may answer a request instead of the fake
@@ -52,7 +57,7 @@ func (s *Server) LastAuth() string {
 
 // New starts a TLS server for bucket. Close it with Server.Close.
 func New(bucket string) *Server {
-	s := &Server{Bucket: bucket, objects: map[string][]byte{}, requests: map[string]int{}}
+	s := &Server{Bucket: bucket, objects: map[string][]byte{}, mtimes: map[string]time.Time{}, requests: map[string]int{}}
 	s.Server = httptest.NewTLSServer(http.HandlerFunc(s.handle))
 	return s
 }
@@ -81,6 +86,7 @@ func (s *Server) Object(key string) ([]byte, bool) {
 func (s *Server) SetObject(key string, data []byte) {
 	s.mu.Lock()
 	s.objects[key] = append([]byte(nil), data...)
+	s.mtimes[key] = time.Now().UTC()
 	s.mu.Unlock()
 }
 
@@ -138,6 +144,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("ETag", etag(b))
 		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		w.Header().Set("Last-Modified", s.mtimes[key].Format(http.TimeFormat))
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodGet {
 			_, _ = w.Write(b)
@@ -152,11 +159,24 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "InvalidRequest", "missing x-amz-content-sha256")
 			return
 		}
+		if !s.NoConditional {
+			cur, exists := s.objects[key]
+			if inm := r.Header.Get("If-None-Match"); inm == "*" && exists {
+				writeErr(w, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
+				return
+			}
+			if im := r.Header.Get("If-Match"); im != "" && (!exists || strings.Trim(im, "\"") != strings.Trim(etag(cur), "\"")) {
+				writeErr(w, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
+				return
+			}
+		}
 		s.objects[key] = b
+		s.mtimes[key] = time.Now().UTC()
 		w.Header().Set("ETag", etag(b))
 		w.WriteHeader(http.StatusOK)
 	case http.MethodDelete:
 		delete(s.objects, key)
+		delete(s.mtimes, key)
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "MethodNotAllowed", r.Method)
@@ -168,9 +188,10 @@ type listResult struct {
 	IsTruncated           bool     `xml:"IsTruncated"`
 	NextContinuationToken string   `xml:"NextContinuationToken,omitempty"`
 	Contents              []struct {
-		Key  string `xml:"Key"`
-		Size int64  `xml:"Size"`
-		ETag string `xml:"ETag"`
+		Key          string `xml:"Key"`
+		LastModified string `xml:"LastModified"`
+		Size         int64  `xml:"Size"`
+		ETag         string `xml:"ETag"`
 	} `xml:"Contents"`
 	CommonPrefixes []struct {
 		Prefix string `xml:"Prefix"`
@@ -193,6 +214,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 		key, prefix string
 		size        int64
 		etag        string
+		mtime       time.Time
 	}
 	seen := map[string]bool{}
 	var entries []entry
@@ -216,7 +238,7 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		entries = append(entries, entry{key: k, size: int64(len(s.objects[k])), etag: etag(s.objects[k])})
+		entries = append(entries, entry{key: k, size: int64(len(s.objects[k])), etag: etag(s.objects[k]), mtime: s.mtimes[k]})
 	}
 	s.mu.Unlock()
 	var res listResult
@@ -238,10 +260,11 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		res.Contents = append(res.Contents, struct {
-			Key  string `xml:"Key"`
-			Size int64  `xml:"Size"`
-			ETag string `xml:"ETag"`
-		}{e.key, e.size, e.etag})
+			Key          string `xml:"Key"`
+			LastModified string `xml:"LastModified"`
+			Size         int64  `xml:"Size"`
+			ETag         string `xml:"ETag"`
+		}{e.key, e.mtime.Format(time.RFC3339Nano), e.size, e.etag})
 	}
 	w.Header().Set("Content-Type", "application/xml")
 	_ = xml.NewEncoder(w).Encode(res)

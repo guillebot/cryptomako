@@ -120,16 +120,28 @@ final class MultiVaultTests: XCTestCase {
         try assertLegacyFilesUnchanged(before)
     }
 
-    func testTruncatedStoreIsSetAsideAndVaultOneRestored() throws {
+    func testUnreadableStoreIsReportedAndLeftAlone() throws {
         let before = try writeLegacyFiles()
-        try Data(#"{"version":1,"profiles":[{"id":"#.utf8).write(to: storeURL)
-        let (store, outcome) = try VaultProfilesStore.loadOrMigrate(storeURL: storeURL, legacySettings: { self.legacySettings() }, newID: { "v1" })
-        XCTAssertEqual(outcome, .recoveredFromUnreadableStore)
-        XCTAssertEqual(store.profiles.first?.usesLegacyStorage, true)
+        let broken = Data(#"{"version":1,"profiles":[{"id":"#.utf8)
+        try broken.write(to: storeURL)
+        XCTAssertThrowsError(try VaultProfilesStore.loadOrMigrate(storeURL: storeURL, legacySettings: { self.legacySettings() }, newID: { "v1" })) { error in
+            let e = error as? VaultProfilesStore.UnreadableError
+            XCTAssertNotNil(e)
+            XCTAssertTrue(e?.errorDescription?.contains("Can't read the vault list") == true)
+            XCTAssertTrue(e?.errorDescription?.contains("not valid JSON") == true, e?.errorDescription ?? "")
+        }
+        XCTAssertEqual(try Data(contentsOf: storeURL), broken, "unreadable file never rewritten")
         let aside = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix("vaults.json.unreadable-") }
-        XCTAssertEqual(aside.count, 1, "unreadable file kept for inspection, not overwritten")
-        XCTAssertNotNil(VaultProfilesStore.load(from: storeURL))
+        XCTAssertEqual(aside, [], "never moved aside")
         try assertLegacyFilesUnchanged(before)
+    }
+
+    func testWrongValueNamesTheField() throws {
+        try Data(#"{"version":1,"profiles":[{"id":"a","name":"A","settings":{"bucket":5}}]}"#.utf8).write(to: storeURL)
+        XCTAssertThrowsError(try VaultProfilesStore.read(from: storeURL)) { error in
+            let text = (error as? LocalizedError)?.errorDescription ?? ""
+            XCTAssertTrue(text.contains("bucket"), text)
+        }
     }
 
     func testFreshInstallHasNoVaults() throws {

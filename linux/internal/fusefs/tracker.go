@@ -118,7 +118,9 @@ func (t *Tracker) Unsynced() map[string][]byte {
 	for _, of := range t.dirtyList() {
 		of.mu.Lock()
 		if of.dirty && of.node != nil {
-			out[of.node.clearPath] = append([]byte(nil), of.data...)
+			if p, ok := of.node.path(); ok {
+				out[p] = append([]byte(nil), of.data...)
+			}
 		}
 		of.mu.Unlock()
 	}

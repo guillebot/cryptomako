@@ -4,21 +4,23 @@ import (
 	"encoding/xml"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // listBucketResult is the ListObjectsV2 XML shape (subset).
 type listBucketResult struct {
-	XMLName               xml.Name         `xml:"ListBucketResult"`
-	IsTruncated           bool             `xml:"IsTruncated"`
-	NextContinuationToken string           `xml:"NextContinuationToken"`
-	Contents              []listContents   `xml:"Contents"`
-	CommonPrefixes        []commonPrefix   `xml:"CommonPrefixes"`
+	XMLName               xml.Name       `xml:"ListBucketResult"`
+	IsTruncated           bool           `xml:"IsTruncated"`
+	NextContinuationToken string         `xml:"NextContinuationToken"`
+	Contents              []listContents `xml:"Contents"`
+	CommonPrefixes        []commonPrefix `xml:"CommonPrefixes"`
 }
 
 type listContents struct {
-	Key  string `xml:"Key"`
-	Size int64  `xml:"Size"`
-	ETag string `xml:"ETag"`
+	LastModified time.Time `xml:"LastModified"`
+	Key          string    `xml:"Key"`
+	Size         int64     `xml:"Size"`
+	ETag         string    `xml:"ETag"`
 }
 
 type commonPrefix struct {
@@ -37,7 +39,7 @@ func ParseListObjectsV2(data []byte) (ListResult, error) {
 	}
 	for _, c := range raw.Contents {
 		etag := strings.Trim(c.ETag, "\"")
-		out.Objects = append(out.Objects, Object{Key: c.Key, Size: c.Size, ETag: etag})
+		out.Objects = append(out.Objects, Object{Key: c.Key, Size: c.Size, ETag: etag, LastModified: c.LastModified})
 	}
 	for _, p := range raw.CommonPrefixes {
 		if p.Prefix != "" {

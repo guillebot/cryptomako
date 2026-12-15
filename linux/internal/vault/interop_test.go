@@ -13,7 +13,7 @@ import (
 
 // Vaults written by the other platforms (fixtures/interop) must open here.
 func TestInteropFixtureVaultsOpen(t *testing.T) {
-	for _, platform := range []string{"linux", "macos"} {
+	for _, platform := range []string{"linux", "macos", "ios-vault", "unpadded-names"} {
 		t.Run(platform, func(t *testing.T) {
 			dir := filepath.Join("..", "..", "..", "fixtures", "interop", platform)
 			pass, err := os.ReadFile(filepath.Join(dir, "PASSWORD.txt"))

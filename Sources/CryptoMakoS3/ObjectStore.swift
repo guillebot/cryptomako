@@ -42,11 +42,14 @@ public struct ListedObject: Sendable {
     public var key: String
     public var size: Int64
     public var eTag: String?
+    /// Last-Modified from the listing (nil when the store does not report it).
+    public var lastModified: Date?
 
-    public init(key: String, size: Int64, eTag: String? = nil) {
+    public init(key: String, size: Int64, eTag: String? = nil, lastModified: Date? = nil) {
         self.key = key
         self.size = size
         self.eTag = eTag
+        self.lastModified = lastModified
     }
 }
 

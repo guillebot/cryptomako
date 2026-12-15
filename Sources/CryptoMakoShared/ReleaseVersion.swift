@@ -45,13 +45,37 @@ public enum ReleaseVersion {
         return .orderedSame
     }
 
-    /// Decides from a GitHub "latest release" JSON object whether to offer an update.
+    /// True when the release carries a Mac build (a .dmg asset). A release JSON without an
+    /// "assets" key (older callers, tests) is treated as having one.
+    public static func hasMacAsset(_ json: [String: Any]) -> Bool {
+        guard let assets = json["assets"] else { return true }
+        guard let list = assets as? [[String: Any]] else { return false }
+        return list.contains { (($0["name"] as? String) ?? "").lowercased().hasSuffix(".dmg") }
+    }
+
+    /// Decides from GitHub's releases list (/releases): the newest published, non-prerelease
+    /// release that has a Mac dmg. Linux/Windows-only releases are never offered on the Mac.
+    public static func evaluate(releases: [[String: Any]], currentMarketing: String) -> Evaluation {
+        let candidates = releases.filter { r in
+            (r["draft"] as? Bool) != true && (r["prerelease"] as? Bool) != true
+                && !((r["tag_name"] as? String) ?? "").isEmpty && hasMacAsset(r)
+        }
+        let newest = candidates.max { a, b in
+            compare(normalizeTag(a["tag_name"] as? String ?? ""), normalizeTag(b["tag_name"] as? String ?? "")) == .orderedAscending
+        }
+        guard let newest else { return .noRelease }
+        return evaluate(release: newest, currentMarketing: currentMarketing)
+    }
+
+    /// Decides from one GitHub release JSON object whether to offer an update.
     public static func evaluate(release json: [String: Any], currentMarketing: String) -> Evaluation {
         // GitHub returns a message object for some error shapes even with 200 rarely;
         // empty tag means no usable release.
         guard let tag = json["tag_name"] as? String, !tag.isEmpty else {
             return .noRelease
         }
+        // M5: a release without a Mac build is not an update for this Mac.
+        guard hasMacAsset(json) else { return .noRelease }
         let latest = normalizeTag(tag)
         let current = normalizeTag(currentMarketing)
         let htmlURL = (json["html_url"] as? String).flatMap(URL.init(string:))

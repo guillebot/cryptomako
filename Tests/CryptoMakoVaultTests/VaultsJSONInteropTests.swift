@@ -114,15 +114,17 @@ final class VaultsJSONInteropTests: XCTestCase {
         XCTAssertNil(VaultProfilesStore.load(from: tmp.appendingPathComponent("missing.json")))
     }
 
-    // MARK: Known bugs (review M6)
+    // MARK: Regressions (review M6)
 
-    func testKnownBugMissingUsesLegacyStorageAndAddedAt() throws {
-        try knownBug("M6", "VaultProfile requires usesLegacyStorage and addedAt, so a minimal vaults.json doesn't load")
-        XCTAssertNotNil(try load(try sample("minimal.json")))
+    func testRegressionMissingUsesLegacyStorageAndAddedAt() throws {
+        let store = try XCTUnwrap(try load(try sample("minimal.json")))
+        let p = try XCTUnwrap(store.profiles.first)
+        XCTAssertFalse(p.usesLegacyStorage)
+        XCTAssertEqual(p.settings.region, "us-east-1")
+        XCTAssertEqual(p.settings.storageMode, .s3)
     }
 
-    func testKnownBugUnknownKeysDroppedOnSave() throws {
-        try knownBug("M6", "keys macOS doesn't know (Windows pathStyle) are dropped when it saves vaults.json")
+    func testRegressionUnknownKeysKeptOnSave() throws {
         let data = try edited("macos.json") { p in
             var s = p["settings"] as! [String: Any]
             s["pathStyle"] = true
@@ -132,5 +134,22 @@ final class VaultsJSONInteropTests: XCTestCase {
         let url = tmp.appendingPathComponent("resaved.json")
         try store.save(to: url)
         XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("pathStyle"))
+    }
+
+    func testUnknownKeysAtEveryLevelSurviveRoundTrip() throws {
+        let data = try edited("macos.json") { p in
+            p["windowsOnly"] = ["a": [1, 2.5, "x", nil, true]] as [String: Any]
+        }
+        var obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        obj["futureTopLevel"] = 7
+        let store = try XCTUnwrap(try load(try JSONSerialization.data(withJSONObject: obj)))
+        let url = tmp.appendingPathComponent("levels.json")
+        try store.save(to: url)
+        let back = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertEqual(back["futureTopLevel"] as? Int, 7)
+        let p = try XCTUnwrap((back["profiles"] as? [[String: Any]])?.first)
+        let w = try XCTUnwrap(p["windowsOnly"] as? [String: Any])
+        XCTAssertEqual((w["a"] as? [Any])?.count, 5)
+        XCTAssertEqual(VaultProfilesStore.load(from: url), store)
     }
 }

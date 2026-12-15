@@ -230,6 +230,17 @@ func (c *Config) ClearSecrets() {
 	c.SecretKey = ""
 }
 
+// ValidateEndpoint accepts only https:// S3 endpoints without credentials in the URL.
+func ValidateEndpoint(endpoint string) error {
+	if strings.TrimSpace(endpoint) == "" {
+		return fmt.Errorf("missing --endpoint")
+	}
+	if !strings.HasPrefix(strings.ToLower(endpoint), "https://") {
+		return fmt.Errorf("the endpoint must start with https:// (got %q); CryptoMako never sends vault data over plain http", endpoint)
+	}
+	return rejectEndpointUserinfo(endpoint)
+}
+
 func rejectEndpointUserinfo(endpoint string) error {
 	// Avoid secrets in URL userinfo (https://key:secret@host) landing in JSON/argv.
 	// Parse after scheme check; url.Parse accepts https.
