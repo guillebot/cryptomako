@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Manual runs also start the opt-in MinIO integration job.
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -22,8 +24,11 @@ jobs:
       - name: Build release
         run: swift build -c release
 
-      - name: Test
-        run: swift test --parallel
+      - name: Test (with coverage)
+        run: swift test --parallel --enable-code-coverage
+
+      - name: Coverage report
+        run: python3 scripts/swift-coverage.py "$(swift test --show-codecov-path)" | tee swift-coverage.txt
 
   linux-go:
     runs-on: ubuntu-latest
@@ -36,9 +41,31 @@ jobs:
           go-version: "1.27.5"
           cache-dependency-path: linux/go.sum
 
-      - name: Test
+      # The FUSE tests in internal/fusefs and cmd mount for real; without fuse3
+      # they skip and coverage falls below the gate.
+      - name: Install fuse3
+        run: sudo apt-get update && sudo apt-get install -y fuse3
+
+      - name: Test (race + coverage)
         working-directory: linux
-        run: go test ./...
+        run: go test -race -covermode=atomic -coverprofile=cover.out ./...
+
+      - name: Coverage gate (60%)
+        working-directory: linux
+        run: |
+          # s3test is the fake S3 server used by tests, not product code.
+          grep -v '/s3test/' cover.out > cover.gate.out
+          go tool cover -func=cover.gate.out | tail -1
+          total="$(go tool cover -func=cover.gate.out | awk '/^total:/ {sub("%", "", $3); print $3}')"
+          awk -v t="$total" 'BEGIN { if (t + 0 < 60.0) { print "coverage " t "% is below the 60% gate"; exit 1 } }'
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-go-coverage
+          path: linux/cover.out
+          if-no-files-found: ignore
 
       - name: Build
         working-directory: linux
@@ -70,6 +97,32 @@ jobs:
           CRYPTOMAKO_FUSE_RW: "1"
         run: ./scripts/fuse-smoke.sh
 
+  # Opt-in: runs on manual dispatch or on PRs labeled "integration".
+  # Local MinIO over TLS on 127.0.0.1 only; never a real bucket.
+  linux-minio-integration:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'integration')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: linux/go.sum
+
+      - name: Install fuse3
+        run: sudo apt-get update && sudo apt-get install -y fuse3
+
+      # MinIO no longer publishes community binaries, so build a pinned release.
+      - name: Build MinIO
+        run: go install github.com/minio/minio@RELEASE.2025-04-22T22-12-26Z
+
+      - name: MinIO integration (TLS)
+        working-directory: linux
+        env:
+          CRYPTOMAKO_IT: "1"
+        run: MINIO_BIN="$(go env GOPATH)/bin/minio" ./scripts/minio-integration.sh
 
   linux-deb:
     runs-on: ubuntu-latest

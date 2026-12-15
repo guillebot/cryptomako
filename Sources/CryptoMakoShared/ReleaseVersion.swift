@@ -1,0 +1,63 @@
+import Foundation
+
+/// Pure release-tag logic behind the app's "Check for Updates" (UpdateChecker).
+/// Lives in CryptoMakoShared so SwiftPM tests can cover it; UpdateChecker delegates here.
+public enum ReleaseVersion {
+    public enum Evaluation: Equatable, Sendable {
+        /// The release JSON has no usable tag_name.
+        case noRelease
+        case updateAvailable(latest: String, htmlURL: URL?)
+        case upToDate(latest: String)
+    }
+
+    /// "v1.2.3" -> "1.2.3"; drops a "-dev" suffix (swift run builds).
+    public static func normalizeTag(_ tag: String) -> String {
+        var t = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.lowercased().hasPrefix("v") {
+            t = String(t.dropFirst())
+        }
+        // Drop swift-run suffix for comparison.
+        if let range = t.range(of: "-dev") {
+            t = String(t[..<range.lowerBound])
+        }
+        return t
+    }
+
+    /// Numeric-ish semver compare: `1.2.3` vs `1.10.0`. Non-numeric segments compare as strings.
+    public static func compare(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        let left = lhs.split(separator: ".").map(String.init)
+        let right = rhs.split(separator: ".").map(String.init)
+        let count = max(left.count, right.count)
+        for i in 0..<count {
+            let a = i < left.count ? left[i] : "0"
+            let b = i < right.count ? right[i] : "0"
+            if let ai = Int(a), let bi = Int(b) {
+                if ai != bi {
+                    return ai < bi ? .orderedAscending : .orderedDescending
+                }
+            } else {
+                let c = a.compare(b, options: .numeric)
+                if c != .orderedSame {
+                    return c
+                }
+            }
+        }
+        return .orderedSame
+    }
+
+    /// Decides from a GitHub "latest release" JSON object whether to offer an update.
+    public static func evaluate(release json: [String: Any], currentMarketing: String) -> Evaluation {
+        // GitHub returns a message object for some error shapes even with 200 rarely;
+        // empty tag means no usable release.
+        guard let tag = json["tag_name"] as? String, !tag.isEmpty else {
+            return .noRelease
+        }
+        let latest = normalizeTag(tag)
+        let current = normalizeTag(currentMarketing)
+        let htmlURL = (json["html_url"] as? String).flatMap(URL.init(string:))
+        if compare(latest, current) == .orderedDescending {
+            return .updateAvailable(latest: latest, htmlURL: htmlURL)
+        }
+        return .upToDate(latest: latest)
+    }
+}
