@@ -140,6 +140,7 @@ public static class S3ErrorExplainer
     {
         for (var e = error; e is not null; e = e.InnerException!)
         {
+            if (e is S3WebPageException) return S3ResponseCheck.WebPageMessage;
             if (e is S3HttpException http) return Explain(http.Detail, bucket);
             if (e.InnerException is null) break;
         }

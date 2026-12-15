@@ -86,7 +86,9 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
         using var req = BuildSignedRequest(HttpMethod.Get, key, query: null);
         using var resp = await _http.SendAsync(req, ct);
         await EnsureSuccessAsync(resp, key, "GET", ct);
-        return await resp.Content.ReadAsByteArrayAsync(ct);
+        var data = await resp.Content.ReadAsByteArrayAsync(ct);
+        ThrowIfWebPage(resp, data);
+        return data;
     }
 
     public async Task GetObjectAsync(string key, string destinationPath, CancellationToken ct = default)
@@ -105,6 +107,7 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
         if (resp.StatusCode == HttpStatusCode.NotFound)
             throw new ObjectNotFoundException(key);
         await EnsureSuccessAsync(resp, key, "HEAD", ct);
+        ThrowIfWebPage(resp, ReadOnlySpan<byte>.Empty);
         var len = resp.Content.Headers.ContentLength ?? 0;
         var eTag = resp.Headers.ETag?.Tag?.Trim('"')
             ?? (resp.Headers.TryGetValues("ETag", out var vals) ? vals.FirstOrDefault()?.Trim('"') : null);
@@ -132,6 +135,7 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
             using var resp = await _http.SendAsync(req, ct);
             await EnsureSuccessAsync(resp, prefix, "GET", ct);
             var body = await resp.Content.ReadAsByteArrayAsync(ct);
+            ThrowIfWebPage(resp, body);
             var parsed = ListObjectsParser.Parse(body);
             objects.AddRange(parsed.Listing.Objects);
             common.AddRange(parsed.Listing.CommonPrefixes);
@@ -220,10 +224,21 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
         return builder.Uri;
     }
 
+    /// <summary>A 2xx/3xx that is an HTML page (or a redirect) is not S3: say so instead of a parse error.</summary>
+    private static void ThrowIfWebPage(HttpResponseMessage resp, ReadOnlySpan<byte> body)
+    {
+        var status = (int)resp.StatusCode;
+        var contentType = resp.Content.Headers.ContentType?.MediaType;
+        if (S3ResponseCheck.IsWebPage(status, contentType, body))
+            throw new S3WebPageException(status);
+    }
+
     private static async Task EnsureSuccessAsync(HttpResponseMessage resp, string key, string method, CancellationToken ct)
     {
         if ((int)resp.StatusCode is >= 200 and <= 299)
             return;
+        if (S3ResponseCheck.IsRedirect((int)resp.StatusCode))
+            throw new S3WebPageException((int)resp.StatusCode);
 
         var detail = "";
         try { detail = await resp.Content.ReadAsStringAsync(ct); }
