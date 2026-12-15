@@ -32,6 +32,21 @@ public sealed class VaultProfile
 
     [JsonPropertyName("addedAt")]
     public DateTimeOffset AddedAt { get; set; } = DateTimeOffset.UtcNow;
+
+    /// <summary>
+    /// "Remove from this PC when locked" (same key as macOS 1.2.3 "Remove from Mac when locked",
+    /// off by default; older vaults.json reads as off). Lock removes this vault's Explorer location
+    /// and the downloaded cleartext copies instead of only disconnecting it.
+    /// </summary>
+    [JsonPropertyName("removeFromMacWhenLocked")]
+    public bool RemoveFromMacWhenLocked { get; set; }
+
+    /// <summary>Cloud Files account name: "default" for the migrated vault #1 (keeps its sync root), else the id.</summary>
+    [JsonIgnore]
+    public string SyncRootAccount => UsesLegacyStorage ? "default" : Id;
+
+    /// <summary>Per-vault state file name: legacy names for vault #1, "-&lt;id&gt;" suffix otherwise (macOS VaultStateFiles).</summary>
+    public string StateFileName(string baseName) => UsesLegacyStorage ? baseName + ".json" : $"{baseName}-{Id}.json";
 }
 
 /// <summary>vaults.json: the list of vaults and which one is mounted by default.</summary>

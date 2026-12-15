@@ -28,6 +28,26 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
     public string SyncRootPath { get; }
     public VaultSession? Session { get; private set; }
 
+    /// <summary>Explorer navigation-pane name for this vault ("CryptoMako" for vault #1).</summary>
+    public string DisplayName { get; set; } = "CryptoMako";
+
+    // Uploads (CLOSE write-backs) in flight, and files whose write-back failed and are still only
+    // on this PC. "Remove from this PC when locked" waits on / preserves these, never drops them.
+    private int _inFlightWriteBacks;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _dirtyFiles = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Write-backs in flight right now.</summary>
+    public int InFlightWriteBacks => Volatile.Read(ref _inFlightWriteBacks);
+
+    /// <summary>Local files whose upload failed and that still exist (absolute paths).</summary>
+    public IReadOnlyList<string> DirtyFiles => _dirtyFiles.Keys.Where(File.Exists).ToList();
+
+    /// <summary>Changes not yet in the vault: in-flight write-backs + failed ones still on disk.</summary>
+    public int PendingUploads => InFlightWriteBacks + DirtyFiles.Count;
+
+    /// <summary>Cache key scope so two vaults with the same cleartext path never share cached bytes.</summary>
+    private string CacheScope => SyncRootPath + "\0";
+
     private bool _registered;
     private bool _registeredViaWinRt;
     private bool _connected;
@@ -71,6 +91,7 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
 
         Directory.CreateDirectory(SyncRootPath);
         _accountName = accountName.Trim();
+        ShellSyncRoot.DisplayNames[ShellSyncRoot.BuildSyncRootId(_accountName)] = DisplayName;
 
         // WinRT StorageProviderSyncRootManager.Register also registers with CfAPI.
         // Do not CfRegisterSyncRoot after a successful WinRT register (double-register â†’ invalid).
@@ -81,6 +102,7 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
             _shellDetail = winRtDetail;
             _registered = true;
             _registeredViaWinRt = true;
+            ShellSyncRoot.Live[winRtId] = SyncRootPath;
             return;
         }
 
@@ -119,6 +141,7 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         _shellDetail = ShellSyncRoot.TryRegisterViaRegistry(SyncRootPath, stubId)
             ? "registry stub (CfRegister path)"
             : "registry stub failed";
+        ShellSyncRoot.Live[stubId] = SyncRootPath;
     }
 
     public void UnregisterSyncRoot(string? accountName = null)
@@ -130,6 +153,7 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         Disconnect();
 
         var account = _accountName ?? "default";
+        ShellSyncRoot.Live.TryRemove(ShellSyncRoot.BuildSyncRootId(account), out _);
         try
         {
             ShellSyncRoot.TryUnregister(account, out var detail);
@@ -575,6 +599,63 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         }
     }
 
+    private static string SessionScope(VaultSession session) =>
+        System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(session).ToString(System.Globalization.CultureInfo.InvariantCulture) + "\0";
+
+    /// <summary>Drops this vault's decrypted bytes and cleartext listings from the in-memory caches.</summary>
+    public void ClearCaches(VaultSession? session = null)
+    {
+        foreach (var key in _hydrateCache.Keys.Where(k => k.StartsWith(CacheScope, StringComparison.OrdinalIgnoreCase)).ToList())
+            if (_hydrateCache.TryRemove(key, out var old) && old.Clear is not null)
+            {
+                Interlocked.Add(ref _hydrateCacheBytes, -old.Clear.LongLength);
+                CryptographicOperations.ZeroMemory(old.Clear);
+            }
+        var s = session ?? Session;
+        if (s is not null)
+        {
+            var scope = SessionScope(s);
+            foreach (var key in _placeholderListCache.Keys.Where(k => k.StartsWith(scope, StringComparison.Ordinal)).ToList())
+                _placeholderListCache.TryRemove(key, out _);
+        }
+    }
+
+    /// <summary>Try the failed write-backs again (Lock with removal waits on these). Returns how many succeeded.</summary>
+    public int RetryDirtyUploads()
+    {
+        var session = Session;
+        if (session is null) return 0;
+        var ok = 0;
+        foreach (var fsPath in DirtyFiles)
+        {
+            var vaultPath = TryMapFsPathToVaultCleartext(SyncRootPath, fsPath);
+            if (vaultPath is null) continue;
+            byte[]? clear = null;
+            Interlocked.Increment(ref _inFlightWriteBacks);
+            try
+            {
+                clear = File.ReadAllBytes(fsPath);
+                if (TryWriteBackCleartext(session, vaultPath, clear))
+                {
+                    _dirtyFiles.TryRemove(fsPath, out _);
+                    InvalidateHydrateCache(this, vaultPath);
+                    TryMarkPlaceholderInSync(fsPath);
+                    ok++;
+                }
+            }
+            catch { /* stays dirty */ }
+            finally
+            {
+                if (clear is not null) CryptographicOperations.ZeroMemory(clear);
+                Interlocked.Decrement(ref _inFlightWriteBacks);
+            }
+        }
+        return ok;
+    }
+
+    /// <summary>Forget the failed-upload list (after its files were preserved elsewhere).</summary>
+    public void ForgetDirtyFiles() => _dirtyFiles.Clear();
+
     private static CloudFilesProvider? FromContext(in CF_CALLBACK_INFO info)
     {
         if (info.CallbackContext == IntPtr.Zero) return null;
@@ -609,7 +690,7 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
             // Cache decrypted cleartext: Explorer / PDF readers issue many FETCH_DATA ranges;
             // without a cache each range re-Cats the entire object and times out on binaries.
             var session = provider.Session;
-            var cacheKey = NormalizeVaultCleartextPath(path);
+            var cacheKey = provider.CacheScope + NormalizeVaultCleartextPath(path);
             byte[] clear;
             if (_hydrateCache.TryGetValue(cacheKey, out var hit)
                 && DateTime.UtcNow - hit.Utc < HydrateCacheTtl
@@ -764,12 +845,12 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         catch { /* cache is best-effort */ }
     }
 
-    private static void InvalidateHydrateCache(string? vaultPath)
+    private static void InvalidateHydrateCache(CloudFilesProvider provider, string? vaultPath)
     {
         if (string.IsNullOrWhiteSpace(vaultPath)) return;
         try
         {
-            var key = NormalizeVaultCleartextPath(vaultPath);
+            var key = provider.CacheScope + NormalizeVaultCleartextPath(vaultPath);
             if (_hydrateCache.TryRemove(key, out var old) && old.Clear is not null)
                 Interlocked.Add(ref _hydrateCacheBytes, -old.Clear.LongLength);
         }
@@ -916,7 +997,7 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         try
         {
             var parent = NormalizeVaultCleartextPath(directoryCleartextPath);
-            var cacheKey = parent + "\0" + (pattern ?? "*");
+            var cacheKey = SessionScope(session) + parent + "\0" + (pattern ?? "*");
             if (_placeholderListCache.TryGetValue(cacheKey, out var hit)
                 && DateTime.UtcNow - hit.Utc < PlaceholderListCacheTtl)
             {
@@ -1155,13 +1236,16 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
             return;
 
         byte[]? clear = null;
+        Interlocked.Increment(ref provider._inFlightWriteBacks);
+        var uploaded = false;
         try
         {
             clear = File.ReadAllBytes(fsPath);
             var ok = TryWriteBackCleartext(provider.Session, vaultPath, clear);
             if (ok)
             {
-                InvalidateHydrateCache(vaultPath);
+                uploaded = true;
+                InvalidateHydrateCache(provider, vaultPath);
                 TryMarkPlaceholderInSync(fsPath);
             }
             // No CfExecute ACK for CLOSE completion â€” fail-closed means do not mark durable/in-sync.
@@ -1174,6 +1258,9 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         {
             if (clear is not null)
                 CryptographicOperations.ZeroMemory(clear);
+            if (uploaded) provider._dirtyFiles.TryRemove(fsPath, out _);
+            else provider._dirtyFiles[fsPath] = 0;
+            Interlocked.Decrement(ref provider._inFlightWriteBacks);
         }
     }
 
@@ -1330,7 +1417,7 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         var provider = FromContext(info);
         var path = provider?.ResolveVaultPathFromCallback(info);
         var ok = TryDeleteFromVault(provider?.Session, path);
-        if (ok) InvalidateHydrateCache(path);
+        if (ok && provider is not null) InvalidateHydrateCache(provider, path);
         AckDelete(info, ok);
     }
 

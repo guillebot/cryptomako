@@ -85,7 +85,7 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
     {
         using var req = BuildSignedRequest(HttpMethod.Get, key, query: null);
         using var resp = await _http.SendAsync(req, ct);
-        await EnsureSuccessAsync(resp, key, ct);
+        await EnsureSuccessAsync(resp, key, "GET", ct);
         return await resp.Content.ReadAsByteArrayAsync(ct);
     }
 
@@ -104,7 +104,7 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
         using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         if (resp.StatusCode == HttpStatusCode.NotFound)
             throw new ObjectNotFoundException(key);
-        await EnsureSuccessAsync(resp, key, ct);
+        await EnsureSuccessAsync(resp, key, "HEAD", ct);
         var len = resp.Content.Headers.ContentLength ?? 0;
         var eTag = resp.Headers.ETag?.Tag?.Trim('"')
             ?? (resp.Headers.TryGetValues("ETag", out var vals) ? vals.FirstOrDefault()?.Trim('"') : null);
@@ -130,7 +130,7 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
 
             using var req = BuildSignedRequest(HttpMethod.Get, key: "", query);
             using var resp = await _http.SendAsync(req, ct);
-            await EnsureSuccessAsync(resp, prefix, ct);
+            await EnsureSuccessAsync(resp, prefix, "GET", ct);
             var body = await resp.Content.ReadAsByteArrayAsync(ct);
             var parsed = ListObjectsParser.Parse(body);
             objects.AddRange(parsed.Listing.Objects);
@@ -148,7 +148,7 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
         req.Content = new ByteArrayContent(data);
         req.Content.Headers.ContentLength = data.Length;
         using var resp = await _http.SendAsync(req, ct);
-        await EnsureSuccessAsync(resp, key, ct);
+        await EnsureSuccessAsync(resp, key, "PUT", ct);
     }
 
     public async Task PutObjectAsync(string key, string sourceFilePath, CancellationToken ct = default)
@@ -160,14 +160,14 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
         req.Content = new StreamContent(stream);
         req.Content.Headers.ContentLength = info.Length;
         using var resp = await _http.SendAsync(req, ct);
-        await EnsureSuccessAsync(resp, key, ct);
+        await EnsureSuccessAsync(resp, key, "PUT", ct);
     }
 
     public async Task DeleteObjectAsync(string key, CancellationToken ct = default)
     {
         using var req = BuildSignedRequest(HttpMethod.Delete, key, query: null);
         using var resp = await _http.SendAsync(req, ct);
-        await EnsureSuccessAsync(resp, key, ct);
+        await EnsureSuccessAsync(resp, key, "DELETE", ct);
     }
 
     private HttpRequestMessage BuildSignedRequest(
@@ -220,19 +220,22 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
         return builder.Uri;
     }
 
-    private static async Task EnsureSuccessAsync(HttpResponseMessage resp, string key, CancellationToken ct)
+    private static async Task EnsureSuccessAsync(HttpResponseMessage resp, string key, string method, CancellationToken ct)
     {
         if ((int)resp.StatusCode is >= 200 and <= 299)
             return;
-        if (resp.StatusCode == HttpStatusCode.NotFound)
-            throw new ObjectNotFoundException(key);
 
         var detail = "";
         try { detail = await resp.Content.ReadAsStringAsync(ct); }
         catch { /* ignore */ }
-        detail = detail.Replace('\n', ' ').Replace('\r', ' ');
-        if (detail.Length > 200) detail = detail[..200];
-        throw new ObjectStoreException($"HTTP {(int)resp.StatusCode} for {key} {detail}".Trim());
+        if (detail.Length > 4096) detail = detail[..4096];
+        var body = S3ErrorBody.Parse(detail);
+
+        // 404 is "object missing" unless S3 says the bucket itself is missing (1.2.2 parity).
+        if (resp.StatusCode == HttpStatusCode.NotFound && body?.Code is not ("NoSuchBucket" or "InvalidBucketName"))
+            throw new ObjectNotFoundException(key);
+
+        throw new S3HttpException((int)resp.StatusCode, method, key, body);
     }
 
     public void Dispose()

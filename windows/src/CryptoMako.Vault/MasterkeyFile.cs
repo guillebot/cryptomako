@@ -115,6 +115,43 @@ public sealed class MasterkeyFile
         }
     }
 
+    /// <summary>
+    /// Serializes a new masterkey.cryptomator for <paramref name="masterkey"/> (Cryptomator defaults:
+    /// version 999, scrypt N=2^15 r=8 p=1, 8-byte salt, HMAC-SHA256 over big-endian uint32 version).
+    /// </summary>
+    public static string CreateJson(Masterkey masterkey, string passphrase, int scryptCostParam = 1 << 15, int scryptBlockSize = 8)
+    {
+        CheckScryptParams(scryptCostParam, scryptBlockSize);
+        const int version = 999;
+        var salt = RandomNumberGenerator.GetBytes(8);
+        var pw = Encoding.UTF8.GetBytes(passphrase.Normalize(NormalizationForm.FormC));
+        var kek = SCrypt.Generate(pw, salt, scryptCostParam, scryptBlockSize, 1, 32);
+        try
+        {
+            var prim = AesKeyWrap.Wrap(kek, masterkey.AesKey);
+            var hmac = AesKeyWrap.Wrap(kek, masterkey.MacKey);
+            Span<byte> versionBe = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32BigEndian(versionBe, version);
+            var versionMac = HMACSHA256.HashData(masterkey.MacKey, versionBe);
+            var dto = new Dto
+            {
+                Version = version,
+                ScryptSalt = Convert.ToBase64String(salt),
+                ScryptCostParam = scryptCostParam,
+                ScryptBlockSize = scryptBlockSize,
+                PrimaryMasterKey = Convert.ToBase64String(prim),
+                HmacMasterKey = Convert.ToBase64String(hmac),
+                VersionMac = Convert.ToBase64String(versionMac),
+            };
+            return JsonSerializer.Serialize(dto, new JsonSerializerOptions { WriteIndented = true });
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(kek);
+            CryptographicOperations.ZeroMemory(pw);
+        }
+    }
+
     private void VerifyVersionMac(byte[] macKey)
     {
         Span<byte> versionBe = stackalloc byte[4];

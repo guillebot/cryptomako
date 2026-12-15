@@ -102,11 +102,18 @@
                 <ComboBox x:Name="VaultPicker" MinWidth="220" SelectionChanged="OnVaultPickerChanged"
                           AutomationProperties.Name="Vault to unlock and mount"
                           ToolTipService.ToolTip="Which vault this window unlocks and mounts" />
-                <Button Content="New vault…" Click="OnNewVault"
-                        ToolTipService.ToolTip="Save the connection below as a new vault (name defaults to the bucket)" />
+                <Button Content="Add Vault…" Click="OnAddVault"
+                        ToolTipService.ToolTip="Open an existing vault or create a new one (local folder or S3)" />
                 <Button Content="Rename…" Click="OnRenameVault" />
                 <Button Content="Remove…" Click="OnRemoveVault"
                         ToolTipService.ToolTip="Forget this vault and its saved secrets. Nothing on the storage is deleted." />
+              </StackPanel>
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Text="" Width="102" />
+                <TextBlock x:Name="VaultStateText" VerticalAlignment="Center" Opacity="0.8" MinWidth="220" />
+                <Button Content="Back Up Vault Key…" Click="OnBackUpVaultKey"
+                        ToolTipService.ToolTip="Save a copy of masterkey.cryptomator and vault.cryptomator (still protected by the vault password)" />
+                <Button x:Name="LockAllButton" Content="Lock All" Click="OnLockAll" IsEnabled="False" />
               </StackPanel>
               <TextBlock x:Name="StorageModeText" Opacity="0.75" FontFamily="Consolas" />
 
@@ -116,6 +123,7 @@
                   <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
                 <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto" />
                   <RowDefinition Height="Auto" />
                   <RowDefinition Height="Auto" />
                   <RowDefinition Height="Auto" />
@@ -135,19 +143,31 @@
                   <TextBox x:Name="BucketBox" Width="200" PlaceholderText="bucket" />
                 </StackPanel>
 
-                <TextBlock x:Name="PrefixAccessLabel" Grid.Row="3" Text="Prefix / Access" VerticalAlignment="Center" Margin="0,0,0,8" />
+                <TextBlock x:Name="PrefixAccessLabel" Grid.Row="3" Text="Prefix / Access / ID" VerticalAlignment="Center" Margin="0,0,0,8" />
                 <StackPanel Grid.Row="3" Grid.Column="1" Orientation="Horizontal" Spacing="8" Margin="0,0,0,8">
                   <TextBox x:Name="PrefixBox" Width="200" />
-                  <TextBox x:Name="AccessKeyBox" Width="200" PlaceholderText="access key" />
+                  <TextBox x:Name="AccessKeyBox" Width="200" PlaceholderText="access key ID" />
                 </StackPanel>
 
-                <TextBlock Grid.Row="4" Text="Password" VerticalAlignment="Center" />
-                <StackPanel Grid.Row="4" Grid.Column="1" Orientation="Horizontal" Spacing="8">
-                  <PasswordBox x:Name="PasswordBox" Width="240" PasswordChanged="OnPasswordChanged" />
+                <TextBlock x:Name="SecretKeyLabel" Grid.Row="4" Text="Secret key" VerticalAlignment="Center" Margin="0,0,0,8" />
+                <StackPanel Grid.Row="4" Grid.Column="1" Orientation="Horizontal" Spacing="8" Margin="0,0,0,8">
+                  <PasswordBox x:Name="SecretKeyBox" Width="240" PlaceholderText="secret access key" />
+                  <Button x:Name="SaveSecretKeyButton" Content="Save secret key" Click="OnSaveSecretKey"
+                          ToolTipService.ToolTip="Stores this vault's S3 secret access key in Credential Manager (never in settings.json)" />
                   <CheckBox x:Name="PathStyleCheck" Content="path-style" />
-                  <CheckBox x:Name="AutoReconnectCheck" Content="auto-reconnect" Click="OnAutoReconnectClick" />
+                </StackPanel>
+
+                <TextBlock Grid.Row="5" Text="Password" VerticalAlignment="Center" />
+                <StackPanel Grid.Row="5" Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                  <PasswordBox x:Name="PasswordBox" Width="240" PasswordChanged="OnPasswordChanged" />
                 </StackPanel>
               </Grid>
+              <StackPanel Orientation="Horizontal" Spacing="16">
+                <CheckBox x:Name="AutoReconnectCheck" Content="Automatic connect / reconnect" Click="OnAutoReconnectClick"
+                          ToolTipService.ToolTip="Unlock this vault at launch and reconnect it when the storage comes back (uses the saved password)" />
+                <CheckBox x:Name="RemoveWhenLockedCheck" Content="Remove from this PC when locked" Click="OnRemoveWhenLockedClick"
+                          ToolTipService.ToolTip="On Lock (and Quit), wait for uploads, then delete this vault's Explorer folder and cached files from this PC. The vault itself is not touched." />
+              </StackPanel>
 
               <StackPanel Orientation="Horizontal" Spacing="8">
                 <Button Content="Save settings" Click="OnSaveSettings" />
@@ -162,7 +182,7 @@
                 <HyperlinkButton x:Name="ExplorerPathLink" Content="Open sync root"
                                  Click="OnOpenExplorerPath" VerticalAlignment="Center" />
                 <TextBlock VerticalAlignment="Center" Opacity="0.75"
-                           Text="Soft CfAPI viewer. Lock disconnects automatically (no CredMan wipe)." />
+                           Text="Soft CfAPI viewer, one Explorer location per vault. Lock disconnects automatically (no CredMan wipe)." />
               </StackPanel>
 
               <TextBlock x:Name="RemoteHintText" Foreground="OrangeRed" FontWeight="SemiBold" />
@@ -204,6 +224,11 @@
           <TextBlock Text="Sources" FontWeight="SemiBold" />
           <ListBox x:Name="BackupSourcesList" MinHeight="80" MaxHeight="220" FontFamily="Consolas"
                    SelectionMode="Single" />
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <TextBlock Text="Destination vault" VerticalAlignment="Center" />
+            <ComboBox x:Name="BackupDestinationPicker" MinWidth="200" SelectionChanged="OnBackupDestinationChanged"
+                      ToolTipService.ToolTip="Vault the selected source backs up into (new sources use the vault shown on the Vault tab)" />
+          </StackPanel>
           <StackPanel Orientation="Horizontal" Spacing="8">
             <Button x:Name="RemoveSelectedBackupSourceButton" Content="Remove selected" Click="OnRemoveBackupSource" />
             <Button x:Name="ClearBackupSourcesButton" Content="Clear sources" Click="OnClearBackupSources" />
@@ -292,7 +317,7 @@
           </StackPanel>
           <Button Content="Save preferences" HorizontalAlignment="Left" Click="OnSaveSettings" />
           <TextBlock Margin="0,16,0,0" Opacity="0.75" TextWrapping="Wrap"
-                     Text="Tray: Open / Unlock / Lock / Probe S3 / status labels / Quit. Close and minimize hide to tray." />
+                     Text="Tray: Open / per-vault Unlock, Lock, Open in Explorer, Probe S3 / Lock All / status labels / Quit. Close and minimize hide to tray." />
           <TextBlock Opacity="0.75" TextWrapping="Wrap"
                      Text="Cloud Files (CfAPI): soft Explorer viewer. See docs/cfapi.md." />
         </StackPanel>

@@ -22,6 +22,17 @@ internal static class VaultJwt
         public string? Jti { get; set; }
     }
 
+    /// <summary>HS256-signed vault.cryptomator (same header/payload as macOS, Linux and stock Cryptomator).</summary>
+    public static string Sign(Payload payload, byte[] rawKey)
+    {
+        var header = Encoding.UTF8.GetBytes("{\"alg\":\"HS256\",\"kid\":\"masterkeyfile:masterkey.cryptomator\",\"typ\":\"JWT\"}");
+        var body = JsonSerializer.SerializeToUtf8Bytes(payload);
+        var signingInput = EncodingUtil.ToBase64Url(header) + "." + EncodingUtil.ToBase64Url(body);
+        var sig = HMACSHA256.HashData(rawKey, Encoding.UTF8.GetBytes(signingInput));
+        try { return signingInput + "." + EncodingUtil.ToBase64Url(sig); }
+        finally { CryptographicOperations.ZeroMemory(sig); }
+    }
+
     public static Payload Verify(string token, byte[] rawKey)
     {
         var parts = token.Split('.');

@@ -48,6 +48,26 @@ public sealed class BackupSource
     [JsonPropertyName("smbUsername")]
     public string? SmbUsername { get; set; }
 
+    /// <summary>
+    /// Vault this source backs up into (macOS 1.0.24 per-source destination, same JSON key).
+    /// Null = the migrated vault #1 / first vault (sources added before multi-vault).
+    /// </summary>
+    [JsonPropertyName("destinationVaultID")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DestinationVaultId { get; set; }
+
+    /// <summary>
+    /// Destination vault for this source among <paramref name="profiles"/>: the named vault, or for
+    /// legacy (null) sources the migrated vault #1 (else the first vault). null = removed destination
+    /// (skipped, never silently redirected).
+    /// </summary>
+    public VaultProfile? ResolveDestination(IReadOnlyList<VaultProfile> profiles)
+    {
+        if (!string.IsNullOrEmpty(DestinationVaultId))
+            return profiles.FirstOrDefault(p => p.Id == DestinationVaultId);
+        return profiles.FirstOrDefault(p => p.UsesLegacyStorage) ?? profiles.FirstOrDefault();
+    }
+
     [JsonIgnore]
     public bool IsSMB =>
         string.Equals(Kind, KindSmb, StringComparison.OrdinalIgnoreCase)
