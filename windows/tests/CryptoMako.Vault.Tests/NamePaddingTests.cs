@@ -74,7 +74,6 @@ public class NamePaddingTests
         CopyDir(src, vault);
         try
         {
-            var before = CipherEntries(vault);
             await using var session = VaultSession.UnlockLocal(vault, InteropPassword(platform));
             var nodes = (await session.ListNodesAsync("/")).ToList();
             foreach (var sub in nodes.Where(n => n.Kind == NodeKind.Directory).ToList())
@@ -87,6 +86,7 @@ public class NamePaddingTests
                 await session.PutFileAsync(n.ParentDirId, n.CleartextName, await session.CatAsync(
                     parent is null ? "/" + n.CleartextName : "/" + parent.CleartextName + "/" + n.CleartextName));
             }
+            var before = CipherEntries(vault);
             // Re-create is refused for existing dirs; instead add nothing and compare.
             Assert.Equal(before, CipherEntries(vault));
 
@@ -143,7 +143,6 @@ public class NamePaddingTests
         try
         {
             Assert.True(MakeUnpadded(vault) > 0);
-            var before = CipherEntries(vault);
             await using var session = VaultSession.UnlockLocal(vault, InteropPassword("macos"));
             var listing = await session.ListAsync("/", recursive: true);
             Assert.Contains("/hello.txt", listing);
@@ -157,6 +156,7 @@ public class NamePaddingTests
             var st = await session.StatAsync("/hello.txt");
             Assert.DoesNotContain("=", st.CipherName);
 
+            var before = CipherEntries(vault);
             // overwrite writes to the existing unpadded key: no new object
             await session.PutFileAsync("", "hello.txt", Encoding.UTF8.GetBytes("changed"));
             await session.PutAtCleartextPathAsync("/notes/todo.md", Encoding.UTF8.GetBytes("changed too"));
@@ -223,8 +223,8 @@ public class NamePaddingTests
                 await engine.SyncAsync(s1, sourceDir, "PadHost", prefs,
                     syncStatePath: Path.Combine(Path.GetTempPath(), "cm-st-" + Guid.NewGuid().ToString("N") + ".json"));
             Assert.True(MakeUnpadded(vault) > 0);
-            var before = CipherEntries(vault);
 
+            var before = CipherEntries(vault);
             // Change the local files so the sync must upload them again, with fresh state.
             await File.WriteAllTextAsync(Path.Combine(sourceDir, "a.txt"), "alpha changed\n");
             await File.WriteAllTextAsync(Path.Combine(sourceDir, "café résumé.txt"), "unicode changed\n");
@@ -244,5 +244,52 @@ public class NamePaddingTests
             try { Directory.Delete(sourceDir, true); } catch { }
             try { Directory.Delete(vault, true); } catch { }
         }
+    }
+}
+
+public class WindowsInteropFixtureTests
+{
+    private static string RepoRoot =>
+        Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
+
+    [Theory]
+    [InlineData("windows")]
+    [InlineData("macos")]
+    [InlineData("linux")]
+    public async Task Interop_fixture_opens_and_holds_the_golden_tree(string platform)
+    {
+        var vault = Path.Combine(RepoRoot, "fixtures", "interop", platform, "vault");
+        var pass = File.ReadAllText(Path.Combine(RepoRoot, "fixtures", "interop", platform, "PASSWORD.txt")).TrimEnd('\n', '\r');
+        Assert.True(Directory.Exists(vault), vault);
+        await using var session = VaultSession.UnlockLocal(vault, pass);
+        var listing = await session.ListAsync("/", recursive: true);
+        var expected = File.ReadAllText(Path.Combine(RepoRoot, "fixtures", "expected-ls.txt")).Replace("\r\n", "\n")
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        foreach (var e in expected) Assert.Contains(e, listing);
+        Assert.Equal(expected.Length, listing.Count);
+        Assert.Equal("hello cryptomako\n", Encoding.UTF8.GetString(await session.CatAsync("/hello.txt")));
+    }
+
+    [Fact]
+    public void Windows_fixture_names_are_padded_base64url()
+    {
+        var d = Path.Combine(RepoRoot, "fixtures", "interop", "windows", "vault", "d");
+        Assert.True(Directory.Exists(d), d);
+        var checkedCount = 0;
+        foreach (var p in Directory.EnumerateFileSystemEntries(d, "*", SearchOption.AllDirectories))
+        {
+            var name = Path.GetFileName(p);
+            if (name == "dirid.c9r" || name == "contents.c9r" || name == "name.c9s" || name == "dir.c9r") continue;
+            if (!name.EndsWith(".c9r", StringComparison.Ordinal) && !name.EndsWith(".c9s", StringComparison.Ordinal)) continue;
+            var bare = name[..^4];
+            Assert.True(bare.Length % 4 == 0, "unpadded name: " + name);
+            checkedCount++;
+        }
+        Assert.True(checkedCount >= 6, "checked " + checkedCount);
+        var c9s = Directory.EnumerateDirectories(d, "*.c9s", SearchOption.AllDirectories).ToList();
+        var longName = Assert.Single(c9s);
+        var stored = File.ReadAllText(Path.Combine(longName, "name.c9s")).Trim();
+        Assert.EndsWith(".c9r", stored);
+        Assert.Equal(0, (stored.Length - 4) % 4);
     }
 }

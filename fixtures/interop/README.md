@@ -17,5 +17,6 @@ Both vaults hold the golden tree (`fixtures/expected-ls.txt`): hello.txt,
 café résumé.txt, a 184-character name (shortened to .c9s), notes/todo.md and
 bin/tiny.png.
 
-Follow-up: add `windows/vault` (made by the Windows app) and an iOS
+`windows/vault` + `windows/PASSWORD.txt` was made by the fixed Windows library
+(padded base64url names, scrypt cost 2). Follow-up: add an iOS
 vaults.json sample from their own agents.

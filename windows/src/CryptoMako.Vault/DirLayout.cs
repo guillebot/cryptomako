@@ -19,6 +19,7 @@ internal static class DirLayout
     public static string ShortenedName(string ciphertextFileName)
     {
         var digest = SHA1.HashData(Encoding.UTF8.GetBytes(ciphertextFileName));
-        return EncodingUtil.ToBase64Url(digest) + ".c9s";
+        // Padded base64url, as Cryptomator (Guava base64Url) writes .c9s names: 27 chars + '='.
+        return EncodingUtil.ToBase64UrlPadded(digest) + ".c9s";
     }
 }
