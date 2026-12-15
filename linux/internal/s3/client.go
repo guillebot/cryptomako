@@ -245,9 +245,9 @@ func checkStatus(resp *http.Response, key string, body []byte) error {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}
-	msg := strings.TrimSpace(string(body))
-	if len(msg) > 512 {
-		msg = msg[:512] + "…"
+	method := ""
+	if resp.Request != nil {
+		method = resp.Request.Method
 	}
-	return fmt.Errorf("s3 %s %s: HTTP %d %s", resp.Request.Method, key, resp.StatusCode, msg)
+	return newHTTPError(resp.StatusCode, method, key, body)
 }

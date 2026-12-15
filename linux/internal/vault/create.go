@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
+	"strings"
 
 	aesWrap "github.com/NickBall/go-aes-key-wrap"
 	"github.com/google/uuid"
@@ -27,8 +27,24 @@ func CreateFormat8(root, passphrase string) (*Session, error) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, err
 	}
+	store, err := newLocalStore(root)
+	if err != nil {
+		return nil, err
+	}
+	return createInStore(store, config.Config{LocalRoot: root, Passphrase: passphrase}, passphrase, ScryptCostParam)
+}
+
+// createInStore writes masterkey.cryptomator, vault.cryptomator and the root
+// directory's dirid.c9r through store, then proves the vault opens with the
+// normal unlock path (same files as macOS / Windows / Cryptomator).
+func createInStore(store objectStore, cfg config.Config, passphrase string, cost int) (*Session, error) {
+	if passphrase == "" {
+		return nil, fmt.Errorf("vault: empty passphrase")
+	}
 	encKey := make([]byte, masterKeySize)
 	macKey := make([]byte, masterKeySize)
+	defer wipe(encKey)
+	defer wipe(macKey)
 	if _, err := rand.Read(encKey); err != nil {
 		return nil, err
 	}
@@ -39,7 +55,6 @@ func CreateFormat8(root, passphrase string) (*Session, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return nil, err
 	}
-	const cost = 32768
 	const blockSize = 8
 	kek, err := scrypt.Key([]byte(passphrase), salt, cost, blockSize, 1, masterKeySize)
 	if err != nil {
@@ -78,18 +93,12 @@ func CreateFormat8(root, passphrase string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(root, "masterkey.cryptomator"), mkJSON, 0o600); err != nil {
-		return nil, err
-	}
 
-	mk := Masterkey{EncKey: encKey, MacKey: macKey}
+	mk := Masterkey{EncKey: append([]byte(nil), encKey...), MacKey: append([]byte(nil), macKey...)}
 	raw := mk.RawKey()
 	token, err := signVaultJWT(raw, uuid.NewString())
 	wipe(raw)
 	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(root, "vault.cryptomator"), []byte(token), 0o600); err != nil {
 		return nil, err
 	}
 
@@ -99,18 +108,25 @@ func CreateFormat8(root, passphrase string) (*Session, error) {
 		cryptor.close()
 		return nil, err
 	}
-	diridPath := filepath.Join(root, filepath.FromSlash(rootPrefix), "dirid.c9r")
-	if err := os.MkdirAll(filepath.Dir(diridPath), 0o755); err != nil {
-		cryptor.close()
+	// Root dir id is "": dirid.c9r holds it encrypted like any file (Cryptomator 1.7+ backup).
+	diridCipher, err := cryptor.EncryptContent(nil)
+	cryptor.close() // Unlock re-opens keys from the files
+	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(diridPath, []byte{}, 0o600); err != nil {
-		cryptor.close()
-		return nil, err
-	}
-	cryptor.close() // Unlock will re-open keys from disk
 
-	return Unlock(config.Config{LocalRoot: root, Passphrase: passphrase})
+	// masterkey first, vault.cryptomator last: a vault is only "there" once it can open.
+	if err := store.Put("masterkey.cryptomator", mkJSON); err != nil {
+		return nil, err
+	}
+	if err := store.Put(strings.TrimSuffix(rootPrefix, "/")+"/dirid.c9r", diridCipher); err != nil {
+		return nil, err
+	}
+	if err := store.Put("vault.cryptomator", []byte(token)); err != nil {
+		return nil, err
+	}
+	cfg.Passphrase = passphrase
+	return unlockWithStore(cfg, store)
 }
 
 func signVaultJWT(rawKey []byte, jti string) (string, error) {

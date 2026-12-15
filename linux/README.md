@@ -87,6 +87,44 @@ export CRYPTOMAKO_SECRET_KEY=…
 ./cryptomako unlock --endpoint https://minio.example --bucket b --prefix vault/ --access-key AK…
 ```
 
+## Vaults: create, back up the key, auto-connect, remove when locked
+
+Same features as the macOS and Windows apps; the settings live in the shared
+`vaults.json` with the macOS keys (`settings.autoReconnect`, `removeFromMacWhenLocked`).
+
+```bash
+# Create New Vault (location must be empty; the access key is checked for write+delete first)
+export CRYPTOMAKO_PASSWORD='…' CRYPTOMAKO_PASSWORD_CONFIRM='…'   # or type the confirmation at the prompt
+./cryptomako vaults create --endpoint https://s3.example --bucket b --prefix docs/ --access-key AK… \
+  --name Docs --auto-connect on --remove-when-locked on
+./cryptomako vaults create --local ~/vaults/new --name Local
+
+# Back Up Vault Key: copies vault.cryptomator + masterkey.cryptomator into
+# DIR/CryptoMako-<name>-key-backup-<yyyy-MM-dd>/ (still protected by the password)
+./cryptomako vaults backup-key Docs --to /media/usb
+
+# Per-vault settings
+./cryptomako vaults set Docs --auto-connect on --remove-when-locked off
+./cryptomako vaults list
+
+# Mount at ~/CryptoMako/<name> (created if missing)
+CRYPTOMAKO_PASSWORD_DOCS='…' ./cryptomako mount --vault Docs --rw
+# Mount every auto-connect vault, retrying every 20 s while storage is unreachable
+./cryptomako mount --auto --rw
+```
+
+S3 failures are explained in plain words (wrong secret key, no write permission,
+missing bucket, clock skew, DNS/TLS problems) instead of raw HTTP codes.
+
+**Locking (Ctrl-C / SIGTERM / external unmount).** Writes are fail-closed, so an
+app sees an error when an upload fails, but the bytes it wrote are kept and
+retried. On lock, anything that still couldn't be uploaded is copied to
+`~/CryptoMako unsynced/<vault> <date time>/` before cached data is wiped; it is never dropped.
+With **remove when locked** on, CryptoMako waits up to 45 s for pending uploads,
+then (on a terminal) asks: keep waiting, unmount without removing, or cancel the lock.
+Without a terminal it unmounts without removing. Once everything is uploaded it
+unmounts, wipes the in-memory cache and removes the mount folder it created.
+
 ## Config (non-secrets only)
 
 Default path: `$XDG_CONFIG_HOME/cryptomako/config.json` or `~/.config/cryptomako/config.json`.

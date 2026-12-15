@@ -132,3 +132,34 @@ func TestVaultsReadsMacOSShape(t *testing.T) {
 		t.Fatalf("%+v %v", v, err)
 	}
 }
+
+func TestVaultsRemoveWhenLockedKey(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "vaults.json")
+	mac := `{"defaultVaultID":"A","profiles":[{"id":"A","name":"Docs","removeFromMacWhenLocked":true,"settings":{"autoReconnect":true,"bucket":"b","storageMode":"s3"}},{"id":"B","name":"Old","settings":{"bucket":"c","storageMode":"s3"}}],"version":1}`
+	_ = os.WriteFile(store, []byte(mac), 0o600)
+	v, err := LoadOrMigrateVaults(store, filepath.Join(dir, "none.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := v.Find("Docs")
+	b, _ := v.Find("Old")
+	if !a.RemoveFromMacWhenLocked || !a.Settings.AutoReconnect || b.RemoveFromMacWhenLocked {
+		t.Fatalf("decoded %+v %+v", a, b)
+	}
+	a.RemoveFromMacWhenLocked = false
+	b.RemoveFromMacWhenLocked = true
+	if err := v.Save(store); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(store)
+	if !strings.Contains(string(raw), `"removeFromMacWhenLocked": true`) && !strings.Contains(string(raw), `"removeFromMacWhenLocked":true`) {
+		t.Fatalf("key not written with the macOS name: %s", raw)
+	}
+	v2, _ := LoadOrMigrateVaults(store, filepath.Join(dir, "none.json"))
+	a2, _ := v2.Find("Docs")
+	b2, _ := v2.Find("Old")
+	if a2.RemoveFromMacWhenLocked || !b2.RemoveFromMacWhenLocked {
+		t.Fatalf("round trip %+v %+v", a2, b2)
+	}
+}
