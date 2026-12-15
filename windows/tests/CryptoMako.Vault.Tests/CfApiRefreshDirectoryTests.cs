@@ -1,4 +1,4 @@
-﻿using CryptoMako.CfApi;
+using CryptoMako.CfApi;
 using Xunit;
 
 namespace CryptoMako.Vault.Tests;
@@ -39,7 +39,7 @@ public sealed class CfApiRefreshDirectoryTests
         Assert.True(Directory.Exists(FixtureVault));
 
         var root = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Path.GetTempPath(),
             "CryptoMako",
             "cfapi-refresh-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
