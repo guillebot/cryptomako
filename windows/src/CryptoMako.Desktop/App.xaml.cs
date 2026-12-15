@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using CryptoMako.App;
 using H.NotifyIcon;
 using Microsoft.UI.Xaml;
@@ -10,11 +10,14 @@ namespace CryptoMako.Desktop;
 public partial class App : Application
 {
     private MainViewModel? _vm;
-    private ExplorerViewerController? _explorer;
+    /// <summary>One soft CfAPI Explorer location per vault (multi-vault, 1.2.4).</summary>
+    private readonly Dictionary<VaultController, ExplorerViewerController> _explorers = new();
+    private readonly Dictionary<VaultController, bool> _lastUnlocked = new();
+    /// <summary>Vaults whose lock-with-removal is running (the plain Lock scrub must not race it).</summary>
+    private readonly HashSet<VaultController> _removing = new();
     private MainWindow? _mainWindow;
     private TaskbarIcon? _tray;
-    private MenuFlyoutItem? _trayStatusItem;
-    private MenuFlyoutItem? _trayLampsItem;
+    private MenuFlyout? _trayMenu;
     private bool _isQuitting;
 
     public App()
@@ -30,39 +33,58 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         _vm = new MainViewModel();
-        _explorer = new ExplorerViewerController(_vm);
+        _vm.LockRemovalHandler = HandleLockRemovalAsync;
         _mainWindow = new MainWindow(_vm);
         InstallTray();
         _vm.PropertyChanged += OnVmPropertyChanged;
-        RefreshTrayLabels();
+        _vm.VaultStateChanged += OnVaultStateChanged;
+        RefreshTray();
         _mainWindow.Activate();
+        CleanUpRemovedVaultsAtLaunch();
         _ = _vm.InitializeConnectivityAsync();
     }
 
     internal MainViewModel? ViewModel => _vm;
     internal bool IsQuitting => _isQuitting;
 
+    internal ExplorerViewerController ExplorerFor(VaultController vault)
+    {
+        if (_explorers.TryGetValue(vault, out var e)) return e;
+        e = new ExplorerViewerController(_vm!, vault);
+        _explorers[vault] = e;
+        return e;
+    }
+
+    /// <summary>
+    /// Launch rule (macOS 1.2.3): a vault that starts locked with "Remove from this PC when locked"
+    /// must not keep a local copy (quit or crash before removal finished).
+    /// </summary>
+    private void CleanUpRemovedVaultsAtLaunch()
+    {
+        if (_vm is null) return;
+        foreach (var vault in _vm.VaultsToCleanAtLaunch(v => ExplorerFor(v).HasLocalCopy))
+        {
+            try
+            {
+                ExplorerFor(vault).RemoveLocation(null);
+                _vm.LogLine($"[{vault.Name}] launch: removed leftover local copy (Remove from this PC when locked)");
+            }
+            catch (Exception ex)
+            {
+                _vm.LogLine($"[{vault.Name}] launch cleanup: " + ex.Message.Replace('\n', ' '));
+            }
+        }
+    }
+
+    // ---- tray --------------------------------------------------------------
+
     private void InstallTray()
     {
-        _trayStatusItem = new MenuFlyoutItem { Text = "Status: locked", IsEnabled = false };
-        _trayLampsItem = new MenuFlyoutItem { Text = "Probe: not probed", IsEnabled = false };
-
-        var menu = new MenuFlyout();
-        menu.Items.Add(MakeItem("Open CryptoMako", ShowMainWindow));
-        menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(MakeItem("Unlock", () => _ = TrayUnlockAsync()));
-        menu.Items.Add(MakeItem("Lock", () => _ = TrayLockAsync()));
-        menu.Items.Add(MakeItem("Probe S3", () => _ = TrayProbeAsync()));
-        menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(_trayStatusItem);
-        menu.Items.Add(_trayLampsItem);
-        menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(MakeItem("Quit", Quit));
-
+        _trayMenu = new MenuFlyout();
         _tray = new TaskbarIcon
         {
             ToolTipText = "CryptoMako",
-            ContextFlyout = menu,
+            ContextFlyout = _trayMenu,
             MenuActivation = H.NotifyIcon.Core.PopupActivationMode.LeftOrRightClick,
         };
 
@@ -96,6 +118,52 @@ public partial class App : Application
         }
     }
 
+    /// <summary>Tray menu: per-vault Unlock / Lock / Open in Explorer (macOS menu-bar vault submenus), Lock All, Quit.</summary>
+    private void RefreshTray()
+    {
+        if (_vm is null) return;
+        if (_tray is not null)
+            _tray.ToolTipText = "CryptoMako — " + _vm.StatusTrayLabel;
+        if (_trayMenu is null) return;
+        _trayMenu.Items.Clear();
+        _trayMenu.Items.Add(MakeItem("Open CryptoMako", ShowMainWindow));
+        _trayMenu.Items.Add(new MenuFlyoutSeparator());
+        var vaults = _vm.Controllers.Count > 0 ? _vm.Controllers.ToList() : new List<VaultController> { _vm.Selected };
+        if (vaults.Count == 1)
+            AddVaultItems(_trayMenu.Items, vaults[0]);
+        else
+        {
+            foreach (var v in vaults)
+            {
+                var sub = new MenuFlyoutSubItem { Text = $"{v.Name} — {v.StateLabel}" };
+                AddVaultItems(sub.Items, v);
+                _trayMenu.Items.Add(sub);
+            }
+            var lockAll = MakeItem("Lock All", () => _ = TrayLockAllAsync());
+            lockAll.IsEnabled = _vm.UnlockedCount > 0;
+            _trayMenu.Items.Add(lockAll);
+        }
+        _trayMenu.Items.Add(new MenuFlyoutSeparator());
+        _trayMenu.Items.Add(new MenuFlyoutItem { Text = "Status: " + _vm.StatusTrayLabel, IsEnabled = false });
+        _trayMenu.Items.Add(new MenuFlyoutItem { Text = "Probe: " + _vm.ProbeTrayLabel, IsEnabled = false });
+        _trayMenu.Items.Add(new MenuFlyoutSeparator());
+        _trayMenu.Items.Add(MakeItem("Quit", Quit));
+    }
+
+    private void AddVaultItems(IList<MenuFlyoutItemBase> items, VaultController v)
+    {
+        var unlock = MakeItem("Unlock", () => _ = TrayUnlockAsync(v));
+        unlock.IsEnabled = !v.IsUnlocked && !v.Busy;
+        var lockItem = MakeItem("Lock", () => _ = TrayLockAsync(v));
+        lockItem.IsEnabled = v.IsUnlocked;
+        var open = MakeItem("Open in Explorer", () => OpenExplorerSyncRoot(v));
+        open.IsEnabled = v.IsExplorerViewerConnected;
+        items.Add(unlock);
+        items.Add(lockItem);
+        items.Add(open);
+        items.Add(MakeItem("Probe S3", () => _ = TrayProbeAsync(v)));
+    }
+
     private static MenuFlyoutItem MakeItem(string text, Action action)
     {
         var item = new MenuFlyoutItem { Text = text };
@@ -112,33 +180,36 @@ public partial class App : Application
             or nameof(MainViewModel.StatusTrayLabel)
             or nameof(MainViewModel.ProbeTrayLabel)
             or nameof(MainViewModel.IsExplorerViewerConnected)
-            or nameof(MainViewModel.ExplorerViewer))
+            or nameof(MainViewModel.ExplorerViewer)
+            or nameof(MainViewModel.Controllers)
+            or nameof(MainViewModel.Vaults))
         {
-            _mainWindow?.DispatcherQueue.TryEnqueue(RefreshTrayLabels);
-            _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
-        }
-
-        // Soft parity with macOS Finder mount: bind CfAPI viewer after unlock; Lock disconnects via VM.
-        // After Lock, also scrub registration so Explorer never keeps a dead CryptoMako pin
-        // ("The cloud operation is invalid" / 0x8007016A). Unlock re-registers + CfConnects.
-        if (e.PropertyName == nameof(MainViewModel.IsUnlocked) && _vm is not null)
-        {
-            if (_vm.IsUnlocked)
-                _mainWindow?.DispatcherQueue.TryEnqueue(() => _ = ConnectExplorerAfterUnlockAsync());
-            else
-                _mainWindow?.DispatcherQueue.TryEnqueue(ScrubExplorerAfterLock);
+            _mainWindow?.DispatcherQueue.TryEnqueue(RefreshTray);
         }
     }
 
-    private void RefreshTrayLabels()
+    /// <summary>
+    /// Soft parity with macOS Finder: each vault binds its own CfAPI viewer after unlock. After Lock,
+    /// scrub that vault's registration so Explorer never keeps a dead pin (0x8007016A); other vaults
+    /// stay connected. Unlock re-registers + CfConnects.
+    /// </summary>
+    private void OnVaultStateChanged(object? sender, VaultController vault)
     {
-        if (_vm is null) return;
-        if (_trayStatusItem is not null)
-            _trayStatusItem.Text = "Status: " + _vm.StatusTrayLabel;
-        if (_trayLampsItem is not null)
-            _trayLampsItem.Text = "Probe: " + _vm.ProbeTrayLabel;
-        if (_tray is not null)
-            _tray.ToolTipText = "CryptoMako â€” " + _vm.StatusTrayLabel;
+        var now = vault.IsUnlocked;
+        bool changed;
+        lock (_lastUnlocked)
+        {
+            changed = !_lastUnlocked.TryGetValue(vault, out var was) || was != now;
+            _lastUnlocked[vault] = now;
+        }
+        _mainWindow?.DispatcherQueue.TryEnqueue(() =>
+        {
+            RefreshTray();
+            _mainWindow?.RefreshStatusStrip();
+            if (!changed) return;
+            if (now) _ = ConnectExplorerAfterUnlockAsync(vault);
+            else ScrubExplorerAfterLock(vault);
+        });
     }
 
     internal void ShowMainWindow()
@@ -147,120 +218,207 @@ public partial class App : Application
         _mainWindow.RestoreFromTray();
     }
 
-    private async Task TrayUnlockAsync()
+    private async Task TrayUnlockAsync(VaultController v)
     {
-        try { if (_vm is not null) await _vm.UnlockAsync(); }
-        catch { /* VM logs */ }
-        RefreshTrayLabels();
+        try { await v.UnlockAsync(null); }
+        catch
+        {
+            // No saved passphrase etc.: show the window on that vault so the user can type it.
+            if (_vm is not null && v.Profile is not null) await _vm.SelectVaultAsync(v.Id);
+            ShowMainWindow();
+        }
+        RefreshTray();
     }
 
-    private async Task TrayLockAsync()
+    private async Task TrayLockAsync(VaultController v)
     {
-        try { if (_vm is not null) await _vm.LockAsync(); }
-        catch { /* ignore */ }
-        RefreshTrayLabels();
+        try { if (_vm is not null) await _vm.LockVaultAsync(v.Profile is null ? null : v.Id); }
+        catch (Exception ex) { _vm?.LogLine("lock: " + ex.Message); }
+        RefreshTray();
     }
 
-    private async Task TrayProbeAsync()
+    private async Task TrayLockAllAsync()
     {
-        try { if (_vm is not null) await _vm.ProbeAsync(); }
-        catch { /* VM logs */ }
-        RefreshTrayLabels();
+        try { if (_vm is not null) await _vm.LockAllAsync(); }
+        catch (Exception ex) { _vm?.LogLine("lock all: " + ex.Message); }
+        RefreshTray();
     }
 
-    /// <summary>
-    /// Lock High already disconnected the provider; unregister so Explorer sidebar has no dead pin.
-    /// Soft CfAPI scrub must not clear vault-unlocked (already locked) or wipe CredMan.
-    /// </summary>
-    internal void ScrubExplorerAfterLock()
+    private async Task TrayProbeAsync(VaultController v)
     {
-        try { _explorer?.Disconnect(); } catch { /* ignore */ }
+        try { await v.ProbeAsync(); }
+        catch { /* logged */ }
+        RefreshTray();
+    }
+
+    // ---- Explorer viewer per vault ---------------------------------------------------------
+
+    /// <summary>Lock already disconnected the provider; unregister this vault's root so Explorer has no dead pin.</summary>
+    internal void ScrubExplorerAfterLock(VaultController vault)
+    {
+        lock (_removing) { if (_removing.Contains(vault)) return; }
+        if (!_explorers.TryGetValue(vault, out var explorer)) return;
+        try { explorer.Disconnect(); } catch { /* ignore */ }
         try
         {
-            // Shutdown unregisters + disposes; next Unlock constructs a fresh connect cycle.
-            _explorer?.Shutdown();
-            _explorer = _vm is null ? null : new ExplorerViewerController(_vm);
-            _vm?.LogLine("CfAPI Lock scrub: unregistered sync root (no dead Explorer pin)");
+            explorer.Shutdown();
+            _explorers.Remove(vault);
+            _vm?.LogLine($"[{vault.Name}] CfAPI Lock scrub: unregistered sync root (no dead Explorer pin)");
         }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine(ex);
-            _vm?.LogLine("CfAPI Lock scrub: " + ex.Message.Replace('\n', ' '));
+            _vm?.LogLine($"[{vault.Name}] CfAPI Lock scrub: " + ex.Message.Replace('\n', ' '));
         }
-        RefreshTrayLabels();
+        RefreshTray();
         _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
     }
 
-    internal async Task ConnectExplorerAfterUnlockAsync()
+    internal async Task ConnectExplorerAfterUnlockAsync(VaultController vault)
     {
-        if (_vm is null || _explorer is null || !_vm.IsUnlocked) return;
-        if (_vm.IsExplorerViewerConnected) return;
+        if (_vm is null || !vault.IsUnlocked || vault.IsExplorerViewerConnected) return;
         try
         {
-            await _explorer.ConnectAsync();
+            await ExplorerFor(vault).ConnectAsync();
         }
         catch (PlatformNotSupportedException ex)
         {
-            // Soft viewer requires Windows Cloud Files.
             _vm.LogLine("CfAPI not available: " + ex.Message.Replace('\n', ' '));
         }
         catch (Exception ex)
         {
             // Soft CfAPI fail must NOT clear vault-unlocked (macOS soft Finder semantics).
-            _vm.LogLine("CfAPI connect (soft): " + ex.Message.Replace('\n', ' '));
+            _vm.LogLine($"[{vault.Name}] CfAPI connect (soft): " + ex.Message.Replace('\n', ' '));
             System.Diagnostics.Debug.WriteLine(ex);
         }
-        RefreshTrayLabels();
+        RefreshTray();
         _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
     }
 
     internal async Task ConnectExplorerManualAsync()
     {
-        if (_vm is null || _explorer is null) return;
-        if (!_vm.IsUnlocked)
+        if (_vm is null) return;
+        var vault = _vm.Selected;
+        if (!vault.IsUnlocked)
             throw new InvalidOperationException("unlock vault first");
-        await _explorer.ConnectAsync();
-        RefreshTrayLabels();
+        await ExplorerFor(vault).ConnectAsync();
+        RefreshTray();
         _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
     }
 
     internal void DisconnectExplorerManual()
     {
-        // Same as Lock scrub: registered-but-disconnected roots make Explorer show
-        // 0x8007016A ("The cloud operation is invalid") on the sidebar pin.
-        try { _explorer?.Disconnect(); } catch { /* ignore */ }
-        try
+        if (_vm is null) return;
+        var vault = _vm.Selected;
+        if (_explorers.TryGetValue(vault, out var explorer))
         {
-            _explorer?.Shutdown();
-            _explorer = _vm is null ? null : new ExplorerViewerController(_vm);
-            _vm?.LogLine("CfAPI Explorer disconnected + unregistered (no dead Explorer pin)");
+            try { explorer.Disconnect(); } catch { /* ignore */ }
+            try
+            {
+                explorer.Shutdown();
+                _explorers.Remove(vault);
+                _vm.LogLine($"[{vault.Name}] CfAPI Explorer disconnected + unregistered (no dead Explorer pin)");
+            }
+            catch (Exception ex)
+            {
+                _vm.LogLine("CfAPI disconnect scrub: " + ex.Message.Replace('\n', ' '));
+            }
         }
-        catch (Exception ex)
-        {
-            _vm?.LogLine("CfAPI disconnect scrub: " + ex.Message.Replace('\n', ' '));
-        }
-        RefreshTrayLabels();
+        RefreshTray();
         _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
     }
 
-    /// <summary>Open sync-root folder in File Explorer when connected (badge / Open link).</summary>
-    internal void OpenExplorerSyncRoot()
+    internal string SyncRootPathFor(VaultController vault) => ExplorerFor(vault).SyncRootPath;
+
+    /// <summary>Open a vault's sync-root folder in File Explorer when connected.</summary>
+    internal void OpenExplorerSyncRoot(VaultController? vault = null)
     {
-        if (_explorer is null || _vm is null) return;
-        if (!_vm.IsExplorerViewerConnected)
+        if (_vm is null) return;
+        vault ??= _vm.Selected;
+        if (!vault.IsExplorerViewerConnected)
         {
-            _vm.LogLine("Explorer viewer not connected â€” unlock + Connect Explorer first");
+            _vm.LogLine("Explorer viewer not connected — unlock + Connect Explorer first");
             return;
         }
-        _explorer.TryOpenSyncRootInExplorer();
+        ExplorerFor(vault).TryOpenSyncRootInExplorer();
     }
 
-    internal void Quit()
+    // ---- Remove from this PC when locked (1.2.3 parity) --------------------------------------
+
+    private async Task<LockRemovalOutcome> HandleLockRemovalAsync(VaultController vault, LockRemovalPurpose purpose)
     {
+        var explorer = ExplorerFor(vault); // UI thread: the coordinator continues on the thread pool
+        var session = vault.Session;
+        lock (_removing) _removing.Add(vault);
+        var coordinator = new LockRemovalCoordinator
+        {
+            WaitForPendingUploads = () => Task.Run(async () =>
+            {
+                // Uploads first (bounded 45 s, retrying failed ones), then a short settle for Explorer.
+                var pending = await LockRemovalPolicy.WaitUntilIdleAsync(() =>
+                {
+                    if (explorer.PendingUploads > explorer.InFlightOnly()) explorer.RetryDirtyUploads();
+                    return explorer.PendingUploads;
+                }, LockRemovalPolicy.UploadWait, TimeSpan.FromSeconds(1));
+                if (pending > 0) return pending;
+                return await LockRemovalPolicy.WaitUntilIdleAsync(() => explorer.PendingUploads,
+                    TimeSpan.FromSeconds(2));
+            }),
+            AskWhenPending = pending => _mainWindow is null
+                ? Task.FromResult(LockRemovalChoice.LockKeepingOnPc)
+                : _mainWindow.AskLockRemovalPendingAsync(vault.Name, pending, purpose),
+            LockSession = () => vault.LockSessionAsync(),
+            RemoveLocation = () => Task.FromResult(explorer.RemoveLocation(session)),
+            ClearCaches = () =>
+            {
+                _mainWindow?.DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (_explorers.TryGetValue(vault, out var e) && ReferenceEquals(e, explorer)) _explorers.Remove(vault);
+                });
+                return Task.CompletedTask;
+            },
+        };
+        LockRemovalOutcome outcome;
+        try { outcome = await coordinator.RunAsync(); }
+        finally { lock (_removing) _removing.Remove(vault); }
+        if (outcome.Kind is LockRemovalOutcomeKind.LockedRemovalFailed or LockRemovalOutcomeKind.LockedKeepingOnPc)
+            _mainWindow?.DispatcherQueue.TryEnqueue(() => ScrubExplorerAfterLock(vault)); // plain disconnect / unregister
+        if (outcome.PreservedAt is not null)
+            _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.ShowPreservedNotice(vault.Name, outcome.PreservedAt));
+        return outcome;
+    }
+
+    // ---- quit --------------------------------------------------------------
+
+    internal void Quit() => _ = QuitAsync();
+
+    private async Task QuitAsync()
+    {
+        if (_vm is null || _isQuitting) return;
+        // Vaults with "Remove from this PC when locked" are locked and removed at quit (same prompt:
+        // Keep Waiting / Quit Without Removing / Cancel Quit). Others keep today's behavior.
+        foreach (var v in _vm.Controllers.ToList())
+        {
+            if (!LockRemovalPolicy.ShouldLockAtQuit(v.RemoveWhenLocked, v.IsUnlocked, ExplorerFor(v).HasLocalCopy))
+                continue;
+            bool ok;
+            if (v.IsUnlocked)
+                ok = await _vm.LockVaultAsync(v.Id, purpose: LockRemovalPurpose.Quit);
+            else
+            {
+                try { ExplorerFor(v).RemoveLocation(null); } catch (Exception ex) { _vm.LogLine($"[{v.Name}] quit cleanup: {ex.Message}"); }
+                ok = true;
+            }
+            if (!ok)
+            {
+                _vm.LogLine("Quit cancelled");
+                return;
+            }
+        }
         _isQuitting = true;
         try { _tray?.Dispose(); } catch { /* ignore */ }
         _tray = null;
-        _ = ShutdownAsync();
+        await ShutdownAsync();
     }
 
     private async Task ShutdownAsync()
@@ -271,7 +429,11 @@ public partial class App : Application
                 await _vm.DisposeAsync();
         }
         catch { /* ignore */ }
-        try { _explorer?.Dispose(); } catch { /* ignore */ }
+        foreach (var e in _explorers.Values.ToList())
+        {
+            try { e.Dispose(); } catch { /* ignore */ }
+        }
+        _explorers.Clear();
         _mainWindow?.CloseForQuit();
         Exit();
     }

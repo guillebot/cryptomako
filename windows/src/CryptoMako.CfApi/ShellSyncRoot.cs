@@ -1,4 +1,4 @@
-﻿using System.Runtime.Versioning;
+using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Text;
 
@@ -17,6 +17,30 @@ internal static class ShellSyncRoot
 #else
         false;
 #endif
+
+    /// <summary>
+    /// Sync roots of vaults that are registered and connected right now (multi-vault). Orphan
+    /// scrubs for one vault never touch these: id → full sync-root path.
+    /// </summary>
+    internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> Live =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Explorer display name per sync-root id ("CryptoMako" when not set).</summary>
+    internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> DisplayNames =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal static string DisplayNameFor(string syncRootId) =>
+        DisplayNames.TryGetValue(syncRootId, out var n) && !string.IsNullOrWhiteSpace(n) ? n : "CryptoMako";
+
+    private static bool IsLiveId(string id) => Live.ContainsKey(id);
+
+    private static bool IsLivePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        string full;
+        try { full = Path.GetFullPath(path); } catch { return false; }
+        return Live.Values.Any(v => string.Equals(v, full, StringComparison.OrdinalIgnoreCase));
+    }
 
     public static string BuildSyncRootId(string accountName)
     {
@@ -127,7 +151,7 @@ internal static class ShellSyncRoot
         var info = new Windows.Storage.Provider.StorageProviderSyncRootInfo
         {
             Id = syncRootId,
-            DisplayNameResource = "CryptoMako",
+            DisplayNameResource = DisplayNameFor(syncRootId),
             IconResource = ResolveShellIconResource(),
             Version = CloudFilesProvider.ProviderVersion,
             Path = folder,
@@ -247,7 +271,7 @@ internal static class ShellSyncRoot
             using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(
                 @"Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\" + syncRootId);
             if (key is null) return false;
-            key.SetValue("DisplayNameResource", "CryptoMako", Microsoft.Win32.RegistryValueKind.String);
+            key.SetValue("DisplayNameResource", DisplayNameFor(syncRootId), Microsoft.Win32.RegistryValueKind.String);
             key.SetValue("IconResource", ResolveShellIconResource(), Microsoft.Win32.RegistryValueKind.String);
             key.SetValue("UserSyncRootPath", syncRootPath, Microsoft.Win32.RegistryValueKind.String);
             key.SetValue("Version", CloudFilesProvider.ProviderVersion, Microsoft.Win32.RegistryValueKind.String);
@@ -279,6 +303,8 @@ internal static class ShellSyncRoot
     public static string TryCleanupOrphans(string syncRootPath, string accountName)
     {
         var notes = new List<string>();
+        // This vault is being torn down: it is no longer "live"; every OTHER live vault is kept.
+        Live.TryRemove(BuildSyncRootId(accountName), out _);
         var full = string.IsNullOrWhiteSpace(syncRootPath)
             ? ""
             : Path.GetFullPath(syncRootPath);
@@ -360,7 +386,7 @@ internal static class ShellSyncRoot
             foreach (var root in roots)
             {
                 var id = root.Id ?? "";
-                if (id.StartsWith(CloudFilesProvider.SyncRootIdPrefix, StringComparison.OrdinalIgnoreCase))
+                if (id.StartsWith(CloudFilesProvider.SyncRootIdPrefix, StringComparison.OrdinalIgnoreCase) && !IsLiveId(id))
                     ids.Add(id);
             }
             foreach (var id in ids)
@@ -413,6 +439,7 @@ internal static class ShellSyncRoot
             string full;
             try { full = Path.GetFullPath(dir); }
             catch { continue; }
+            if (IsLivePath(full)) continue; // another vault's live sync root
             if (seen.Add(full))
                 yield return full;
         }
@@ -429,6 +456,7 @@ internal static class ShellSyncRoot
         {
             if (!name.StartsWith(CloudFilesProvider.SyncRootIdPrefix, StringComparison.OrdinalIgnoreCase))
                 continue;
+            if (IsLiveId(name)) continue;
             try
             {
                 root.DeleteSubKeyTree(name, throwOnMissingSubKey: false);
@@ -472,6 +500,7 @@ internal static class ShellSyncRoot
                 (!string.IsNullOrEmpty(def) && def.StartsWith(CloudFilesProvider.SyncRootIdPrefix, StringComparison.OrdinalIgnoreCase))
                 || (!string.IsNullOrEmpty(target) && target.IndexOf("CryptoMako", StringComparison.OrdinalIgnoreCase) >= 0);
             if (!isCryptoMako) continue;
+            if ((!string.IsNullOrEmpty(def) && IsLiveId(def)) || IsLivePath(target)) continue; // another vault's pin
 
             try
             {
@@ -535,7 +564,7 @@ internal static class ShellSyncRoot
         {
             if (!name.StartsWith(CloudFilesProvider.SyncRootIdPrefix, StringComparison.OrdinalIgnoreCase))
                 continue;
-            if (name.Equals(keep, StringComparison.OrdinalIgnoreCase))
+            if (name.Equals(keep, StringComparison.OrdinalIgnoreCase) || IsLiveId(name))
                 continue;
             // Only drop keys that look like short smoke aliases (no SID segment) or point at
             // CryptoMako LocalAppData trees â€” never touch other providers.

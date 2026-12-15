@@ -13,22 +13,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public enum Tab { Vault, Backup, Settings }
 
     private readonly ISecretStore _secrets;
-    private VaultSession? _session;
-    private string _status = "locked";
     private string _log = "";
     private Tab _selectedTab = Tab.Vault;
     private string _password = "";
     private string _backupSource = "";
     private string _vaultFolder = Environment.MachineName;
     private bool _busy;
-    private S3ProbeResult? _probe;
-    private CancellationTokenSource? _monitorCts;
     private CancellationTokenSource? _backupSyncCts;
-    private bool _userWantsUnlocked;
-    private bool? _lastReachable;
-    private IExplorerViewer? _explorerViewer;
-    private string? _vaultMetadataFingerprint;
-    private bool _remoteChanged;
+    private readonly List<VaultController> _controllers = new();
+    private VaultController? _draft;
+    private string? _selectedId;
     private string _backupSourcesSummary = "(none)";
     private string _backupOverlapWarning = "";
     private double _backupProgressPercent;
@@ -44,18 +38,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string _backupEtaLabel = "";
     private string _backupCurrentSourceName = "";
 
+
     public MainViewModel(ISecretStore? secrets = null)
     {
         _secrets = secrets ?? CompositeSecretStore.Default;
-        Vaults = LoadVaultsSafe();
-        Settings = ActiveVault is { } active
-            ? VaultProfilesStore.SettingsFor(active, AppPaths.SettingsPath).Clone()
-            : File.Exists(AppPaths.SettingsPath)
-                ? VaultSettings.LoadFromFile(AppPaths.SettingsPath)
-                : new VaultSettings();
         Preferences = File.Exists(AppPaths.PreferencesPath)
             ? AppPreferences.Deserialize(File.ReadAllText(AppPaths.PreferencesPath))
             : new AppPreferences();
+        Vaults = LoadVaultsSafe();
+        _selectedId = Vaults.Default?.Id;
+        RebuildControllers();
         BackupSources = File.Exists(AppPaths.BackupSourcesPath)
             ? BackupSourcesStore.LoadFromFile(AppPaths.BackupSourcesPath)
             : new BackupSourcesStore();
@@ -66,22 +58,38 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             BackupSources.SaveToFile(AppPaths.BackupSourcesPath);
         RefreshBackupSourcesSummary();
         // Do not preload passphrase into the bindable Password field (crash-dump / UI lifetime).
-        // UnlockAsync / auto-reconnect read CRYPTOMAKO_PASSWORD from the secret store when empty.
     }
 
-    public VaultSettings Settings { get; private set; }
-
-    // ---- vault profiles (multi-vault) -------------------------------------
+    // ---- vaults (multi-vault: one controller per vault, several unlocked at once) ----
 
     /// <summary>All configured vaults (vaults.json). Vault #1 is the migrated settings.json.</summary>
     public VaultProfilesStore Vaults { get; private set; }
 
-    /// <summary>The vault this window unlocks / mounts (the default vault).</summary>
-    public VaultProfile? ActiveVault => Vaults.Default;
-
     public IReadOnlyList<VaultProfile> VaultProfiles => Vaults.Profiles;
 
+    /// <summary>One live controller per vault, in vaults.json order.</summary>
+    public IReadOnlyList<VaultController> Controllers => _controllers;
+
+    /// <summary>The vault shown in the Vault tab (its fields, Unlock/Lock, lamps). Never null.</summary>
+    public VaultController Selected =>
+        _controllers.FirstOrDefault(c => c.Id == _selectedId) ?? _controllers.FirstOrDefault() ?? Draft;
+
+    /// <summary>Before vault #1 exists: settings.json + legacy secret accounts (first save creates vault #1).</summary>
+    private VaultController Draft => _draft ??= MakeController(null,
+        File.Exists(AppPaths.SettingsPath) ? VaultSettings.LoadFromFile(AppPaths.SettingsPath) : new VaultSettings());
+
+    /// <summary>The selected vault's profile (null before vault #1 exists).</summary>
+    public VaultProfile? ActiveVault => Selected.Profile;
+
     public string ActiveVaultName => ActiveVault?.Name ?? "";
+
+    public VaultSettings Settings => Selected.Settings;
+
+    public VaultController? ControllerFor(string? id) => _controllers.FirstOrDefault(c => c.Id == id);
+
+    public bool AnyUnlocked => _controllers.Any(c => c.IsUnlocked) || (_draft?.IsUnlocked ?? false);
+
+    public int UnlockedCount => _controllers.Count(c => c.IsUnlocked);
 
     private static VaultProfilesStore LoadVaultsSafe()
     {
@@ -89,65 +97,334 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return new VaultProfilesStore(); }
     }
 
-    private string? VaultSecret(string baseAccount) => VaultSecrets.Get(_secrets, baseAccount, ActiveVault);
+    private VaultController MakeController(VaultProfile? profile, VaultSettings settings)
+    {
+        var c = new VaultController(profile, settings, _secrets, () => Preferences, AppendLog);
+        c.PropertyChanged += OnControllerPropertyChanged;
+        return c;
+    }
+
+    /// <summary>Keeps live controllers (and their sessions) for vaults that still exist; adds/removes the rest.</summary>
+    private void RebuildControllers()
+    {
+        var keep = new List<VaultController>();
+        foreach (var p in Vaults.Profiles)
+        {
+            var settings = VaultProfilesStore.SettingsFor(p, AppPaths.SettingsPath).Clone();
+            var existing = _controllers.FirstOrDefault(c => c.Id == p.Id);
+            if (existing is not null)
+            {
+                existing.Profile = p;
+                if (!existing.IsUnlocked) existing.Settings = settings;
+                keep.Add(existing);
+            }
+            else if (_draft is not null && p.UsesLegacyStorage)
+            {
+                // First save turned the draft into vault #1: keep its session.
+                _draft.Profile = p;
+                keep.Add(_draft);
+                _draft = null;
+            }
+            else
+                keep.Add(MakeController(p, settings));
+        }
+        foreach (var gone in _controllers.Where(c => !keep.Contains(c)))
+            gone.PropertyChanged -= OnControllerPropertyChanged;
+        _controllers.Clear();
+        _controllers.AddRange(keep);
+        if (_controllers.Count > 0 && _controllers.All(c => c.Id != _selectedId))
+            _selectedId = _controllers[0].Id;
+    }
+
+    /// <summary>Raised when any vault (not only the selected one) changes state.</summary>
+    public event EventHandler<VaultController>? VaultStateChanged;
+
+    private void OnControllerPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (sender is not VaultController c) return;
+        VaultStateChanged?.Invoke(this, c);
+        OnPropertyChanged(nameof(Controllers));
+        OnPropertyChanged(nameof(AnyUnlocked));
+        if (!ReferenceEquals(c, Selected)) return;
+        switch (e.PropertyName)
+        {
+            case nameof(VaultController.Status):
+                OnPropertyChanged(nameof(Status));
+                OnPropertyChanged(nameof(StatusTrayLabel));
+                break;
+            case nameof(VaultController.IsUnlocked):
+                OnPropertyChanged(nameof(IsUnlocked));
+                OnPropertyChanged(nameof(Session));
+                OnPropertyChanged(nameof(ProbeTrayLabel));
+                OnPropertyChanged(nameof(StatusTrayLabel));
+                break;
+            case nameof(VaultController.Busy):
+                OnPropertyChanged(nameof(Busy));
+                OnPropertyChanged(nameof(StatusTrayLabel));
+                break;
+            case nameof(VaultController.LastProbe):
+                OnPropertyChanged(nameof(LastProbe));
+                OnPropertyChanged(nameof(ProbeTrayLabel));
+                break;
+            case nameof(VaultController.RemoteChanged):
+                OnPropertyChanged(nameof(RemoteChanged));
+                OnPropertyChanged(nameof(RemoteChangeHint));
+                break;
+            case nameof(VaultController.ExplorerViewer):
+            case nameof(VaultController.IsExplorerViewerConnected):
+                OnPropertyChanged(nameof(ExplorerViewer));
+                OnPropertyChanged(nameof(IsExplorerViewerConnected));
+                break;
+        }
+    }
+
+    private string? VaultSecret(string baseAccount) => Selected.Secret(baseAccount);
 
     private void RaiseVaultsChanged()
     {
         OnPropertyChanged(nameof(Vaults));
         OnPropertyChanged(nameof(VaultProfiles));
+        OnPropertyChanged(nameof(Controllers));
+        OnPropertyChanged(nameof(Selected));
         OnPropertyChanged(nameof(ActiveVault));
         OnPropertyChanged(nameof(ActiveVaultName));
         OnPropertyChanged(nameof(Settings));
+        OnPropertyChanged(nameof(Status));
+        OnPropertyChanged(nameof(IsUnlocked));
+        OnPropertyChanged(nameof(LastProbe));
+        OnPropertyChanged(nameof(IsExplorerViewerConnected));
+        OnPropertyChanged(nameof(RemoteChanged));
+        OnPropertyChanged(nameof(RemoteChangeHint));
     }
 
-    /// <summary>Choose which vault to unlock / mount. Locks the current vault first.</summary>
-    public async Task SelectVaultAsync(string idOrName)
+    /// <summary>Choose which vault the Vault tab shows. Other vaults stay unlocked (multi-vault).</summary>
+    public Task SelectVaultAsync(string idOrName)
     {
         var target = Vaults.Find(idOrName);
-        if (target.Id == ActiveVault?.Id) return;
-        if (IsUnlocked) await LockAsync();
-        Vaults.Use(target.Id);
+        if (target.Id == _selectedId) return Task.CompletedTask;
+        _selectedId = target.Id;
+        Vaults.Use(target.Id); // remembered as the default for the CLI and next launch
         Vaults.Save(AppPaths.VaultsPath);
-        Settings = VaultProfilesStore.SettingsFor(target, AppPaths.SettingsPath).Clone();
+        Password = "";
         RaiseVaultsChanged();
-        AppendLog($"vault: {target.Name}");
+        return Task.CompletedTask;
     }
 
     /// <summary>Add a vault (name defaults to the bucket). Secrets are stored per vault.</summary>
-    public VaultProfile AddVault(string? name, VaultSettings settings, string? password = null, string? secretKey = null)
+    public VaultProfile AddVault(string? name, VaultSettings settings, string? password = null, string? secretKey = null,
+        bool removeFromPcWhenLocked = false)
     {
         var p = Vaults.Add(name, settings);
+        p.RemoveFromMacWhenLocked = removeFromPcWhenLocked;
         if (Vaults.Profiles.Count == 1) Vaults.DefaultVaultId = p.Id;
         Vaults.Save(AppPaths.VaultsPath);
         if (!string.IsNullOrEmpty(password)) VaultSecrets.Set(_secrets, SecretAccounts.Password, p, password);
         if (!string.IsNullOrEmpty(secretKey)) VaultSecrets.Set(_secrets, SecretAccounts.SecretKey, p, secretKey);
+        RebuildControllers();
+        ControllerFor(p.Id)?.StartConnectivityMonitor();
         RaiseVaultsChanged();
         AppendLog($"added vault \"{p.Name}\"");
         return p;
+    }
+
+/// <summary>Object store for connection fields that are not saved yet (Add Vault window).</summary>
+    public IObjectStore OpenStoreFor(VaultSettings settings, string? secretKey)
+    {
+        if (settings.IsLocal)
+        {
+            if (string.IsNullOrWhiteSpace(settings.LocalVaultPath))
+                throw new InvalidOperationException("Choose the vault folder.");
+            return new DirectoryObjectStore(Path.GetFullPath(settings.LocalVaultPath));
+        }
+        if (string.IsNullOrWhiteSpace(settings.Endpoint) || string.IsNullOrWhiteSpace(settings.Bucket))
+            throw new InvalidOperationException("Enter the endpoint and bucket.");
+        if (string.IsNullOrWhiteSpace(settings.AccessKey))
+            throw new InvalidOperationException("Enter the access key ID.");
+        if (string.IsNullOrEmpty(secretKey))
+            throw new InvalidOperationException("Enter the secret access key.");
+        return VaultController.OpenS3Store(settings, secretKey, Preferences, _secrets.GetSecret(SecretAccounts.ProxyPassword));
+    }
+
+    /// <summary>
+    /// Add Vault window (macOS 1.2.x): open an existing format-8 vault (checked with the password before it is
+    /// saved) or create a new one (empty location only, write preflight first, then the normal unlock path).
+    /// The new vault is unlocked afterwards. Returns the saved profile.
+    /// </summary>
+    public async Task<VaultProfile> AddVaultFromWindowAsync(AddVaultRequest r, CancellationToken ct = default)
+    {
+        var settings = r.Settings.Clone();
+        settings.NormalizeForSave();
+        // Name rules are checked before anything touches the storage.
+        var name = string.IsNullOrWhiteSpace(r.Name)
+            ? VaultProfilesStore.SuggestName(settings, Vaults.Profiles.Select(p => p.Name))
+            : r.Name.Trim();
+        if (Vaults.Profiles.Any(p => string.Equals(p.Name.Replace(" ", ""), name.Replace(" ", ""), StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException($"A vault named \"{name}\" already exists.");
+        var store = OpenStoreFor(settings, settings.IsLocal ? null : r.SecretKey);
+        try
+        {
+            if (r.Mode == AddVaultMode.CreateNew)
+            {
+                if (VaultCreator.PasswordProblem(r.Password, r.ConfirmPassword) is { } problem)
+                    throw new VaultCreator.CreateException(VaultCreator.CreateException.Kind.WeakPassword, problem);
+                if (settings.IsLocal) Directory.CreateDirectory(Path.GetFullPath(settings.LocalVaultPath));
+                AppendLog($"creating vault \"{name}\" at {(settings.IsLocal ? settings.LocalVaultPath : settings.Bucket + "/" + settings.NormalizedPrefix)}…");
+                var created = await VaultCreator.CreateAsync(store, settings.NormalizedPrefix, r.Password,
+                    bucket: settings.IsLocal ? null : settings.Bucket, rootLabel: name, ct: ct);
+                await created.DisposeAsync();
+            }
+            else
+            {
+                var (probe, _) = await VaultCreator.ProbeAsync(store, settings.NormalizedPrefix, ct);
+                if (probe != VaultCreator.ProbeResult.ExistingVault)
+                    throw new InvalidOperationException(probe == VaultCreator.ProbeResult.Empty
+                        ? "No vault found at this location (no vault.cryptomator). Check the prefix, or choose Create New Vault."
+                        : "Only part of a vault was found here (vault.cryptomator missing). Nothing was changed.");
+                if (!string.IsNullOrEmpty(r.Password))
+                {
+                    var check = await VaultSession.UnlockAsync(store, settings.NormalizedPrefix, r.Password, ct: ct);
+                    await check.DisposeAsync();
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not VaultCreator.CreateException && !settings.IsLocal)
+        {
+            throw new InvalidOperationException(S3ErrorExplainer.HumanReadable(ex, settings.Bucket), ex);
+        }
+        finally
+        {
+            (store as IDisposable)?.Dispose();
+        }
+
+        var p = AddVault(name, settings, r.SavePassword ? r.Password : null, settings.IsLocal ? null : r.SecretKey,
+            r.RemoveFromPcWhenLocked);
+        await SelectVaultAsync(p.Id);
+        if (!string.IsNullOrEmpty(r.Password))
+            await UnlockVaultAsync(p.Id, r.Password, ct);
+        AddVaultDraft.Delete(AppPaths.AddVaultDraftPath);
+        return p;
+    }
+
+    /// <summary>
+    /// "Back Up Vault Key…": copies masterkey.cryptomator + vault.cryptomator (both still encrypted with the vault
+    /// password) into a dated folder. Works while locked. Returns the folder.
+    /// </summary>
+    public async Task<string> BackUpVaultKeyAsync(string? id, string destinationParent, CancellationToken ct = default)
+    {
+        var c = (id is null ? Selected : ControllerFor(id)) ?? throw new InvalidOperationException("No such vault.");
+        var store = c.OpenStore();
+        try
+        {
+            var dir = await VaultKeyBackup.BackUpAsync(store, c.Settings.NormalizedPrefix, c.Name, destinationParent, ct: ct)
+                .ConfigureAwait(false);
+            AppendLog($"[{c.Name}] vault key backed up to {dir}");
+            return dir;
+        }
+        catch (Exception ex) when (!c.Settings.IsLocal)
+        {
+            throw new InvalidOperationException(S3ErrorExplainer.HumanReadable(ex, c.Settings.Bucket), ex);
+        }
+        finally
+        {
+            (store as IDisposable)?.Dispose();
+        }
     }
 
     public void RenameVault(string idOrName, string newName)
     {
         var p = Vaults.Rename(idOrName, newName);
         Vaults.Save(AppPaths.VaultsPath);
+        RebuildControllers();
         RaiseVaultsChanged();
         AppendLog($"renamed vault → \"{p.Name}\"");
+    }
+
+    /// <summary>Per-vault "Remove from this PC when locked" (vaults.json removeFromMacWhenLocked).</summary>
+    public void SetRemoveWhenLocked(string idOrName, bool on)
+    {
+        var p = Vaults.Find(idOrName);
+        if (p.RemoveFromMacWhenLocked == on) return;
+        p.RemoveFromMacWhenLocked = on;
+        Vaults.Save(AppPaths.VaultsPath);
+        RaiseVaultsChanged();
+        AppendLog($"[{p.Name}] remove from this PC when locked: {(on ? "on" : "off")}");
     }
 
     /// <summary>Remove a vault profile and its stored secrets. Nothing on the storage is deleted.</summary>
     public async Task RemoveVaultAsync(string idOrName)
     {
         var p = Vaults.Find(idOrName);
-        var wasActive = p.Id == ActiveVault?.Id;
-        if (wasActive && IsUnlocked) await LockAsync();
+        if (ControllerFor(p.Id) is { } c)
+        {
+            c.StopConnectivityMonitor();
+            if (c.IsUnlocked) await LockVaultAsync(p.Id, respectRemoveSetting: false);
+        }
         Vaults.Remove(p.Id);
         Vaults.Save(AppPaths.VaultsPath);
         VaultSecrets.DeleteAll(_secrets, p);
-        if (wasActive && ActiveVault is { } next)
-            Settings = VaultProfilesStore.SettingsFor(next, AppPaths.SettingsPath).Clone();
+        RebuildControllers();
         RaiseVaultsChanged();
         AppendLog($"removed vault \"{p.Name}\" (nothing on the storage was deleted)");
     }
+
+    /// <summary>
+    /// Host hook for Lock with "Remove from this PC when locked" (Desktop: wait for Explorer write-backs,
+    /// ask Keep Waiting / Lock Without Removing / Cancel Lock, remove the sync root). When null or the
+    /// setting is off, Lock only disconnects (today's behavior).
+    /// </summary>
+    public Func<VaultController, LockRemovalPurpose, Task<LockRemovalOutcome>>? LockRemovalHandler { get; set; }
+
+    /// <summary>Lock one vault. Returns false when the user cancelled the lock.</summary>
+    public async Task<bool> LockVaultAsync(string? id, bool respectRemoveSetting = true, LockRemovalPurpose purpose = LockRemovalPurpose.Lock)
+    {
+        var c = id is null ? Selected : ControllerFor(id) ?? (_draft?.Id == id ? _draft : null);
+        if (c is null) return true;
+        if (respectRemoveSetting && c.RemoveWhenLocked && LockRemovalHandler is { } handler)
+        {
+            var outcome = await handler(c, purpose);
+            switch (outcome.Kind)
+            {
+                case LockRemovalOutcomeKind.Cancelled:
+                    AppendLog($"[{c.Name}] lock cancelled — still unlocked");
+                    return false;
+                case LockRemovalOutcomeKind.Removed:
+                    AppendLog(outcome.PreservedAt is null
+                        ? $"[{c.Name}] locked and removed from this PC"
+                        : $"[{c.Name}] locked and removed from this PC; unsynced files kept in {outcome.PreservedAt}");
+                    break;
+                case LockRemovalOutcomeKind.LockedKeepingOnPc:
+                    AppendLog($"[{c.Name}] locked without removing (pending changes stay on this PC)");
+                    break;
+                case LockRemovalOutcomeKind.LockedRemovalFailed:
+                    AppendLog($"[{c.Name}] locked, but removing it from this PC failed: {outcome.Error}");
+                    break;
+            }
+            CancelBackupSyncFor(c);
+            if (c.IsUnlocked) await c.LockSessionAsync();
+            return true;
+        }
+        CancelBackupSyncFor(c);
+        await c.LockSessionAsync();
+        return true;
+    }
+
+    /// <summary>Lock every unlocked vault (tray "Lock All"). Returns false if any lock was cancelled.</summary>
+    public async Task<bool> LockAllAsync(LockRemovalPurpose purpose = LockRemovalPurpose.Lock)
+    {
+        var ok = true;
+        foreach (var c in _controllers.ToList())
+            if (c.IsUnlocked || (purpose == LockRemovalPurpose.Quit && c.RemoveWhenLocked))
+                ok &= await LockVaultAsync(c.Id, purpose: purpose);
+        if (_draft?.IsUnlocked == true) await _draft.LockSessionAsync();
+        return ok;
+    }
+
+    public async Task UnlockVaultAsync(string id, string? password = null, CancellationToken ct = default)
+    {
+        var c = ControllerFor(id) ?? throw new InvalidOperationException("No such vault.");
+        await c.UnlockAsync(password, ct);
+    }
+
     public AppPreferences Preferences { get; private set; }
     /// <summary>Windows-local list (backup-sources.json); not settings.json.</summary>
     public BackupSourcesStore BackupSources { get; private set; }
@@ -272,19 +549,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public bool IsBackupProgressVisible => IsBackupSyncRunning || BackupProgressPercent > 0 || !string.IsNullOrEmpty(BackupPhase);
 
     /// <summary>True when vault.cryptomator fingerprint changed since unlock (no merge).</summary>
-    public bool RemoteChanged
-    {
-        get => _remoteChanged;
-        private set
-        {
-            if (_remoteChanged != value)
-            {
-                _remoteChanged = value;
-                OnPropertyChanged();
-                OnPropertyChanged(nameof(RemoteChangeHint));
-            }
-        }
-    }
+    /// <summary>True when the selected vault's vault.cryptomator fingerprint changed since unlock (no merge).</summary>
+    public bool RemoteChanged => Selected.RemoteChanged;
 
     public string RemoteChangeHint =>
         RemoteChanged ? "remote changed — remount/refresh" : "";
@@ -295,10 +561,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         set { if (_selectedTab != value) { _selectedTab = value; OnPropertyChanged(); } }
     }
 
+    /// <summary>Selected vault's status line; Backup results are written there too.</summary>
     public string Status
     {
-        get => _status;
-        private set { if (_status != value) { _status = value; OnPropertyChanged(); OnPropertyChanged(nameof(StatusTrayLabel)); } }
+        get => Selected.Status;
+        private set { if (Selected.Status != value) { Selected.Status = value; } }
     }
 
     public string Log
@@ -325,51 +592,45 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         set { if (_vaultFolder != value) { _vaultFolder = value; OnPropertyChanged(); } }
     }
 
+    /// <summary>True while a Backup/Sync run or the selected vault is working.</summary>
     public bool Busy
     {
-        get => _busy;
+        get => _busy || Selected.Busy;
         private set { if (_busy != value) { _busy = value; OnPropertyChanged(); OnPropertyChanged(nameof(StatusTrayLabel)); } }
     }
 
-    public bool IsUnlocked => _session is not null;
+    /// <summary>Selected vault unlocked.</summary>
+    public bool IsUnlocked => Selected.IsUnlocked;
 
-    /// <summary>Live vault session while unlocked; null when locked.</summary>
-    public VaultSession? Session => _session;
+    /// <summary>Selected vault's live session while unlocked; null when locked.</summary>
+    public VaultSession? Session => Selected.Session;
 
-    public string StatusTrayLabel =>
-        Busy ? "busy…" : (IsUnlocked ? "unlocked" : Status);
-
-    /// <summary>Optional soft CfAPI viewer. Bound by Desktop/CLI after a successful sync-root Connect.</summary>
-    public IExplorerViewer? ExplorerViewer
+    public string StatusTrayLabel
     {
-        get => _explorerViewer;
-        set
+        get
         {
-            if (!ReferenceEquals(_explorerViewer, value))
+            if (Busy) return "busy…";
+            if (_controllers.Count > 1)
             {
-                _explorerViewer = value;
-                OnPropertyChanged();
-                OnPropertyChanged(nameof(IsExplorerViewerConnected));
+                var n = UnlockedCount;
+                return n == 0 ? "all locked" : $"{n} of {_controllers.Count} unlocked";
             }
+            return IsUnlocked ? "unlocked" : Status;
         }
     }
 
-    /// <summary>True when a bound soft CfAPI viewer reports connected.</summary>
-    public bool IsExplorerViewerConnected => _explorerViewer?.IsConnected == true;
-
-    /// <summary>Bind (or clear) the live soft CfAPI provider so Lock can Disconnect it.</summary>
-    public void BindExplorerViewer(IExplorerViewer? viewer)
+    /// <summary>Selected vault's soft CfAPI viewer.</summary>
+    public IExplorerViewer? ExplorerViewer
     {
-        ExplorerViewer = viewer;
-        if (viewer is null)
-            AppendLog("CfAPI viewer cleared");
-        else if (viewer.IsConnected)
-            AppendLog("CfAPI viewer bound (connected)");
-        else
-            AppendLog("CfAPI viewer bound");
+        get => Selected.ExplorerViewer;
+        set => Selected.BindExplorerViewer(value);
     }
 
-    /// <summary>True while a Backup Sync run is cancellable via Lock.</summary>
+    public bool IsExplorerViewerConnected => Selected.IsExplorerViewerConnected;
+
+    /// <summary>Bind (or clear) the selected vault's live soft CfAPI provider so Lock can Disconnect it.</summary>
+    public void BindExplorerViewer(IExplorerViewer? viewer) => Selected.BindExplorerViewer(viewer);
+
     public bool IsBackupSyncRunning =>
         _backupSyncCts is not null && !_backupSyncCts.IsCancellationRequested;
 
@@ -392,11 +653,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    public S3ProbeResult? LastProbe
-    {
-        get => _probe;
-        private set { _probe = value; OnPropertyChanged(); OnPropertyChanged(nameof(ProbeTrayLabel)); }
-    }
+    public S3ProbeResult? LastProbe => Selected.LastProbe;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -418,13 +675,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             if (ActiveVault is null)
             {
                 Vaults = LoadVaultsSafe();
+                RebuildControllers();
                 RaiseVaultsChanged();
             }
         }
         Preferences.ClampSyncWorkers();
         Directory.CreateDirectory(Path.GetDirectoryName(AppPaths.PreferencesPath)!);
         File.WriteAllText(AppPaths.PreferencesPath, Preferences.Serialize());
-        AppendLog($"saved settings → {AppPaths.SettingsPath}");
+        AppendLog($"saved settings → {(ActiveVault is { UsesLegacyStorage: false } ? AppPaths.VaultsPath : AppPaths.SettingsPath)}");
         // Bandwidth cap applies live to a running Sync; workers/excludes need the next Sync.
         var live = Volatile.Read(ref _liveBandwidthLimiter);
         if (live is not null)
@@ -436,6 +694,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    /// <summary>Save the selected vault's passphrase (and optionally its S3 secret key) to Credential Manager.</summary>
     public void SavePasswordToStore()
     {
         if (string.IsNullOrEmpty(Password))
@@ -445,78 +704,40 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         AppendLog($"saved {SecretAccounts.Password} to {(WindowsCredentialStore.IsSupported ? "Credential Manager" : "process env")}");
     }
 
+    /// <summary>Save the selected vault's S3 secret key (per vault, never in JSON).</summary>
+    public void SaveSecretKeyToStore(string secretKey)
+    {
+        if (string.IsNullOrWhiteSpace(secretKey))
+            throw new InvalidOperationException("secret key empty");
+        VaultSecrets.Set(_secrets, SecretAccounts.SecretKey, ActiveVault, secretKey.Trim());
+        AppendLog($"saved {SecretAccounts.SecretKey} for \"{Selected.Name}\"");
+    }
+
+    /// <summary>Unlock the selected vault (other unlocked vaults stay unlocked).</summary>
     public async Task UnlockAsync(CancellationToken ct = default)
     {
-        Busy = true;
+        var password = Password;
         try
         {
-            await LockAsync(clearWantUnlocked: false);
-            var password = string.IsNullOrEmpty(Password)
-                ? VaultSecret(SecretAccounts.Password)
-                : Password;
-            if (string.IsNullOrEmpty(password))
-                throw new InvalidOperationException("vault password required");
-
-            if (Settings.IsLocal)
-            {
-                if (string.IsNullOrWhiteSpace(Settings.LocalVaultPath))
-                    throw new InvalidOperationException("localVaultPath required");
-                _session = VaultSession.UnlockLocal(Settings.LocalVaultPath, password);
-            }
-            else
-            {
-                var secretKey = VaultSecret(SecretAccounts.SecretKey)
-                    ?? throw new InvalidOperationException("CRYPTOMAKO_SECRET_KEY required");
-                var proxyPass = _secrets.GetSecret(SecretAccounts.ProxyPassword);
-                var s3 = S3Settings.From(
-                    Settings.Endpoint, Settings.Region, Settings.Bucket,
-                    Settings.AccessKey, secretKey, Settings.PathStyle);
-                var http = S3ObjectStore.CreateHttpClient(Preferences, proxyPass);
-                var store = new S3ObjectStore(s3, http, ownsHttpClient: true);
-                _session = await VaultSession.UnlockAsync(store, Settings.NormalizedPrefix, password, ct: ct);
-            }
-
-            _userWantsUnlocked = true;
-            Password = ""; // passphrase only needed for unlock; store keeps it if saved
-            Status = $"unlocked format={_session.Metadata.Format} {_session.RootPath}";
-            OnPropertyChanged(nameof(IsUnlocked));
-            OnPropertyChanged(nameof(ProbeTrayLabel));
-            OnPropertyChanged(nameof(StatusTrayLabel));
-            AppendLog(Status);
-            await CaptureVaultMetadataFingerprintAsync(ct);
-        }
-        catch (Exception ex)
-        {
-            Status = "locked";
-            AppendLog("unlock failed: " + ex.Message.Replace('\n', ' '));
-            throw;
+            await Selected.UnlockAsync(password, ct);
         }
         finally
         {
-            Busy = false;
+            Password = ""; // passphrase only needed for unlock; store keeps it if saved
         }
     }
 
-    public Task LockAsync(bool clearWantUnlocked = true)
+    /// <summary>Lock the selected vault (honors "Remove from this PC when locked").</summary>
+    public async Task LockAsync(bool clearWantUnlocked = true)
     {
-        // Platforms Lock High: cancel Backup Sync, then disconnect CfAPI viewer.
-        // CredMan / secret-store wipe is deferred - do not call DeleteSecret here.
-        CancelBackupSync();
-        DisconnectExplorerViewer();
-
-        _session?.Dispose();
-        _session = null;
-        Password = ""; // drop UI passphrase copy (CredMan wipe is deferred; in-process only)
-        _vaultMetadataFingerprint = null;
-        RemoteChanged = false;
-        if (clearWantUnlocked)
-            _userWantsUnlocked = false;
-        Status = "locked";
-        OnPropertyChanged(nameof(IsUnlocked));
-            OnPropertyChanged(nameof(ProbeTrayLabel));
-        OnPropertyChanged(nameof(StatusTrayLabel));
-        OnPropertyChanged(nameof(IsBackupSyncRunning));
-        return Task.CompletedTask;
+        Password = "";
+        if (!clearWantUnlocked)
+        {
+            CancelBackupSyncFor(Selected);
+            await Selected.LockSessionAsync(clearWantUnlocked: false);
+            return;
+        }
+        await LockVaultAsync(Selected.Id.Length == 0 ? null : Selected.Id);
     }
 
     /// <summary>Cancel an in-flight Backup Sync (no-op if idle). Does not wipe CredMan.</summary>
@@ -528,234 +749,61 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         AppendLog("Backup Sync cancel requested");
     }
 
-    /// <summary>Disconnect soft CfAPI viewer if connected, then clear the binding. Does not unregister the sync root.</summary>
-    public void DisconnectExplorerViewer()
+    private readonly HashSet<string> _backupSyncVaultIds = new();
+
+    /// <summary>Lock High for one vault: cancel the running Backup/Sync if it writes into that vault.</summary>
+    private void CancelBackupSyncFor(VaultController c)
     {
-        var viewer = _explorerViewer;
-        if (viewer is null) return;
-        try
-        {
-            if (viewer.IsConnected)
-            {
-                viewer.Disconnect();
-                AppendLog("CfAPI viewer disconnected");
-            }
-        }
-        catch (Exception ex)
-        {
-            AppendLog("CfAPI disconnect: " + ex.Message.Replace('\n', ' '));
-        }
-        finally
-        {
-            // Clear so the next Connect re-binds a live provider (Lock High complete).
-            if (ReferenceEquals(_explorerViewer, viewer))
-                ExplorerViewer = null;
-        }
+        bool hit;
+        lock (_backupSyncVaultIds) hit = _backupSyncVaultIds.Count == 0 || _backupSyncVaultIds.Contains(c.Id);
+        if (hit && IsBackupSyncRunning) CancelBackupSync();
     }
 
-    /// <summary>
-    /// Periodic S3 probe (≈20s). When <see cref="VaultSettings.AutoReconnect"/> is on and the
-    /// user previously unlocked (or auto-reconnect was enabled at launch), recover after outages.
-    /// </summary>
+    /// <summary>Disconnect the selected vault's soft CfAPI viewer. Does not unregister the sync root.</summary>
+    public void DisconnectExplorerViewer() => Selected.DisconnectExplorerViewer();
+
+    /// <summary>Start the ≈20 s probe / automatic connect monitor for every vault.</summary>
     public void StartConnectivityMonitor()
     {
-        StopConnectivityMonitor();
-        var cts = new CancellationTokenSource();
-        _monitorCts = cts;
-        _ = Task.Run(async () =>
-        {
-            while (!cts.IsCancellationRequested)
-            {
-                try
-                {
-                    await ProbeEndpointOnceAsync(cts.Token).ConfigureAwait(false);
-                    await Task.Delay(TimeSpan.FromSeconds(20), cts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    AppendLog("connectivity monitor: " + ex.Message.Replace('\n', ' '));
-                    try { await Task.Delay(TimeSpan.FromSeconds(20), cts.Token).ConfigureAwait(false); }
-                    catch (OperationCanceledException) { break; }
-                }
-            }
-        }, cts.Token);
+        foreach (var c in _controllers) c.StartConnectivityMonitor();
+        if (_controllers.Count == 0) Draft.StartConnectivityMonitor();
     }
 
     public void StopConnectivityMonitor()
     {
-        try { _monitorCts?.Cancel(); } catch { /* ignore */ }
-        _monitorCts?.Dispose();
-        _monitorCts = null;
+        foreach (var c in _controllers) c.StopConnectivityMonitor();
+        _draft?.StopConnectivityMonitor();
     }
 
-    /// <summary>Call when the auto-reconnect checkbox is toggled (persists via SaveSettings).</summary>
+    /// <summary>Selected vault's "Automatic connect / reconnect" toggled (persists via SaveSettings).</summary>
     public async Task OnAutoReconnectChangedAsync(CancellationToken ct = default)
     {
         SaveSettings();
-        if (Settings.AutoReconnect)
-        {
-            _userWantsUnlocked = true;
-            await AttemptAutoUnlockAsync("preference", ct);
-        }
-        StartConnectivityMonitor();
+        await Selected.OnAutoReconnectChangedAsync(ct);
     }
 
-    /// <summary>Launch hook: start monitor; if autoReconnect, try unlock once.</summary>
+    /// <summary>Launch hook: start monitors; each vault with automatic connect tries to unlock once.</summary>
     public async Task InitializeConnectivityAsync(CancellationToken ct = default)
     {
-        StartConnectivityMonitor();
-        if (Settings.AutoReconnect)
-        {
-            _userWantsUnlocked = true;
-            await AttemptAutoUnlockAsync("launch", ct);
-        }
+        var all = _controllers.Count == 0 ? new List<VaultController> { Draft } : _controllers.ToList();
+        await Task.WhenAll(all.Select(c => c.InitializeConnectivityAsync(ct)));
     }
 
-    private int _probeInFlight;
+    /// <summary>Vaults that start locked with "Remove from this PC when locked" (launch cleanup, macOS 1.2.3).</summary>
+    public IReadOnlyList<VaultController> VaultsToCleanAtLaunch(Func<VaultController, bool> locationPresent) =>
+        _controllers.Where(c => !c.IsUnlocked && LockRemovalPolicy.ShouldRemoveAtLaunch(
+            c.RemoveWhenLocked, willAutoUnlock: c.Settings.AutoReconnect, locationPresent(c))).ToList();
 
-    private async Task ProbeEndpointOnceAsync(CancellationToken ct)
-    {
-        if (Settings.IsLocal)
-        {
-            _lastReachable = null;
-            return;
-        }
 
-        // Debounce overlapping auto-probes (manual ProbeAsync sets Busy separately).
-        if (Interlocked.CompareExchange(ref _probeInFlight, 1, 0) != 0)
-            return;
-        try
-        {
-            var secretKey = VaultSecret(SecretAccounts.SecretKey);
-            var proxyPass = _secrets.GetSecret(SecretAccounts.ProxyPassword);
-            S3ProbeResult result;
-            try
-            {
-                result = await S3Probe.ProbeAsync(Settings, secretKey, Preferences, proxyPass, ct).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                result = new S3ProbeResult
-                {
-                    Dns = ProbeLamp.Fail,
-                    Tcp = ProbeLamp.Fail,
-                    Https = ProbeLamp.Fail,
-                    List = ProbeLamp.Fail,
-                    Detail = ex.Message,
-                };
-            }
+    public Task ProbeAsync(CancellationToken ct = default) => Selected.ProbeAsync(ct);
 
-            // Auto probe updates the same lamps as the manual Probe S3 button (macOS parity).
-            LastProbe = result;
+    public Task CheckRemoteChangeAsync(CancellationToken ct = default) => Selected.CheckRemoteChangeAsync(ct);
 
-            // Reachable = TCP ok and HTTPS not failed (list may still fail without credentials).
-            var ok = result.Tcp == ProbeLamp.Ok
-                     && result.Https is not ProbeLamp.Fail
-                     && result.Dns is not ProbeLamp.Fail;
 
-            var previous = _lastReachable;
-            _lastReachable = ok;
-
-            if (ok)
-            {
-                if (previous == false)
-                {
-                    AppendLog("S3 endpoint reachable again");
-                    await AttemptAutoUnlockAsync("reconnect", ct).ConfigureAwait(false);
-                }
-            }
-            else if (previous != false)
-            {
-                AppendLog("No connectivity to S3 endpoint — check VPN or internet");
-            }
-
-            if (IsUnlocked)
-                await CheckRemoteChangeAsync(ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _probeInFlight, 0);
-        }
-    }
-
-    private async Task AttemptAutoUnlockAsync(string reason, CancellationToken ct)
-    {
-        // Match macOS: gate on shared VaultSettings.autoReconnect (no new keys).
-        if (!Settings.AutoReconnect || !_userWantsUnlocked || IsUnlocked || Busy)
-            return;
-        if (!Settings.IsLocal && _lastReachable == false)
-            return;
-
-        // Soft preflight — stay Locked with a clear status; never wipe CredMan.
-        var hasPassword = !string.IsNullOrEmpty(Password)
-            || !string.IsNullOrEmpty(VaultSecret(SecretAccounts.Password));
-        if (!hasPassword)
-        {
-            Status = "locked";
-            AppendLog("Automatic unlock skipped — no passphrase in Credential Manager");
-            return;
-        }
-        if (Settings.IsLocal)
-        {
-            if (string.IsNullOrWhiteSpace(Settings.LocalVaultPath))
-            {
-                Status = "locked";
-                AppendLog("Automatic unlock skipped — localVaultPath not set");
-                return;
-            }
-        }
-        else if (string.IsNullOrWhiteSpace(Settings.Endpoint)
-                 || string.IsNullOrWhiteSpace(Settings.Bucket)
-                 || string.IsNullOrEmpty(VaultSecret(SecretAccounts.SecretKey)))
-        {
-            Status = "locked";
-            AppendLog("Automatic unlock skipped — S3 settings or CRYPTOMAKO_SECRET_KEY incomplete");
-            return;
-        }
-
-        AppendLog(reason == "reconnect" ? "Reconnecting to vault…" : "Automatic unlock…");
-        try
-        {
-            await UnlockAsync(ct).ConfigureAwait(false);
-        }
-        catch
-        {
-            // UnlockAsync already set Status=locked and logged; soft-fail stays Locked.
-        }
-    }
-
-    public async Task ProbeAsync(CancellationToken ct = default)
-    {
-        Busy = true;
-        try
-        {
-            var secretKey = VaultSecret(SecretAccounts.SecretKey);
-            var proxyPass = _secrets.GetSecret(SecretAccounts.ProxyPassword);
-            LastProbe = await S3Probe.ProbeAsync(Settings, secretKey, Preferences, proxyPass, ct);
-            AppendLog($"probe dns={LastProbe.Dns} tcp={LastProbe.Tcp} https={LastProbe.Https} list={LastProbe.List} {LastProbe.Detail}");
-            if (IsUnlocked)
-                await CheckRemoteChangeAsync(ct);
-        }
-        finally
-        {
-            Busy = false;
-        }
-    }
-
-    /// <summary>
-    /// Run Backup/Sync for one source (<paramref name="sourceId"/>) or all persisted sources when null.
-    /// Soft-warn was at add time; Sync hard-fails on nested overlap.
-    /// If the list is empty and <paramref name="sourceId"/> is null, falls back to the single
-    /// BackupSource / VaultFolder fields (CLI/desktop one-shot).
-    /// </summary>
     public async Task SyncAsync(string? sourceId = null, CancellationToken ct = default)
     {
-        if (_session is null)
-            throw new InvalidOperationException("unlock vault first");
+        if (!AnyUnlocked)
+            throw new InvalidOperationException("unlock a vault first");
 
         // Re-read backup-sources.json every Sync Now so adds/removes after Unlock are never stale.
         if (File.Exists(AppPaths.BackupSourcesPath))
@@ -799,6 +847,35 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         sources = PrepareBackupSourcesForSync(sources);
         BackupPathOverlap.ThrowIfOverlapping(sources);
 
+        // Per-source destination vault (macOS 1.0.24/1.2.0): removed destinations and locked vaults
+        // are skipped with a note, never silently redirected to another vault.
+        var plan = new List<(global::CryptoMako.Vault.BackupSource Src, VaultController Dest)>();
+        foreach (var src in sources)
+        {
+            var profile = src.ResolveDestination(Vaults.Profiles);
+            var dest = profile is null ? (_controllers.Count == 0 && _draft is not null ? _draft : null) : ControllerFor(profile.Id);
+            if (dest is null)
+            {
+                AppendLog($"skipped {src.VaultFolderName}: its destination vault was removed (pick a vault for it)");
+                continue;
+            }
+            if (dest.Session is null)
+            {
+                AppendLog($"skipped {src.VaultFolderName}: vault \"{dest.Name}\" is locked");
+                continue;
+            }
+            plan.Add((src, dest));
+        }
+        if (plan.Count == 0)
+            throw new InvalidOperationException(sources.Count == 1
+                ? "Unlock the destination vault of this source first."
+                : "None of the sources' destination vaults are unlocked.");
+        lock (_backupSyncVaultIds)
+        {
+            _backupSyncVaultIds.Clear();
+            foreach (var (_, d) in plan) _backupSyncVaultIds.Add(d.Id);
+        }
+
         Busy = true;
         var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var prev = Interlocked.Exchange(ref _backupSyncCts, linked);
@@ -817,27 +894,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             var syncProgress = new Progress<BackupSyncProgressUpdate>(ApplyBackupProgress);
             var mode = AppPreferences.NormalizeBackupTransferMode(Preferences.BackupTransferMode);
             var modeVerb = mode == AppPreferences.BackupTransferModeSync ? "Sync" : "Backup";
-            AppendLog($"{modeVerb.ToLowerInvariant()} mode ({mode}) starting for {sources.Count} source(s)");
+            AppendLog($"{modeVerb.ToLowerInvariant()} mode ({mode}) starting for {plan.Count} source(s)");
             var uploaded = 0;
             var skipped = 0;
             var scanned = 0;
             var deleted = 0;
             long bytes = 0;
             long bytesScanned = 0;
-            foreach (var src in sources)
+            foreach (var (src, dest) in plan)
             {
                 linked.Token.ThrowIfCancellationRequested();
-                AppendLog($"{modeVerb.ToLowerInvariant()} source {src.VaultFolderName} -> {src.Path}");
+                var destSession = dest.Session
+                    ?? throw new InvalidOperationException($"vault \"{dest.Name}\" was locked during the run");
+                AppendLog($"{modeVerb.ToLowerInvariant()} source {src.VaultFolderName} -> {src.Path} → vault \"{dest.Name}\"");
                 BackupPhase = "scanning";
-                BackupCurrentSourceName = src.VaultFolderName;
+                BackupCurrentSourceName = src.VaultFolderName + " → " + dest.Name;
                 BackupCurrentPath = src.Path;
                 BackupProgressLabel = "Counting local files...";
                 var result = await engine.SyncAsync(
-                    _session,
+                    destSession,
                     src.Path,
                     src.VaultFolderName,
                     Preferences,
-                    syncStatePath: AppPaths.SyncStatePath,
+                    syncStatePath: AppPaths.SyncStatePathFor(dest.Profile),
                     progress: progress,
                     syncProgress: syncProgress,
                     isSMB: src.IsSMB,
@@ -902,6 +981,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 Volatile.Write(ref _liveBandwidthLimiter, null);
             }
             linked.Dispose();
+            lock (_backupSyncVaultIds) _backupSyncVaultIds.Clear();
             BackupCurrentSourceName = "";
             OnPropertyChanged(nameof(IsBackupSyncRunning));
             OnPropertyChanged(nameof(IsBackupProgressVisible));
@@ -932,6 +1012,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             throw new ArgumentException("path required", nameof(path));
         var warn = BackupPathOverlap.SoftWarnOnAdd(BackupSources.Sources, path);
         var src = CreateBackupSourceEntry(path, vaultFolderName);
+        src.DestinationVaultId = ActiveVault?.Id;
         if (BackupSources.Sources.Any(s =>
                 string.Equals(BackupPathOverlap.Resolve(s.Path), BackupPathOverlap.Resolve(src.Path),
                     OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
@@ -966,6 +1047,26 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
+    /// <summary>Change which vault a source backs up into (Backup tab "→ vault" picker).</summary>
+    public void SetBackupDestination(string sourceId, string vaultId)
+    {
+        var live = BackupSources.Sources.FirstOrDefault(s => s.Id == sourceId)
+            ?? throw new InvalidOperationException("That backup folder is no longer in the list.");
+        var p = Vaults.Find(vaultId);
+        live.DestinationVaultId = p.Id;
+        PersistBackupSources();
+        AppendLog($"backup source {live.VaultFolderName} → vault \"{p.Name}\"");
+    }
+
+    /// <summary>"→ Name", "→ Name (locked)" or "→ removed vault" for the Backup list.</summary>
+    public string DestinationLabel(global::CryptoMako.Vault.BackupSource s)
+    {
+        var p = s.ResolveDestination(Vaults.Profiles);
+        if (p is null) return Vaults.Profiles.Count == 0 ? "" : "→ removed vault (pick one)";
+        var c = ControllerFor(p.Id);
+        return "→ " + p.Name + (c?.IsUnlocked == true ? "" : " (locked)");
+    }
+
     public void PersistBackupSources()
     {
         BackupSources.SaveToFile(AppPaths.BackupSourcesPath);
@@ -980,7 +1081,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         else
             BackupSourcesSummary = string.Join("\n",
                 BackupSources.Sources.Select(s =>
-                    (s.IsSMB ? "[SMB] " : "") + s.VaultFolderName + " <- " + s.DisplayLocation));
+                    (s.IsSMB ? "[SMB] " : "") + s.VaultFolderName + " <- " + s.DisplayLocation + " " + DestinationLabel(s)));
 
         var overlaps = BackupPathOverlap.FindOverlaps(BackupSources.Sources);
         if (overlaps.Count == 0)
@@ -1014,6 +1115,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         var mounted = SMBBackupMount.Mount(normalized, user, password ?? "");
         var src = global::CryptoMako.Vault.BackupSource.CreateSmb(
             normalized, mounted, user, vaultFolderName);
+        src.DestinationVaultId = ActiveVault?.Id;
         SMBBackupMount.SavePassword(password ?? "", src, _secrets);
 
         var warn = BackupPathOverlap.SoftWarnOnAdd(BackupSources.Sources, src.Path);
@@ -1069,62 +1171,22 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private static global::CryptoMako.Vault.BackupSource CreateBackupSourceEntry(string path, string? vaultFolderName = null) =>
         global::CryptoMako.Vault.BackupSource.Create(path, vaultFolderName);
 
-    private async Task CaptureVaultMetadataFingerprintAsync(CancellationToken ct)
-    {
-        if (_session is null) return;
-        try
-        {
-            _vaultMetadataFingerprint = await _session.GetVaultMetadataFingerprintAsync(ct);
-            RemoteChanged = false;
-            AppendLog("vault metadata fingerprint captured");
-        }
-        catch (Exception ex)
-        {
-            AppendLog("vault metadata fingerprint: " + ex.Message.Replace('\n', ' '));
-        }
-    }
-
-    /// <summary>Read-only ETag/size check; surfaces remount/refresh hint. No merge.</summary>
-    public async Task CheckRemoteChangeAsync(CancellationToken ct = default)
-    {
-        if (_session is null || _vaultMetadataFingerprint is null) return;
-        try
-        {
-            var now = await _session.GetVaultMetadataFingerprintAsync(ct);
-            if (!string.Equals(now, _vaultMetadataFingerprint, StringComparison.Ordinal))
-            {
-                if (!RemoteChanged)
-                {
-                    RemoteChanged = true;
-                    AppendLog("remote changed — remount/refresh");
-                    if (!Status.Contains("remote changed", StringComparison.OrdinalIgnoreCase))
-                        Status = "remote changed — remount/refresh";
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            AppendLog("remote-change probe: " + ex.Message.Replace('\n', ' '));
-        }
-    }
-
     public void ReloadSettingsFromDisk()
     {
         Vaults = LoadVaultsSafe();
-        if (ActiveVault is { } active)
-            Settings = VaultProfilesStore.SettingsFor(active, AppPaths.SettingsPath).Clone();
-        else if (File.Exists(AppPaths.SettingsPath))
-            Settings = VaultSettings.LoadFromFile(AppPaths.SettingsPath);
+        RebuildControllers();
+        if (_controllers.Count == 0 && _draft is not null && File.Exists(AppPaths.SettingsPath) && !_draft.IsUnlocked)
+            _draft.Settings = VaultSettings.LoadFromFile(AppPaths.SettingsPath);
         RaiseVaultsChanged();
         if (File.Exists(AppPaths.PreferencesPath))
             Preferences = AppPreferences.Deserialize(File.ReadAllText(AppPaths.PreferencesPath));
         OnPropertyChanged(nameof(Settings));
         OnPropertyChanged(nameof(Preferences));
-            OnPropertyChanged(nameof(BackupTransferMode));
-            OnPropertyChanged(nameof(IsSyncTransferMode));
-            OnPropertyChanged(nameof(TransferRunAllLabel));
-            OnPropertyChanged(nameof(TransferRunVerb));
-            OnPropertyChanged(nameof(TransferModeHelp));
+        OnPropertyChanged(nameof(BackupTransferMode));
+        OnPropertyChanged(nameof(IsSyncTransferMode));
+        OnPropertyChanged(nameof(TransferRunAllLabel));
+        OnPropertyChanged(nameof(TransferRunVerb));
+        OnPropertyChanged(nameof(TransferModeHelp));
         AppendLog("reloaded settings from disk");
     }
 
@@ -1297,7 +1359,22 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         StopConnectivityMonitor();
-        await LockAsync();
+        CancelBackupSync();
+        foreach (var c in _controllers.ToList())
+            await c.DisposeAsync();
+        if (_draft is not null) await _draft.DisposeAsync();
     }
 }
 
+public enum AddVaultMode { OpenExisting, CreateNew }
+
+/// <summary>Everything the Add Vault window collects. Secrets stay in memory and in Credential Manager only.</summary>
+public sealed record AddVaultRequest(
+    AddVaultMode Mode,
+    string? Name,
+    VaultSettings Settings,
+    string Password,
+    string ConfirmPassword,
+    string? SecretKey,
+    bool SavePassword,
+    bool RemoveFromPcWhenLocked);

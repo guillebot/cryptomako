@@ -54,6 +54,9 @@ public sealed partial class MainWindow : Window
         }
         catch { /* older builds / non-AppWindow title bar */ }
 
+        // 1.2.2 parity: the window is listed in the taskbar and Alt-Tab while it is open (hidden to tray otherwise).
+        _appWindow.IsShownInSwitchers = true;
+        BackupSourcesList.SelectionChanged += (_, _) => { if (!_syncingUi) RefreshBackupDestinationPicker(); };
         _appWindow.Closing += OnAppWindowClosing;
         _appWindow.Changed += OnAppWindowChanged;
 
@@ -82,10 +85,13 @@ public sealed partial class MainWindow : Window
 
         // Compact vault state lives in the top-bar StatusBarText (no large badges).
         RefreshVaultStatusText();
+        VaultStateText.Text = _vm.VaultProfiles.Count == 0
+            ? "No vault saved yet: use Add Vault… (or Save settings for vault #1)"
+            : $"{_vm.ActiveVaultName}: {_vm.Selected.StateLabel}   ({_vm.StatusTrayLabel})";
 
         SetLamp(LampExplorer, _vm.IsExplorerViewerConnected ? ProbeLamp.Ok : ProbeLamp.Unknown);
         ExplorerPathLink.Content = _vm.IsExplorerViewerConnected
-            ? ("Open " + AppPaths.SyncRootPath)
+            ? ("Open " + AppPaths.SyncRootPathFor(_vm.ActiveVault))
             : "Open sync root";
 
         // Vault / Explorer / Sync command enablement (mutual exclusive pairs + Sync needs unlock).
@@ -113,7 +119,9 @@ public sealed partial class MainWindow : Window
         ConnectExplorerButton.IsEnabled = unlocked && !explorer;
         DisconnectExplorerButton.IsEnabled = explorer;
 
-        SyncNowButton.IsEnabled = unlocked && !_vm.IsBackupSyncRunning;
+        LockAllButton.IsEnabled = _vm.UnlockedCount > 0;
+        // Backup sources go to their own destination vault: Sync needs at least one unlocked vault.
+        SyncNowButton.IsEnabled = _vm.AnyUnlocked && !_vm.IsBackupSyncRunning;
         CancelBackupSyncButton.Visibility = _vm.IsBackupSyncRunning ? Visibility.Visible : Visibility.Collapsed;
         CancelBackupSyncButton.IsEnabled = _vm.IsBackupSyncRunning;
 
@@ -222,28 +230,6 @@ public sealed partial class MainWindow : Window
         return await dialog.ShowAsync() == ContentDialogResult.Primary ? box.Text ?? "" : null;
     }
 
-    private async void OnNewVault(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            PushToVm();
-            var settings = _vm.Settings.Clone();
-            var suggested = VaultProfilesStore.SuggestName(settings, _vm.VaultProfiles.Select(p => p.Name));
-            var name = await AskTextAsync("New vault",
-                "Saves the connection fields as a new vault. Then save its password with \"Save password\" (and its S3 secret key via CRYPTOMAKO_SECRET_KEY or cryptomako cred set secret-key --vault NAME).",
-                suggested, "Add vault");
-            if (name is null) return;
-            var p = _vm.AddVault(name, settings);
-            await _vm.SelectVaultAsync(p.Id);
-            LoadFromVm();
-            UiNote($"Added vault \"{p.Name}\".");
-        }
-        catch (Exception ex)
-        {
-            UiNote(ex.Message);
-        }
-    }
-
     private async void OnRenameVault(object sender, RoutedEventArgs e)
     {
         if (_vm.ActiveVault is not { } active) { UiNote("No vault yet."); return; }
@@ -302,6 +288,9 @@ public sealed partial class MainWindow : Window
             AccessKeyBox.Text = _vm.Settings.AccessKey ?? "";
             PathStyleCheck.IsChecked = _vm.Settings.PathStyle;
             AutoReconnectCheck.IsChecked = _vm.Settings.AutoReconnect;
+            RemoveWhenLockedCheck.IsChecked = _vm.ActiveVault?.RemoveFromMacWhenLocked == true;
+            RemoveWhenLockedCheck.IsEnabled = _vm.ActiveVault is not null;
+            SecretKeyBox.Password = "";
             BackupSourceBox.Text = _vm.BackupSource ?? "";
             VaultFolderBox.Text = _vm.VaultFolder ?? "";
 
@@ -540,8 +529,8 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            // Button is disabled when locked; keep a safe no-op if click still fires.
-            if (!_vm.IsUnlocked)
+            // Button is disabled while every vault is locked; keep a safe no-op if click still fires.
+            if (!_vm.AnyUnlocked)
                 return;
             PushToVm();
             if (_vm.BackupSources.Sources.Count == 0
@@ -559,9 +548,12 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            if (!_vm.IsUnlocked || _vm.IsBackupSyncRunning)
+            if (_vm.IsBackupSyncRunning)
                 return;
             if (sender is not Button { Tag: string sourceId } || string.IsNullOrEmpty(sourceId))
+                return;
+            var source = _vm.BackupSources.Sources.FirstOrDefault(s => s.Id == sourceId);
+            if (source is null || !IsDestinationUnlocked(source))
                 return;
             PushToVm();
             UiNote(_vm.TransferRunVerb + " starting for one source (" + _vm.BackupTransferMode + ").");
@@ -782,7 +774,9 @@ public sealed partial class MainWindow : Window
         var selectedId = SelectedBackupSourceId();
         var runVerb = _vm.TransferRunVerb;
         var syncRunning = _vm.IsBackupSyncRunning;
-        BackupSourcesList.Items.Clear();
+        var wasSyncingList = _syncingUi;
+        _syncingUi = true;
+        try { BackupSourcesList.Items.Clear(); } finally { _syncingUi = wasSyncingList; }
         foreach (var s in _vm.BackupSources.Sources)
         {
             var isActive = syncRunning
@@ -855,7 +849,7 @@ public sealed partial class MainWindow : Window
             }
             info.Children.Add(new TextBlock
             {
-                Text = $"→ Backups/{s.VaultFolderName}/",
+                Text = $"→ Backups/{s.VaultFolderName}/   {_vm.DestinationLabel(s)}",
                 FontSize = 11,
                 Opacity = 0.55,
             });
@@ -899,7 +893,7 @@ public sealed partial class MainWindow : Window
                     Content = runVerb,
                     Tag = s.Id,
                     VerticalAlignment = VerticalAlignment.Center,
-                    IsEnabled = _vm.IsUnlocked && !syncRunning,
+                    IsEnabled = IsDestinationUnlocked(s) && !syncRunning,
                 };
                 runButton.Click += OnSyncSource;
                 ToolTipService.SetToolTip(runButton, _vm.IsSyncTransferMode
@@ -934,6 +928,7 @@ public sealed partial class MainWindow : Window
             if (selectedId is not null && selectedId == s.Id)
                 BackupSourcesList.SelectedItem = item;
         }
+        RefreshBackupDestinationPicker();
     }
 
     private string? SelectedBackupSourceId() =>
@@ -1036,6 +1031,8 @@ public sealed partial class MainWindow : Window
         BucketBox.IsEnabled = !local;
         SetEnabled(PrefixAccessLabel, PrefixBox, !local);
         AccessKeyBox.IsEnabled = !local;
+        SetEnabled(SecretKeyLabel, SecretKeyBox, !local);
+        SaveSecretKeyButton.IsEnabled = !local;
         PathStyleCheck.IsEnabled = !local;
         // Probe is S3-oriented; leave enabled so local users can still click and get a clear error.
     }
@@ -1077,7 +1074,8 @@ public sealed partial class MainWindow : Window
     private void VmLog(Exception ex, bool backupHint = false)
     {
         System.Diagnostics.Debug.WriteLine(ex);
-        var msg = ex.Message.Replace('\n', ' ');
+        // Readable S3 errors (AccessDenied, SignatureDoesNotMatch, InvalidAccessKeyId, NoSuchBucket, clock skew).
+        var msg = (_vm.Settings.IsLocal ? ex.Message : S3ErrorExplainer.HumanReadable(ex, _vm.Settings.Bucket)).Replace('\n', ' ');
         _vm.LogLine(msg);
         try { RefreshStatusStrip(); } catch { /* ignore */ }
         StatusBarText.Text = msg;

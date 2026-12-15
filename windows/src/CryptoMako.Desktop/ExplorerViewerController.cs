@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using CryptoMako.App;
 using CryptoMako.CfApi;
+using CryptoMako.Vault;
 
 namespace CryptoMako.Desktop;
 
@@ -16,15 +17,46 @@ internal sealed class ExplorerViewerController : IDisposable
     /// <summary>HRESULT 0x8007016A — ERROR_CLOUD_FILE_ACCESS_DENIED / "The cloud operation is invalid".</summary>
     private const int CloudOperationInvalidHResult = unchecked((int)0x8007016A);
 
-    private readonly MainViewModel _vm;
+    private readonly Logger _vm;
+    private readonly VaultController _vault;
+    private readonly string _syncRootPath;
+    private readonly string _account;
     private CloudFilesProvider? _provider;
     private bool _disposed;
 
-    public ExplorerViewerController(MainViewModel vm) => _vm = vm;
+    /// <summary>Log sink that prefixes the vault name (several vaults connect side by side).</summary>
+    private sealed class Logger(MainViewModel vm, VaultController vault)
+    {
+        public void LogLine(string line) => vm.LogLine(vault.Profile is null ? line : $"[{vault.Name}] {line}");
+    }
+
+    public ExplorerViewerController(MainViewModel vm, VaultController vault)
+    {
+        _vm = new Logger(vm, vault);
+        _vault = vault;
+        _syncRootPath = AppPaths.SyncRootPathFor(vault.Profile);
+        _account = vault.SyncRootAccount;
+    }
+
+    public VaultController Vault => _vault;
 
     public bool IsConnected => _provider?.IsConnected == true;
 
-    public string SyncRootPath => AppPaths.SyncRootPath;
+    public string SyncRootPath => _syncRootPath;
+
+    /// <summary>Uploads not yet in the vault (in-flight + failed write-backs still on disk).</summary>
+    public int PendingUploads => _provider?.PendingUploads ?? 0;
+
+    /// <summary>Write-backs in flight (excluding failed ones waiting for a retry).</summary>
+    public int InFlightOnly() => _provider?.InFlightWriteBacks ?? 0;
+
+    /// <summary>Retry failed uploads while the vault is still unlocked.</summary>
+    public int RetryDirtyUploads() => _provider?.RetryDirtyUploads() ?? 0;
+
+    /// <summary>Anything of this vault left on disk (sync root contents or earlier copies).</summary>
+    public bool HasLocalCopy => SyncRootRemoval.HasLocalCopy(_syncRootPath);
+
+    private CloudFilesProvider NewProvider() => new(_syncRootPath) { DisplayName = _vault.ExplorerDisplayName };
 
     /// <summary>
     /// Scrub orphans → fresh root dir → Register → CfConnect (keep alive) → soft populate →
@@ -33,10 +65,10 @@ internal sealed class ExplorerViewerController : IDisposable
     public async Task ConnectAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_vm.Session is null)
+        if (_vault.Session is null)
             throw new InvalidOperationException("unlock vault before connecting Explorer viewer");
 
-        _provider ??= new CloudFilesProvider(AppPaths.SyncRootPath);
+        _provider ??= NewProvider();
 
         if (!_provider.IsWindowsCloudFilesAvailable)
             throw new PlatformNotSupportedException("CfAPI Explorer viewer requires Windows 10 1803+.");
@@ -47,36 +79,36 @@ internal sealed class ExplorerViewerController : IDisposable
             // Always start clean: disconnect + scrub ALL CryptoMako orphans, then fresh root dir.
             // Never leave a registered-but-disconnected root for Explorer to open.
             try { _provider.Disconnect(); } catch { /* ignore */ }
-            var scrub = _provider.CleanupOrphans("default");
+            var scrub = _provider.CleanupOrphans(_account);
             _vm.LogLine("CfAPI orphan cleanup: " + scrub.Replace('\n', ' '));
             try { _provider.Dispose(); } catch { /* ignore */ }
             // ALWAYS hard-recreate the sync-root directory. Leftover reparse/placeholder
             // state from a prior Register is a common source of live 0x8007016A even after CfConnect.
             HardRecreateSyncRootDirectory();
-            _provider = new CloudFilesProvider(AppPaths.SyncRootPath);
+            _provider = NewProvider();
 
             // AttachSession BEFORE Register/Connect. WinRT Register creates a NameSpace pin and
             // Explorer may FETCH_PLACEHOLDERS immediately; a null Session fail-closes with
             // ACCESS_DENIED and poisons the root (Location is not available / cloud invalid)
             // for the rest of the process lifetime.
-            _provider.AttachSession(_vm.Session);
+            _provider.AttachSession(_vault.Session);
 
             // Register then CfConnect with no await in between (minimize shell race).
-            EnsureRegistered("default");
+            EnsureRegistered(_account);
             registeredThisCall = true;
 
             _provider.Connect();
             if (!_provider.IsConnected)
                 throw new InvalidOperationException("CfConnectSyncRoot did not leave the provider connected");
 
-            _vm.BindExplorerViewer(_provider);
+            _vault.BindExplorerViewer(_provider);
 
             try
             {
                  // Root level only — nested dirs seed on FETCH_PLACEHOLDERS (avoids full-tree S3 walk + serial CfCreate).
                 var n = await _provider.PopulateRootPlaceholdersAsync(recursive: false, ct: ct)
                     .ConfigureAwait(false);
-                _vm.LogLine($"CfAPI placeholders seeded (root-only): {n} under {AppPaths.SyncRootPath}");
+                _vm.LogLine($"CfAPI placeholders seeded (root-only): {n} under {_syncRootPath}");
                 // Re-enable on-demand population on the root so Explorer FETCH_PLACEHOLDERS
                 // still fires after soft seed (and recovers if a prior empty TRANSFER disabled it).
                 // Do NOT CfUpdatePlaceholder the sync root (0x8007016A / "cloud operation is invalid").
@@ -112,10 +144,10 @@ internal sealed class ExplorerViewerController : IDisposable
                 // Scrub so Explorer never keeps a dead pin.
                 _vm.LogLine("CfAPI: sync root not listable after Connect ? scrubbing registration (avoid dead pin)");
                 try { _provider.Disconnect(); } catch { /* ignore */ }
-                _vm.BindExplorerViewer(null);
+                _vault.BindExplorerViewer(null);
                 try
                 {
-                    var scrubFail = _provider.CleanupOrphans("default");
+                    var scrubFail = _provider.CleanupOrphans(_account);
                     _vm.LogLine("CfAPI unlistable cleanup: " + scrubFail.Replace('\n', ' '));
                 }
                 catch { /* ignore */ }
@@ -136,8 +168,8 @@ internal sealed class ExplorerViewerController : IDisposable
             {
                 _vm.LogLine("CfAPI: re-probe failed ? scrubbing (avoid OS cloud dialog)");
                 try { _provider.Disconnect(); } catch { /* ignore */ }
-                _vm.BindExplorerViewer(null);
-                try { _provider.CleanupOrphans("default"); } catch { /* ignore */ }
+                _vault.BindExplorerViewer(null);
+                try { _provider.CleanupOrphans(_account); } catch { /* ignore */ }
                 throw new InvalidOperationException(
                     "CfAPI sync root re-probe failed: inproc=[" + probe2 + "] xproc=[" + xprobe2 + "]");
             }
@@ -148,19 +180,19 @@ internal sealed class ExplorerViewerController : IDisposable
                 " connected=" + st.Connected +
                 " winrt=" + st.WinRtShell +
                 " shell=" + (st.ShellRegistration ?? "?") +
-                " path=" + AppPaths.SyncRootPath);
+                " path=" + _syncRootPath);
         }
         catch (Exception ex)
         {
             _vm.LogLine("CfAPI connect failed: " + ex.Message.Replace('\n', ' '));
             try { _provider?.Disconnect(); } catch { /* ignore */ }
-            _vm.BindExplorerViewer(null);
+            _vault.BindExplorerViewer(null);
             // Always scrub after a failed Register/Connect so Explorer never keeps a dead pin.
             if (registeredThisCall && _provider is not null)
             {
                 try
                 {
-                    var scrub = _provider.CleanupOrphans("default");
+                    var scrub = _provider.CleanupOrphans(_account);
                     _vm.LogLine("CfAPI hard-fail cleanup: " + scrub.Replace('\n', ' '));
                 }
                 catch { /* ignore */ }
@@ -180,13 +212,19 @@ internal sealed class ExplorerViewerController : IDisposable
     /// </summary>
     private void HardRecreateSyncRootDirectory()
     {
-        var path = AppPaths.SyncRootPath;
+        var path = _syncRootPath;
         var parent = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(parent))
             Directory.CreateDirectory(parent);
 
         try
         {
+            if ((Directory.Exists(path) || File.Exists(path)) && _vault.RemoveWhenLocked)
+            {
+                // "Remove from this PC when locked": never keep an old cleartext copy aside.
+                if (!SyncRootRemoval.DeleteTree(path))
+                    _vm.LogLine("CfAPI: old SyncRoot could not be fully deleted (retried at launch)");
+            }
             if (Directory.Exists(path) || File.Exists(path))
             {
                 var bak = path + "-dead-" + DateTime.UtcNow.ToString("HHmmssfff");
@@ -234,10 +272,10 @@ internal sealed class ExplorerViewerController : IDisposable
     {
         try
         {
-            var entries = Directory.EnumerateFileSystemEntries(AppPaths.SyncRootPath).Take(20).ToList();
+            var entries = Directory.EnumerateFileSystemEntries(_syncRootPath).Take(20).ToList();
             // Empty can be a legit empty vault, but with a live provider it must still ENUM
             // without 0x8007016A. Callers gate Explorer open on the OK prefix.
-            return "CfAPI sync root OK — " + entries.Count + " entries under " + AppPaths.SyncRootPath
+            return "CfAPI sync root OK — " + entries.Count + " entries under " + _syncRootPath
                 + (entries.Count == 0 ? " (empty)" : " sample=[" + string.Join(", ", entries.Select(Path.GetFileName).Take(5)) + "]");
         }
         catch (Exception ex)
@@ -269,7 +307,7 @@ internal sealed class ExplorerViewerController : IDisposable
 
     private string ProbeCrossProcessListing()
     {
-        var path = AppPaths.SyncRootPath;
+        var path = _syncRootPath;
         try
         {
             // This probe must list from ANOTHER process: CfAPI treats the provider's own
@@ -342,7 +380,7 @@ internal sealed class ExplorerViewerController : IDisposable
             try { _provider.CleanupOrphans(account); } catch { /* ignore */ }
             try { _provider.Dispose(); } catch { /* ignore */ }
             EnsureFreshSyncRootDirectory();
-            _provider = new CloudFilesProvider(AppPaths.SyncRootPath);
+            _provider = NewProvider();
             _provider.RegisterSyncRoot(account);
             var st = _provider.GetStatus();
             _vm.LogLine(
@@ -378,11 +416,11 @@ internal sealed class ExplorerViewerController : IDisposable
 
         try
         {
-            Directory.CreateDirectory(AppPaths.SyncRootPath);
+            Directory.CreateDirectory(_syncRootPath);
             Process.Start(new ProcessStartInfo
             {
                 FileName = "explorer.exe",
-                Arguments = "\"" + AppPaths.SyncRootPath + "\"",
+                Arguments = "\"" + _syncRootPath + "\"",
                 UseShellExecute = true,
             });
         }
@@ -392,11 +430,51 @@ internal sealed class ExplorerViewerController : IDisposable
         }
     }
 
+    /// <summary>
+    /// "Remove from this PC when locked": disconnect (so deletes never reach the vault), keep files whose
+    /// upload never finished in Documents\CryptoMako unsynced, unregister only this vault's sync root,
+    /// delete its local tree and earlier copies, and drop its in-memory caches. Returns the preserved folder.
+    /// </summary>
+    public string? RemoveLocation(VaultSession? lockedSession)
+    {
+        var provider = _provider;
+        string? preserved = null;
+        try { provider?.Disconnect(); } catch { /* ignore */ }
+        if (provider is not null)
+        {
+            preserved = SyncRootRemoval.PreserveFiles(_syncRootPath, provider.DirtyFiles, AppPaths.UnsyncedFilesDir,
+                _vault.Name, DateTimeOffset.Now);
+            provider.ForgetDirtyFiles();
+            try { provider.ClearCaches(lockedSession); } catch { /* ignore */ }
+            try { provider.UnregisterSyncRoot(_account); } catch (Exception ex) { _vm.LogLine("CfAPI unregister: " + ShortEx(ex)); }
+            try { provider.CleanupOrphans(_account); } catch { /* ignore */ }
+            try { provider.Dispose(); } catch { /* ignore */ }
+            _provider = null;
+        }
+        else
+        {
+            // Not connected this session (e.g. launch cleanup): scrub this account's registration only.
+            try
+            {
+                using var p = NewProvider();
+                p.CleanupOrphans(_account);
+            }
+            catch { /* non-Windows / already clean */ }
+        }
+        var ok = SyncRootRemoval.DeleteTree(_syncRootPath);
+        foreach (var old in SyncRootRemoval.LeftoverDirs(_syncRootPath))
+            ok &= SyncRootRemoval.DeleteTree(old);
+        if (!ok)
+            throw new IOException("Some local files of this vault could not be deleted (in use?). They are retried at the next launch.");
+        _vm.LogLine("removed from this PC: " + _syncRootPath + (preserved is null ? "" : "; unsynced files kept in " + preserved));
+        return preserved;
+    }
+
     /// <summary>Disconnect + clear VM binding. Leaves sync root registered.</summary>
     public void Disconnect()
     {
-        if (_vm.ExplorerViewer is not null)
-            _vm.DisconnectExplorerViewer();
+        if (_vault.ExplorerViewer is not null)
+            _vault.DisconnectExplorerViewer();
         else if (_provider is not null && _provider.IsConnected)
         {
             try { _provider.Disconnect(); } catch { /* ignore */ }
@@ -408,7 +486,7 @@ internal sealed class ExplorerViewerController : IDisposable
     {
         Disconnect();
         if (_provider is null) return;
-        try { _provider.CleanupOrphans("default"); } catch { /* ignore */ }
+        try { _provider.CleanupOrphans(_account); } catch { /* ignore */ }
         try { _provider.Dispose(); } catch { /* ignore */ }
         _provider = null;
     }
