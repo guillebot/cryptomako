@@ -19,7 +19,10 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface CryptoMakoFuseHost : NSObject
-- (instancetype)initWithVaultFS:(id<CryptoMakoVaultFS>)vaultFS;
+/// YES when macFUSE.framework actually loaded (it is weak-linked: missing or unapproved macFUSE leaves this NO).
++ (BOOL)isAvailable;
+/// nil when macFUSE is not available.
+- (nullable instancetype)initWithVaultFS:(id<CryptoMakoVaultFS>)vaultFS;
 - (void)mountAtPath:(NSString *)path options:(NSArray<NSString *> *)options;
 - (void)unmount;
 
