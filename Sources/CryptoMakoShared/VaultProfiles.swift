@@ -77,8 +77,12 @@ public struct VaultStateFiles: Sendable, Equatable {
 /// under `stateFiles.secretKeyAccount` / `passwordAccount`.
 public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     public var id: String
-    /// Finder name (File Provider domain displayName). See `VaultFinderName`.
+    /// Vault name (CryptoMako window, menu bar, CLI). Unique; see `VaultFinderName`.
     public var name: String
+    /// Optional "Name in Finder" (File Provider domain displayName). nil = the
+    /// default "CryptoMako - <name>" (`VaultFinderName.defaultFinderName`). vaults.json
+    /// key `finderName` (1.2.6); other platforms may ignore it.
+    public var finderName: String?
     public var settings: VaultSettings
     /// `cryptomako.<jti>` once known (first unlock, or adopted from the domain
     /// 1.0.23 registered). The extension finds its vault by this.
@@ -100,10 +104,12 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         domainIdentifier: String? = nil,
         usesLegacyStorage: Bool = false,
         addedAt: Date = Date(),
-        removeFromMacWhenLocked: Bool = false
+        removeFromMacWhenLocked: Bool = false,
+        finderName: String? = nil
     ) {
         self.id = id
         self.name = name
+        self.finderName = VaultFinderName.storedFinderName(finderName)
         self.settings = settings
         self.domainIdentifier = domainIdentifier
         self.usesLegacyStorage = usesLegacyStorage
@@ -113,7 +119,7 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, settings, domainIdentifier, usesLegacyStorage, addedAt, removeFromMacWhenLocked
+        case id, name, finderName, settings, domainIdentifier, usesLegacyStorage, addedAt, removeFromMacWhenLocked
     }
 
     /// vaults.json written before 1.2.3 has no removeFromMacWhenLocked: it stays off.
@@ -126,6 +132,13 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         usesLegacyStorage = try c.decode(Bool.self, forKey: .usesLegacyStorage)
         addedAt = try c.decode(Date.self, forKey: .addedAt)
         removeFromMacWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .removeFromMacWhenLocked) ?? false
+        // Before 1.2.6 there is no finderName: the default applies.
+        finderName = VaultFinderName.storedFinderName(try c.decodeIfPresent(String.self, forKey: .finderName))
+    }
+
+    /// What Finder shows: the custom "Name in Finder", or "CryptoMako - <name>".
+    public var effectiveFinderName: String {
+        finderName ?? VaultFinderName.defaultFinderName(forVaultName: name)
     }
 
     public func stateFiles(directory: URL? = VaultStateFiles.appGroupDirectory) -> VaultStateFiles {
@@ -348,6 +361,7 @@ public enum VaultFinderName {
         case leadingDot
         case disallowedCharacter(Character)
         case duplicate(String)
+        case tooLongFinderName(Int)
 
         public var description: String {
             switch self {
@@ -357,7 +371,8 @@ public enum VaultFinderName {
             case .disallowedCharacter(let c):
                 let shown = c.unicodeScalars.allSatisfy { CharacterSet.controlCharacters.contains($0) } ? "a control character" : "“\(c)”"
                 return "The name can't contain \(shown). Use letters, numbers, spaces, - _ . ( )."
-            case .duplicate(let other): return "“\(other)” already uses this Finder name."
+            case .duplicate(let other): return "“\(other)” already uses this name."
+            case .tooLongFinderName(let n): return "Use at most \(n) characters."
             }
         }
     }
@@ -388,6 +403,50 @@ public enum VaultFinderName {
         let key = folderKey(name)
         if let clash = others.first(where: { folderKey($0) == key }) { return .duplicate(clash) }
         return nil
+    }
+
+    // MARK: Name in Finder (1.2.6)
+
+    /// Prefix of the default Finder name.
+    public static let finderNamePrefix = "CryptoMako - "
+    /// "CryptoMako - " plus a 40-character vault name, with room to spare.
+    public static let finderNameMaxLength = 60
+
+    /// Default "Name in Finder": "CryptoMako - <vault name>". The vault migrated from
+    /// the single-vault app is named "CryptoMako"; it gets "CryptoMako - Vault"
+    /// instead of "CryptoMako - CryptoMako".
+    public static func defaultFinderName(forVaultName vaultName: String) -> String {
+        let n = normalize(vaultName)
+        if n.isEmpty || folderKey(n) == folderKey(VaultProfilesStore.legacyDomainDisplayName) {
+            return finderNamePrefix + "Vault"
+        }
+        return finderNamePrefix + n
+    }
+
+    /// Stored form of a custom Finder name: nil when empty (= use the default).
+    public static func storedFinderName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let n = normalize(raw)
+        return n.isEmpty ? nil : n
+    }
+
+    /// nil = valid. Empty is valid (= the default). `others` are the effective
+    /// Finder names of every other vault (two locations can't share a folder).
+    public static func finderNameProblem(_ raw: String, others: [String]) -> Problem? {
+        let name = normalize(raw)
+        if name.isEmpty { return nil }
+        if name.replacingOccurrences(of: ".", with: "").isEmpty { return .empty }
+        if name.count > finderNameMaxLength { return .tooLongFinderName(finderNameMaxLength) }
+        if name.hasPrefix(".") { return .leadingDot }
+        if let bad = name.first(where: { !isAllowed($0) }) { return .disallowedCharacter(bad) }
+        let key = folderKey(name)
+        if let clash = others.first(where: { folderKey($0) == key }) { return .duplicate(clash) }
+        return nil
+    }
+
+    /// The ~/Library/CloudStorage folder macOS uses for a Finder name.
+    public static func cloudStorageFolderName(_ finderName: String) -> String {
+        "CryptoMako-" + normalize(finderName).replacingOccurrences(of: " ", with: "")
     }
 
     /// Default from the bucket (plus the last prefix folder), made valid and unique.

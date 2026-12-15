@@ -102,6 +102,8 @@ final class VaultController: ObservableObject, Identifiable {
     let usesLegacyStorage: Bool
     let addedAt: Date
     @Published private(set) var name: String
+    /// Custom "Name in Finder"; nil = "CryptoMako - <name>". See `finderDisplayName`.
+    @Published private(set) var finderName: String?
     @Published var settings: VaultSettings
     @Published private(set) var domainIdentifier: String?
     /// "Remove from Mac when locked" (vaults.json profile, off by default).
@@ -118,8 +120,14 @@ final class VaultController: ObservableObject, Identifiable {
             domainIdentifier: domainIdentifier,
             usesLegacyStorage: usesLegacyStorage,
             addedAt: addedAt,
-            removeFromMacWhenLocked: removeFromMacWhenLocked
+            removeFromMacWhenLocked: removeFromMacWhenLocked,
+            finderName: finderName
         )
+    }
+
+    /// The File Provider domain displayName: what Finder shows under Locations.
+    var finderDisplayName: String {
+        finderName ?? VaultFinderName.defaultFinderName(forVaultName: name)
     }
 
     // MARK: Session state
@@ -162,6 +170,7 @@ final class VaultController: ObservableObject, Identifiable {
         self.usesLegacyStorage = profile.usesLegacyStorage
         self.addedAt = profile.addedAt
         self.name = profile.name
+        self.finderName = profile.finderName
         self.settings = profile.settings
         self.domainIdentifier = profile.domainIdentifier
         self.removeFromMacWhenLocked = profile.removeFromMacWhenLocked
@@ -497,7 +506,9 @@ final class VaultController: ObservableObject, Identifiable {
         guard let domainID = domainIdentifier else { return nil }
         let domains = try await NSFileProviderManager.domains()
         var preserved: URL?
+        var oldNames = [finderDisplayName]
         for d in domains where d.identifier.rawValue == domainID {
+            oldNames.append(d.displayName)
             if let url = try await NSFileProviderManager.remove(d, mode: .preserveDirtyUserData) {
                 preserved = url
             }
@@ -506,7 +517,7 @@ final class VaultController: ObservableObject, Identifiable {
         if kept == nil {
             // Best effort: an empty CloudStorage folder nobody owns any more.
             let remaining = (try? await NSFileProviderManager.domains()) ?? []
-            _ = Self.removeCloudStorageLeftover(named: name, registered: remaining)
+            for n in Set(oldNames) { _ = Self.removeCloudStorageLeftover(named: n, registered: remaining) }
         }
         await refreshMountState()
         return kept
@@ -864,7 +875,7 @@ final class VaultController: ObservableObject, Identifiable {
         guard let domainIdentifier else { return nil }
         return NSFileProviderDomain(
             identifier: NSFileProviderDomainIdentifier(domainIdentifier),
-            displayName: name
+            displayName: finderDisplayName
         )
     }
 
@@ -907,15 +918,15 @@ final class VaultController: ObservableObject, Identifiable {
                 if mine.isDisconnected, let manager = NSFileProviderManager(for: mine) {
                     try await manager.reconnect()
                 }
-                if mine.displayName != name {
+                if mine.displayName != finderDisplayName, finderRenameBlocker == nil {
                     try await NSFileProviderManager.add(domain)
                 }
-                detail = "Finder connected. Finder → Locations → \(name). (\(pluginNote))"
+                detail = "Finder connected. Finder → Locations → \(finderDisplayName). (\(pluginNote))"
             } else {
                 // Best-effort wipe of a stale folder this vault left behind (no domain owns it).
-                _ = Self.removeCloudStorageLeftover(named: name, registered: existing)
+                _ = Self.removeCloudStorageLeftover(named: finderDisplayName, registered: existing)
                 try await NSFileProviderManager.add(domain)
-                detail = "Mounted. Finder → Locations → \(name). (\(pluginNote))"
+                detail = "Mounted. Finder → Locations → \(finderDisplayName). (\(pluginNote))"
             }
             isMounted = true
             await refreshMountState()
@@ -928,13 +939,31 @@ final class VaultController: ObservableObject, Identifiable {
         }
     }
 
-    /// Re-add with the current name when Finder still shows an old one (rename while locked).
+    /// Why Finder's name can't be changed right now (nil = it can). Same rule as Rename:
+    /// never while uploads are in flight or a backup into this vault runs.
+    var finderRenameBlocker: String? {
+        if TransferMetrics.load(vaultID: id).inFlight > 0 {
+            return "Wait until uploads finish (Remote idle), then rename."
+        }
+        if app?.isBackupRunning(into: id) == true {
+            return "A backup into this vault is running. Rename when it finishes."
+        }
+        return nil
+    }
+
+    /// Re-add with the current Finder name when Finder still shows an old one (rename
+    /// while locked, or the 1.2.6 upgrade to "CryptoMako - <name>"). Deferred while
+    /// uploads or a backup run; the next mount or unlock applies it.
     private func applyNameIfNeeded() async {
         guard let domain = domain(),
               let existing = try? await NSFileProviderManager.domains(),
               let mine = existing.first(where: { $0.identifier == domain.identifier }),
-              mine.displayName != name
+              mine.displayName != finderDisplayName
         else { return }
+        if let why = finderRenameBlocker {
+            Self.log.notice("rename: Finder keeps \(mine.displayName, privacy: .public) for now: \(why, privacy: .public)")
+            return
+        }
         do {
             try await NSFileProviderManager.add(domain)
             await refreshMountState()
@@ -954,7 +983,7 @@ final class VaultController: ObservableObject, Identifiable {
         try? await Task.sleep(nanoseconds: 400_000_000)
         await mount()
         if isMounted {
-            detail = "Finder refreshed. Open \(name) under Locations — the remote listing should repopulate."
+            detail = "Finder refreshed. Open \(finderDisplayName) under Locations — the remote listing should repopulate."
         }
     }
 
@@ -987,9 +1016,11 @@ final class VaultController: ObservableObject, Identifiable {
         }
         var removed = false
         var errors: [String] = []
+        var oldNames = [finderDisplayName]
         let domains = (try? await NSFileProviderManager.domains()) ?? []
         if let domainID = domainIdentifier {
             for d in domains where d.identifier.rawValue == domainID {
+                oldNames.append(d.displayName)
                 do {
                     try await NSFileProviderManager.remove(d)
                     removed = true
@@ -1001,7 +1032,9 @@ final class VaultController: ObservableObject, Identifiable {
         var cleaned = false
         if cleanupLeftoverFolder {
             let remaining = (try? await NSFileProviderManager.domains()) ?? []
-            cleaned = Self.removeCloudStorageLeftover(named: name, registered: remaining)
+            for n in Set(oldNames) where Self.removeCloudStorageLeftover(named: n, registered: remaining) {
+                cleaned = true
+            }
         }
         await refreshMountState()
         if errors.isEmpty {
@@ -1122,36 +1155,60 @@ final class VaultController: ObservableObject, Identifiable {
         if let problem = VaultFinderName.problem(newName, others: app?.otherVaultNames(except: id) ?? []) {
             return .refused(problem.description)
         }
-        if newName == name { return .renamed }
-        if TransferMetrics.load(vaultID: id).inFlight > 0 {
-            return .refused("Wait until uploads finish (Remote idle), then rename.")
+        return await applyNames(name: newName, finderName: finderName)
+    }
+
+    /// Set the optional "Name in Finder" (empty = "CryptoMako - <vault name>").
+    /// Same in-place domain rename as Rename.
+    func setFinderName(_ raw: String) async -> RenameResult {
+        if let problem = VaultFinderName.finderNameProblem(raw, others: app?.otherFinderNames(except: id) ?? []) {
+            return .refused(problem.description)
         }
-        if app?.isBackupRunning(into: id) == true {
-            return .refused("A backup into this vault is running. Rename when it finishes.")
-        }
+        return await applyNames(name: name, finderName: VaultFinderName.storedFinderName(raw))
+    }
+
+    private func applyNames(name newName: String, finderName newFinderName: String?) async -> RenameResult {
+        if newName == name && newFinderName == finderName { return .renamed }
         let oldName = name
+        let oldFinderName = finderName
+        let oldShown = finderDisplayName
+        let newShown = newFinderName ?? VaultFinderName.defaultFinderName(forVaultName: newName)
+        let finderChanges = newShown != oldShown
+        if finderChanges {
+            if let problem = VaultFinderName.finderNameProblem(newShown, others: app?.otherFinderNames(except: id) ?? []) {
+                return .refused("Finder would show “\(newShown)”: \(problem.description)")
+            }
+            if let why = finderRenameBlocker { return .refused(why) }
+        }
         name = newName
+        finderName = newFinderName
         do {
             try app?.persistProfiles()
         } catch {
             name = oldName
+            finderName = oldFinderName
             return .refused("Could not save the name: \(error.localizedDescription)")
+        }
+        let what = newName == oldName ? "Finder name set to \(newShown)" : "Renamed to \(newName)"
+        guard finderChanges else {
+            detail = "\(what). Finder still shows \(newShown)."
+            return .renamed
         }
         guard bundledApp, let domain = domain(),
               let existing = try? await NSFileProviderManager.domains(),
               existing.contains(where: { $0.identifier == domain.identifier })
         else {
-            detail = "Renamed to \(newName). Finder uses the new name when the vault is mounted."
+            detail = "\(what). Finder shows \(newShown) when the vault is mounted."
             return .renamed
         }
         do {
             try await NSFileProviderManager.add(domain)
             await refreshMountState()
-            detail = "Renamed to \(newName). Finder → Locations → \(newName)."
+            detail = "\(what). Finder → Locations → \(newShown)."
             return .renamed
         } catch {
             Self.log.error("rename: re-adding the domain failed: \(error.localizedDescription, privacy: .public)")
-            detail = "Renamed to \(newName), but Finder still shows \(oldName)."
+            detail = "\(what), but Finder still shows \(oldShown)."
             return .finderKeptOldName(error.localizedDescription)
         }
     }
