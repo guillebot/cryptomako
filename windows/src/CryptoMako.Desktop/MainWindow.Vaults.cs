@@ -13,7 +13,7 @@ namespace CryptoMako.Desktop;
 /// <summary>Multi-vault UI (macOS 1.2.x parity): Add Vault window, key backup, Lock All, removal prompts, destinations.</summary>
 public sealed partial class MainWindow
 {
-    private const double FieldLabelWidth = 150;
+    private const double FieldLabelWidth = 200;
 
     // ---- Add Vault window ------------------------------------------------------------------
 
@@ -27,6 +27,37 @@ public sealed partial class MainWindow
             await ShowAddVaultDialogAsync(draft);
         }
         catch (Exception ex) { VmLog(ex); }
+    }
+
+    private static TextBlock WarningText() => new()
+    {
+        FontSize = 12,
+        TextWrapping = TextWrapping.Wrap,
+        Visibility = Visibility.Collapsed,
+        Foreground = new SolidColorBrush(Color.FromArgb(255, 200, 90, 0)),
+        MaxWidth = 420,
+    };
+
+    private static void SetWarning(TextBlock target, string? text)
+    {
+        target.Text = text ?? "";
+        target.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    /// <summary>One input per row: label on the left, the input, a short hint underneath, and an optional warning.</summary>
+    private static StackPanel FieldRow(string label, string hint, UIElement field, UIElement? extra = null, TextBlock? warning = null)
+    {
+        var input = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        input.Children.Add(field);
+        if (extra is not null) input.Children.Add(extra);
+        var column = new StackPanel { Spacing = 2 };
+        column.Children.Add(input);
+        column.Children.Add(new TextBlock { Text = hint, FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap, MaxWidth = 420 });
+        if (warning is not null) column.Children.Add(warning);
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        row.Children.Add(new TextBlock { Text = label, Width = FieldLabelWidth, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 6, 0, 0) });
+        row.Children.Add(column);
+        return row;
     }
 
     private static StackPanel Row(string label, params UIElement[] fields)
@@ -48,14 +79,14 @@ public sealed partial class MainWindow
         storageBox.SelectedIndex = string.Equals(draft.StorageMode, "local", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
         var localPathBox = new TextBox { Width = 300, Text = draft.LocalVaultPath, PlaceholderText = "vault folder on this PC" };
         var browseButton = new Button { Content = "Browse…" };
-        var endpointBox = new TextBox { Width = 300, Text = draft.Endpoint, PlaceholderText = "https://" };
-        var regionBox = new TextBox { Width = 120, Text = draft.Region, PlaceholderText = "region" };
-        var bucketBox = new TextBox { Width = 172, Text = draft.Bucket, PlaceholderText = "bucket" };
-        var prefixBox = new TextBox { Width = 146, Text = draft.Prefix, PlaceholderText = "prefix (optional)" };
-        var accessKeyBox = new TextBox { Width = 146, Text = draft.AccessKey, PlaceholderText = "access key ID" };
+        var endpointBox = new TextBox { Width = 300, Text = draft.Endpoint, PlaceholderText = "https://s3.example.com:9000" };
+        var regionBox = new TextBox { Width = 120, Text = draft.Region, PlaceholderText = "us-east-1" };
+        var bucketBox = new TextBox { Width = 172, Text = draft.Bucket, PlaceholderText = "my-bucket" };
+        var prefixBox = new TextBox { Width = 300, Text = draft.Prefix, PlaceholderText = "(leave empty)" };
+        var accessKeyBox = new TextBox { Width = 300, Text = draft.AccessKey, PlaceholderText = "e.g. AKIA… / 20 characters" };
         var secretKeyBox = new PasswordBox { Width = 300, PlaceholderText = "secret access key" };
         var pathStyleCheck = new CheckBox { Content = "path-style", IsChecked = draft.PathStyle };
-        var passwordBox = new PasswordBox { Width = 300, PlaceholderText = "vault password" };
+        var passwordBox = new PasswordBox { Width = 300, PlaceholderText = "Cryptomator vault password" };
         var confirmBox = new PasswordBox { Width = 300, PlaceholderText = "type the password again" };
         var savePasswordCheck = new CheckBox { Content = "Save password in Credential Manager", IsChecked = true };
         var autoReconnectCheck = new CheckBox { Content = "Automatic connect / reconnect", IsChecked = draft.AutoReconnect };
@@ -75,14 +106,26 @@ public sealed partial class MainWindow
             MaxWidth = 480,
         };
 
-        var localRow = Row("Local path", localPathBox, browseButton);
-        var endpointRow = Row("Endpoint", endpointBox);
-        var regionRow = Row("Region / Bucket", regionBox, bucketBox);
-        // Same wording as the Vault tab: the second box is the S3 access key ID.
-        var prefixRow = Row("Prefix / Access / ID", prefixBox, accessKeyBox);
-        var secretRow = Row("Secret key", secretKeyBox);
+        var localRow = FieldRow("Local path", "Folder on this PC that holds the vault", localPathBox, browseButton);
+        var endpointRow = FieldRow("Endpoint URL", "Server address including the port (TrueNAS S3 uses port 9000)", endpointBox);
+        var regionRow = FieldRow("Region", "Usually us-east-1", regionBox);
+        var bucketRow = FieldRow("Bucket", "The bucket name on the server", bucketBox);
+        var prefixWarning = WarningText();
+        var prefixRow = FieldRow("Folder in bucket (prefix)", "Only if the vault lives in a subfolder. Usually empty.", prefixBox, null, prefixWarning);
+        var accessKeyWarning = WarningText();
+        var accessKeyRow = FieldRow("Access key ID", "Like a username for S3. Not the bucket name.", accessKeyBox, null, accessKeyWarning);
+        var secretRow = FieldRow("Secret access key", "Like a password for S3. Stored in Credential Manager, never in settings.", secretKeyBox);
+        void RefreshWarnings()
+        {
+            SetWarning(prefixWarning, S3FieldChecks.PrefixWarning(prefixBox.Text));
+            SetWarning(accessKeyWarning, S3FieldChecks.AccessKeyWarning(accessKeyBox.Text, bucketBox.Text));
+        }
+        prefixBox.TextChanged += (_, _) => RefreshWarnings();
+        accessKeyBox.TextChanged += (_, _) => RefreshWarnings();
+        bucketBox.TextChanged += (_, _) => RefreshWarnings();
+        RefreshWarnings();
         var pathStyleRow = Row("", pathStyleCheck);
-        var confirmRow = Row("Confirm password", confirmBox);
+        var confirmRow = FieldRow("Confirm vault password", "Type the same Cryptomator vault password again", confirmBox);
 
         var panel = new StackPanel { Spacing = 8, MinWidth = 500 };
         var modeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
@@ -94,10 +137,12 @@ public sealed partial class MainWindow
         panel.Children.Add(localRow);
         panel.Children.Add(endpointRow);
         panel.Children.Add(regionRow);
+        panel.Children.Add(bucketRow);
         panel.Children.Add(prefixRow);
+        panel.Children.Add(accessKeyRow);
         panel.Children.Add(secretRow);
         panel.Children.Add(pathStyleRow);
-        panel.Children.Add(Row("Password", passwordBox));
+        panel.Children.Add(FieldRow("Vault password", "The password that unlocks this Cryptomator vault. Not an S3 key.", passwordBox));
         panel.Children.Add(confirmRow);
         panel.Children.Add(warning);
         panel.Children.Add(savePasswordCheck);
@@ -136,10 +181,10 @@ public sealed partial class MainWindow
             var create = createRadio.IsChecked == true;
             var local = storageBox.SelectedIndex == 1;
             localRow.Visibility = local ? Visibility.Visible : Visibility.Collapsed;
-            foreach (var r in new UIElement[] { endpointRow, regionRow, secretRow, pathStyleRow })
+            foreach (var r in new UIElement[] { endpointRow, regionRow, bucketRow, accessKeyRow, secretRow, pathStyleRow })
                 r.Visibility = local ? Visibility.Collapsed : Visibility.Visible;
             // Local vaults still use a prefix (subfolder); only the access key ID box is S3-only.
-            accessKeyBox.Visibility = local ? Visibility.Collapsed : Visibility.Visible;
+            accessKeyRow.Visibility = local ? Visibility.Collapsed : Visibility.Visible;
             confirmRow.Visibility = create ? Visibility.Visible : Visibility.Collapsed;
             warning.Visibility = create ? Visibility.Visible : Visibility.Collapsed;
             dialog.PrimaryButtonText = create ? "Create Vault" : "Add Vault";

@@ -61,6 +61,10 @@ public sealed partial class MainWindow : Window
         _appWindow.Changed += OnAppWindowChanged;
 
         LoadFromVm();
+        PrefixBox.TextChanged += (_, _) => UpdateFieldWarnings();
+        AccessKeyBox.TextChanged += (_, _) => UpdateFieldWarnings();
+        BucketBox.TextChanged += (_, _) => UpdateFieldWarnings();
+        UpdateFieldWarnings();
         _vm.PropertyChanged += OnVmPropertyChanged;
         RefreshStatusStrip();
     }
@@ -79,7 +83,15 @@ public sealed partial class MainWindow : Window
         SetLamp(LampDns, _vm.LastProbe?.Dns ?? ProbeLamp.Unknown);
         SetLamp(LampTcp, _vm.LastProbe?.Tcp ?? ProbeLamp.Unknown);
         SetLamp(LampHttps, _vm.LastProbe?.Https ?? ProbeLamp.Unknown);
+        var tlsDetail = _vm.LastProbe?.HttpsDetail;
+        ToolTipService.SetToolTip(LampHttps, string.IsNullOrWhiteSpace(tlsDetail)
+            ? "TLS handshake with the S3 endpoint (green as soon as TLS is OK)"
+            : tlsDetail);
         SetLamp(LampList, _vm.LastProbe?.List ?? ProbeLamp.Unknown);
+        var listDetail = _vm.LastProbe is { List: ProbeLamp.Fail } lp && !string.IsNullOrWhiteSpace(lp.Detail)
+            ? lp.Detail
+            : "ListObjects on vault prefix (encrypted Cryptomator names)";
+        ToolTipService.SetToolTip(LampList, listDetail);
         // Cleartext list capability: green when vault session is unlocked (plaintext names).
         SetLamp(LampUnlocked, _vm.IsUnlocked ? ProbeLamp.Ok : ProbeLamp.Unknown);
 
@@ -1017,6 +1029,18 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { VmLog(ex); }
     }
 
+    /// <summary>Non-blocking hints when the prefix looks like an access key ID or the access key ID is the bucket name.</summary>
+    private void UpdateFieldWarnings()
+    {
+        static void Show(TextBlock target, string? text)
+        {
+            target.Text = text ?? "";
+            target.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;
+        }
+        Show(PrefixWarningText, S3FieldChecks.PrefixWarning(PrefixBox.Text));
+        Show(AccessKeyWarningText, S3FieldChecks.AccessKeyWarning(AccessKeyBox.Text, BucketBox.Text));
+    }
+
     private void ApplyStorageModeUi()
     {
         var local = string.Equals(_vm.Settings.StorageMode, "local", StringComparison.OrdinalIgnoreCase);
@@ -1027,10 +1051,10 @@ public sealed partial class MainWindow : Window
             : "Active: S3 / remote (storageMode=s3)";
         SetEnabled(LocalPathLabel, LocalVaultPathBox, local);
         SetEnabled(EndpointLabel, EndpointBox, !local);
-        SetEnabled(RegionBucketLabel, RegionBox, !local);
-        BucketBox.IsEnabled = !local;
-        SetEnabled(PrefixAccessLabel, PrefixBox, !local);
-        AccessKeyBox.IsEnabled = !local;
+        SetEnabled(RegionLabel, RegionBox, !local);
+        SetEnabled(BucketLabel, BucketBox, !local);
+        SetEnabled(PrefixLabel, PrefixBox, !local);
+        SetEnabled(AccessKeyLabel, AccessKeyBox, !local);
         SetEnabled(SecretKeyLabel, SecretKeyBox, !local);
         SaveSecretKeyButton.IsEnabled = !local;
         PathStyleCheck.IsEnabled = !local;

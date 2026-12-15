@@ -9,6 +9,10 @@ public static class ProxyHttp
     {
         var handler = new SocketsHttpHandler
         {
+            // S3 never redirects a signed request to a useful place; following a 302 (e.g. the
+            // TrueNAS web UI on port 443 -> /ui/) turns it into a 200 HTML page that later fails
+            // as a JSON/XML parse error. Return the redirect so the caller can explain it.
+            AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.All,
             ConnectTimeout = TimeSpan.FromSeconds(30),
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
