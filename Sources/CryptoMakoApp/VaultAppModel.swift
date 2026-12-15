@@ -23,6 +23,8 @@ final class VaultAppModel: ObservableObject {
     private(set) var store = VaultProfilesStore()
     /// App-level message (Backup tab, sync volume, migration). Vault messages live on each vault.
     @Published var detail = ""
+    /// vaults.json exists but can't be read: nothing may write it until it is fixed.
+    private(set) var vaultsFileUnreadable = false
     /// Why the last Backup / Sync start request did not start, shown on the Backup tab.
     @Published var backupStartError = ""
     @Published var transfer = TransferSnapshot.empty
@@ -136,11 +138,15 @@ final class VaultAppModel: ObservableObject {
             switch outcome {
             case .migratedLegacyVault:
                 Self.log.notice("migration: single-vault settings became vault #1 (legacy files kept in place)")
-            case .recoveredFromUnreadableStore:
-                detail = "vaults.json could not be read; it was set aside and your first vault was restored from the saved settings."
             case .alreadyMigrated, .freshInstall:
                 break
             }
+        } catch let unreadable as VaultProfilesStore.UnreadableError {
+            // Show why and change nothing: no vaults are loaded, and adding one is refused,
+            // so vaults.json is never overwritten while it can't be read.
+            Self.log.error("vaults.json unreadable: \(unreadable.reason, privacy: .public)")
+            vaultsFileUnreadable = true
+            detail = unreadable.errorDescription
         } catch {
             // Never lose the single vault: run it from the legacy settings without vaults.json.
             Self.log.error("migration: could not write vaults.json: \(error.localizedDescription, privacy: .public)")
@@ -223,6 +229,11 @@ final class VaultAppModel: ObservableObject {
     /// Write vaults.json (verified) and, for the migrated vault, the legacy
     /// settings.json / poc.json mirror the CLI and older tools read.
     func persistProfiles() throws {
+        if vaultsFileUnreadable, let url = VaultProfilesStore.defaultURL {
+            // Re-read for the current reason; never overwrite a file we couldn't parse.
+            _ = try VaultProfilesStore.read(from: url)
+            vaultsFileUnreadable = false
+        }
         var next = store
         next.profiles = vaults.map(\.profile)
         if let id = next.syncVolumeVaultID, next.profile(id: id) == nil {

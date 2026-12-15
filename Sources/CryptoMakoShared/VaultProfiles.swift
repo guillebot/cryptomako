@@ -96,6 +96,8 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     /// Finder location, so macOS deletes the downloaded copies and the listing, instead of
     /// only disconnecting it. Unlock adds it back and it enumerates fresh.
     public var removeFromMacWhenLocked: Bool
+    /// Keys written by other platforms that this version doesn't know; kept on save.
+    public var unknownKeys: [String: JSONValue] = [:]
 
     public init(
         id: String = UUID().uuidString,
@@ -129,11 +131,29 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         name = try c.decode(String.self, forKey: .name)
         settings = try c.decode(VaultSettings.self, forKey: .settings)
         domainIdentifier = try c.decodeIfPresent(String.self, forKey: .domainIdentifier)
-        usesLegacyStorage = try c.decode(Bool.self, forKey: .usesLegacyStorage)
-        addedAt = try c.decode(Date.self, forKey: .addedAt)
+        // Optional in vaults.json (Linux/Windows may omit them): defaults apply.
+        usesLegacyStorage = try c.decodeIfPresent(Bool.self, forKey: .usesLegacyStorage) ?? false
+        addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date(timeIntervalSince1970: 0)
         removeFromMacWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .removeFromMacWhenLocked) ?? false
         // Before 1.2.6 there is no finderName: the default applies.
         finderName = VaultFinderName.storedFinderName(try c.decodeIfPresent(String.self, forKey: .finderName))
+        unknownKeys = try UnknownJSONKeys.decode(
+            from: decoder,
+            known: ["id", "name", "finderName", "settings", "domainIdentifier", "usesLegacyStorage", "addedAt", "removeFromMacWhenLocked"]
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(finderName, forKey: .finderName)
+        try c.encode(settings, forKey: .settings)
+        try c.encodeIfPresent(domainIdentifier, forKey: .domainIdentifier)
+        try c.encode(usesLegacyStorage, forKey: .usesLegacyStorage)
+        try c.encode(addedAt, forKey: .addedAt)
+        try c.encode(removeFromMacWhenLocked, forKey: .removeFromMacWhenLocked)
+        try UnknownJSONKeys.encode(unknownKeys, to: encoder)
     }
 
     /// What Finder shows: the custom "Name in Finder", or "CryptoMako - <name>".
@@ -169,6 +189,64 @@ public struct VaultProfilesStore: Codable, Equatable, Sendable {
     public var syncVolumeVaultID: String?
     /// Vault the command-line tools use when none is named (`cryptomako vaults use`).
     public var defaultVaultID: String?
+    /// Keys written by other platforms that this version doesn't know; kept on save.
+    public var unknownKeys: [String: JSONValue] = [:]
+
+    private enum CodingKeys: String, CodingKey {
+        case version, profiles, syncVolumeVaultID, defaultVaultID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? Self.currentVersion
+        profiles = try c.decodeIfPresent([VaultProfile].self, forKey: .profiles) ?? []
+        syncVolumeVaultID = try c.decodeIfPresent(String.self, forKey: .syncVolumeVaultID)
+        defaultVaultID = try c.decodeIfPresent(String.self, forKey: .defaultVaultID)
+        unknownKeys = try UnknownJSONKeys.decode(from: decoder, known: ["version", "profiles", "syncVolumeVaultID", "defaultVaultID"])
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(version, forKey: .version)
+        try c.encode(profiles, forKey: .profiles)
+        try c.encodeIfPresent(syncVolumeVaultID, forKey: .syncVolumeVaultID)
+        try c.encodeIfPresent(defaultVaultID, forKey: .defaultVaultID)
+        try UnknownJSONKeys.encode(unknownKeys, to: encoder)
+    }
+
+    /// vaults.json exists but can't be decoded. Nothing is moved, rewritten or dropped.
+    public struct UnreadableError: LocalizedError, Equatable {
+        public let path: String
+        public let reason: String
+        public var errorDescription: String? {
+            "Can't read the vault list \(path): \(reason). Nothing was changed. Fix the file (or move it away to start over) and try again."
+        }
+    }
+
+    /// Decodes vaults.json, throwing UnreadableError with the reason when it can't.
+    public static func read(from url: URL) throws -> VaultProfilesStore {
+        let data: Data
+        do { data = try Data(contentsOf: url) } catch {
+            throw UnreadableError(path: url.path, reason: error.localizedDescription)
+        }
+        do { return try JSONDecoder.vaultProfiles.decode(VaultProfilesStore.self, from: data) } catch {
+            throw UnreadableError(path: url.path, reason: describe(error))
+        }
+    }
+
+    static func describe(_ error: Error) -> String {
+        switch error as? DecodingError {
+        case .dataCorrupted(let ctx): return "not valid JSON (\(ctx.debugDescription))"
+        case .keyNotFound(let key, let ctx): return "missing \"\(key.stringValue)\" at \(pathText(ctx.codingPath))"
+        case .typeMismatch(_, let ctx), .valueNotFound(_, let ctx):
+            return "wrong value at \(pathText(ctx.codingPath)) (\(ctx.debugDescription))"
+        default: return error.localizedDescription
+        }
+    }
+
+    private static func pathText(_ path: [CodingKey]) -> String {
+        path.isEmpty ? "top level" : path.map { $0.intValue.map { "[\($0)]" } ?? $0.stringValue }.joined(separator: ".")
+    }
 
     public init(version: Int = VaultProfilesStore.currentVersion, profiles: [VaultProfile] = [], syncVolumeVaultID: String? = nil, defaultVaultID: String? = nil) {
         self.version = version
@@ -212,8 +290,6 @@ public struct VaultProfilesStore: Codable, Equatable, Sendable {
         case migratedLegacyVault
         /// No legacy settings either: fresh install with zero vaults.
         case freshInstall
-        /// vaults.json existed but could not be decoded; moved aside, vault #1 rebuilt from legacy settings.
-        case recoveredFromUnreadableStore
     }
 
     /// Idempotent and crash-safe. Never deletes or rewrites any legacy file:
@@ -227,21 +303,15 @@ public struct VaultProfilesStore: Codable, Equatable, Sendable {
         now: Date = Date()
     ) throws -> (store: VaultProfilesStore, outcome: MigrationOutcome) {
         guard let storeURL else { throw CocoaError(.fileNoSuchFile) }
-        var recovered = false
         if FileManager.default.fileExists(atPath: storeURL.path) {
-            if let existing = load(from: storeURL) {
-                return (existing, .alreadyMigrated)
-            }
-            // Unreadable (truncated / future format): keep it for inspection, never overwrite in place.
-            let aside = storeURL.deletingLastPathComponent()
-                .appendingPathComponent("\(fileName).unreadable-\(Int(now.timeIntervalSince1970))")
-            try? FileManager.default.moveItem(at: storeURL, to: aside)
-            recovered = true
+            // Unreadable (truncated / future format / hand-edited): report it and leave the file
+            // exactly as it is. Never move it aside or start over, which would drop vaults.
+            return (try read(from: storeURL), .alreadyMigrated)
         }
         guard let legacy = legacySettings(), legacy.hasAnyConnectionValue else {
             let empty = VaultProfilesStore()
             try empty.save(to: storeURL)
-            return (empty, recovered ? .recoveredFromUnreadableStore : .freshInstall)
+            return (empty, .freshInstall)
         }
         let first = VaultProfile(
             id: newID(),
@@ -253,7 +323,7 @@ public struct VaultProfilesStore: Codable, Equatable, Sendable {
         )
         let store = VaultProfilesStore(profiles: [first])
         try store.save(to: storeURL)
-        return (store, recovered ? .recoveredFromUnreadableStore : .migratedLegacyVault)
+        return (store, .migratedLegacyVault)
     }
 
     // MARK: Lookup

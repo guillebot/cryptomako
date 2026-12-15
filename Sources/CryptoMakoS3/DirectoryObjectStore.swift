@@ -44,7 +44,7 @@ public final class DirectoryObjectStore: ObjectStore, @unchecked Sendable {
         var prefixes: [String] = []
         let items = (try? FileManager.default.contentsOfDirectory(
             at: dir,
-            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey]
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
         )) ?? []
         for item in items {
             let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
@@ -52,7 +52,8 @@ public final class DirectoryObjectStore: ObjectStore, @unchecked Sendable {
                 prefixes.append(prefix + item.lastPathComponent + "/")
             } else {
                 let size = (try? item.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-                objects.append(ListedObject(key: prefix + item.lastPathComponent, size: size, eTag: "local"))
+                let modified = try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                objects.append(ListedObject(key: prefix + item.lastPathComponent, size: size, eTag: "local", lastModified: modified))
             }
         }
         return PrefixListing(objects: objects, commonPrefixes: prefixes)

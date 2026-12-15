@@ -45,4 +45,14 @@ final class InteropFixtureVaultTests: XCTestCase {
     func testMacVaultOpens() async throws {
         try await checkGoldenTree("macos")
     }
+
+    /// Copied from cryptomako-ios fixtures/interop/ios (made by the iOS code path).
+    func testIOSVaultOpensOnMac() async throws {
+        try await checkGoldenTree("ios-vault")
+    }
+
+    /// Windows before 1.2.7 wrote encrypted names without base64 "=" padding.
+    func testUnpaddedNamesVaultOpensOnMac() async throws {
+        try await checkGoldenTree("unpadded-names")
+    }
 }

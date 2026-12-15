@@ -97,6 +97,61 @@ func (s *s3Store) ListImmediate(prefix string) (objects []string, prefixes []str
 	return objects, prefixes, nil
 }
 
+// ListImmediateInfo is ListImmediate with sizes and modification times.
+func (s *s3Store) ListImmediateInfo(prefix string) ([]ObjectInfo, []string, error) {
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	full := s.fullKey(prefix)
+	var objects []ObjectInfo
+	var prefixes []string
+	var token string
+	for {
+		page, err := s.client.ListObjectsV2(s.ctx, full, "/", token)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, o := range page.Objects {
+			rel := s.strip(o.Key)
+			if rel == "" || strings.HasSuffix(rel, "/") {
+				continue
+			}
+			rest := strings.TrimPrefix(rel, prefix)
+			if rest == "" || strings.Contains(rest, "/") {
+				continue
+			}
+			objects = append(objects, ObjectInfo{Key: rel, Size: o.Size, ModTime: o.LastModified})
+		}
+		for _, p := range page.CommonPrefixes {
+			rel := s.strip(p)
+			if rel == "" {
+				continue
+			}
+			if !strings.HasSuffix(rel, "/") {
+				rel += "/"
+			}
+			prefixes = append(prefixes, rel)
+		}
+		if !page.IsTruncated || page.NextContinuationToken == "" {
+			break
+		}
+		token = page.NextContinuationToken
+	}
+	return objects, prefixes, nil
+}
+
+// Stat is a HEAD request (size and Last-Modified, no download).
+func (s *s3Store) Stat(key string) (ObjectInfo, error) {
+	meta, ok, err := s.client.HeadObjectInfo(s.ctx, s.fullKey(key))
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	if !ok {
+		return ObjectInfo{}, errNotFound
+	}
+	return ObjectInfo{Key: key, Size: meta.Size, ModTime: meta.LastModified}, nil
+}
+
 func isNotFound(err error) bool {
 	if err == nil {
 		return false

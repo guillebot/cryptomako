@@ -18,7 +18,7 @@ func TestTrackerKeepsFailedUploadsUntilRetry(t *testing.T) {
 	}
 	defer s.Close()
 	tr := NewTracker()
-	fn := &fileNode{session: s, clearPath: "/new.txt", rw: true, tracker: tr, loaded: true}
+	fn := testFile(s, "/new.txt", tr)
 	tr.addNode(fn)
 	of := &openFile{node: fn}
 	ctx := context.Background()

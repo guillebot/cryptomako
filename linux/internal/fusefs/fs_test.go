@@ -78,8 +78,8 @@ func TestNewCleartextRootReaddir(t *testing.T) {
 	if !ok {
 		t.Fatalf("root type %T", embed)
 	}
-	if root.clearPath != "/" {
-		t.Fatalf("clearPath=%q", root.clearPath)
+	if p, ok := root.path(); !ok || p != "/" {
+		t.Fatalf("root path=%q", p)
 	}
 
 	stream, errno := root.Readdir(context.Background())
@@ -159,7 +159,7 @@ func TestFUSEWritableWriteFlushRoundTrip(t *testing.T) {
 	if err := s.PutFile("/note.txt", nil); err != nil {
 		t.Fatal(err)
 	}
-	fn := &fileNode{session: s, clearPath: "/note.txt", rw: true, loaded: true}
+	fn := testFile(s, "/note.txt", nil)
 	fh := &openFile{node: fn, data: nil, dirty: false}
 	ctx := context.Background()
 	payload := []byte("writable-fuse-payload\n")
@@ -250,7 +250,8 @@ func TestFUSEWritableFailClosedOnFlush(t *testing.T) {
 	}
 	defer s2.Close()
 
-	fn := &fileNode{session: s2, clearPath: "/x.txt", rw: true, loaded: true, data: []byte("old")}
+	fn := testFile(s2, "/x.txt", nil)
+	fn.data = []byte("old")
 	fh := &openFile{node: fn, data: []byte("new-data"), dirty: true}
 	if errno := fn.Flush(context.Background(), fh); errno != syscall.EIO {
 		t.Fatalf("want EIO got %v", errno)
@@ -266,4 +267,9 @@ func chmodTree(t *testing.T, root string, mode os.FileMode) {
 		_ = os.Chmod(path, mode)
 		return nil
 	})
+}
+
+// testFile is a writable file node that is not attached to a mount.
+func testFile(s *vault.Session, p string, tr *Tracker) *fileNode {
+	return &fileNode{m: &mountInfo{session: s, rw: true, tracker: tr}, fixedPath: p, loaded: true}
 }
