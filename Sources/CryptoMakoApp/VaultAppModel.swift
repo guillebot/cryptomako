@@ -105,6 +105,11 @@ final class VaultAppModel: ObservableObject {
         vaults.filter { $0.id != id }.map(\.name)
     }
 
+    /// What Finder shows for every other vault (Finder names must not share a folder).
+    func otherFinderNames(except id: String?) -> [String] {
+        vaults.filter { $0.id != id }.map(\.finderDisplayName)
+    }
+
     func owner(ofDomainIdentifier domainID: String, except id: String) -> VaultController? {
         vaults.first { $0.id != id && $0.domainIdentifier == domainID }
     }
@@ -234,17 +239,22 @@ final class VaultAppModel: ObservableObject {
 
     /// Add a vault from the Add Vault sheet. Secrets go straight to its own Keychain items.
     @discardableResult
-    func addVault(name rawName: String, settings: VaultSettings, secretKey: String, password: String) throws -> VaultController {
+    func addVault(name rawName: String, finderName rawFinderName: String = "", settings: VaultSettings, secretKey: String, password: String) throws -> VaultController {
         let name = VaultFinderName.normalize(rawName)
         if let problem = VaultFinderName.problem(name, others: vaults.map(\.name)) {
             throw NSError(domain: "CryptoMako", code: 10, userInfo: [NSLocalizedDescriptionKey: problem.description])
+        }
+        let finderName = VaultFinderName.storedFinderName(rawFinderName)
+        let shown = finderName ?? VaultFinderName.defaultFinderName(forVaultName: name)
+        if let problem = VaultFinderName.finderNameProblem(shown, others: vaults.map(\.finderDisplayName)) {
+            throw NSError(domain: "CryptoMako", code: 10, userInfo: [NSLocalizedDescriptionKey: "Name in Finder: \(problem.description)"])
         }
         var normalized = settings
         normalized.normalizeForSave()
         // A fresh install has no legacy vault: the first vault added takes the legacy
         // names so the CLI keeps working with it.
         let legacy = vaults.isEmpty && store.legacyProfile == nil
-        let profile = VaultProfile(name: name, settings: normalized, usesLegacyStorage: legacy)
+        let profile = VaultProfile(name: name, settings: normalized, usesLegacyStorage: legacy, finderName: finderName)
         let vault = VaultController(profile: profile, app: self)
         vaults.append(vault)
         do {
