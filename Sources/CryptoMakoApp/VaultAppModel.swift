@@ -146,7 +146,7 @@ final class VaultAppModel: ObservableObject {
             // so vaults.json is never overwritten while it can't be read.
             Self.log.error("vaults.json unreadable: \(unreadable.reason, privacy: .public)")
             vaultsFileUnreadable = true
-            detail = unreadable.errorDescription
+            detail = unreadable.errorDescription ?? unreadable.reason
         } catch {
             // Never lose the single vault: run it from the legacy settings without vaults.json.
             Self.log.error("migration: could not write vaults.json: \(error.localizedDescription, privacy: .public)")
