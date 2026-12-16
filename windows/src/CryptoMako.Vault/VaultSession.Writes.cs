@@ -40,7 +40,8 @@ public sealed partial class VaultSession
         if (prepared.shortened)
             await _store.PutObjectAsync(prepared.folderPrefix + "name.c9s", Encoding.UTF8.GetBytes(prepared.encName), ct);
         await _store.PutObjectAsync(prepared.dirMarkerKey, idData, ct);
-        await _store.PutObjectAsync(prepared.dirIdKey, idData, ct);
+        // dirid.c9r backup: encrypted dir id, same call as the root backup (encrypted empty).
+        await _store.PutObjectAsync(prepared.dirIdKey, EncryptDirIdBackup(childDirId), ct);
 
         return new VaultNode
         {
@@ -64,44 +65,12 @@ public sealed partial class VaultSession
         if (string.IsNullOrEmpty(name) || name.Contains('/'))
             throw new ArgumentException("invalid file name", nameof(cleartextName));
 
-        var prepared = WithCryptor(cryptor =>
-        {
-            var encName = cryptor.EncryptFileName(name, Encoding.UTF8.GetBytes(parentDirId)) + ".c9r";
-            var parentPrefix = DirLayout.CiphertextDirectoryPrefix(Prefix, cryptor, parentDirId);
-            return (encName, parentPrefix);
-        });
-
         byte[] ciphertext;
         using (var worker = MakeWorkerCryptor())
             ciphertext = worker.EncryptContent(cleartextContents);
 
-        string ciphertextKey;
-        string displayCipherName;
-        if (prepared.encName.Length > Metadata.ShorteningThreshold)
-        {
-            var shortName = DirLayout.ShortenedName(prepared.encName);
-            var folder = prepared.parentPrefix + shortName + "/";
-            ciphertextKey = folder + "contents.c9r";
-            displayCipherName = shortName;
-            await _store.PutObjectAsync(folder + "name.c9s", Encoding.UTF8.GetBytes(prepared.encName), ct);
-            await _store.PutObjectAsync(ciphertextKey, ciphertext, ct);
-        }
-        else
-        {
-            ciphertextKey = prepared.parentPrefix + prepared.encName;
-            displayCipherName = prepared.encName;
-            await _store.PutObjectAsync(ciphertextKey, ciphertext, ct);
-        }
-
-        return new VaultNode
-        {
-            CleartextName = name,
-            Kind = NodeKind.File,
-            CipherName = displayCipherName,
-            ParentDirId = parentDirId,
-            CiphertextKey = ciphertextKey,
-            Size = ciphertext.Length,
-        };
+        var (safeNode, _) = await PutCiphertextSafeAsync(parentDirId, name, ciphertext, ct).ConfigureAwait(false);
+        return safeNode;
     }
 
     public async Task<VaultNode> PutFileAsync(
@@ -298,27 +267,26 @@ public sealed partial class VaultSession
         if (node.Kind == NodeKind.File)
         {
             var cipherBytes = await _store.GetObjectAsync(node.CiphertextKey, ct);
-            var created = await PutCiphertextFileAsync(parentDirId, newName, cipherBytes, ct);
+            var created = await PutCiphertextFileAsync(parentDirId, newName, cipherBytes, ct, createOnly: true);
             await DeleteFileAsync(node, ct);
             return created;
         }
 
         if (node.Kind == NodeKind.Directory && node.DirId is not null)
         {
-            // Re-link same dirId under a new encrypted name; children stay put.
-            var created = await CreateDirectoryLinkAsync(parentDirId, newName, node.DirId, ct);
+            // Move only the folder's dir.c9r (its contents stay where they are): copy the
+            // dir.c9r bytes to the new encrypted name (create-only), then delete the old one.
+            var dirMarkerBytes = await _store.GetObjectAsync(node.CiphertextKey, ct);
+            var created = await CopyDirectoryMarkerAsync(parentDirId, newName, dirMarkerBytes, ct);
             // Remove old parent marker only (keep dirid.c9r under the dirId prefix).
-            if (!string.IsNullOrEmpty(node.CiphertextKey))
+            await _store.DeleteObjectAsync(node.CiphertextKey, ct);
+            if (node.CipherName.EndsWith(".c9s", StringComparison.Ordinal))
             {
-                await _store.DeleteObjectAsync(node.CiphertextKey, ct);
-                if (node.CipherName.EndsWith(".c9s", StringComparison.Ordinal))
-                {
-                    var folder = node.CiphertextKey.EndsWith("dir.c9r", StringComparison.Ordinal)
-                        ? node.CiphertextKey[..^"dir.c9r".Length]
-                        : node.CiphertextKey.TrimEnd('/') + "/";
-                    try { await _store.DeleteObjectAsync(folder + "name.c9s", ct); }
-                    catch (ObjectNotFoundException) { }
-                }
+                var folder = node.CiphertextKey.EndsWith("dir.c9r", StringComparison.Ordinal)
+                    ? node.CiphertextKey[..^"dir.c9r".Length]
+                    : node.CiphertextKey.TrimEnd('/') + "/";
+                try { await _store.DeleteObjectAsync(folder + "name.c9s", ct); }
+                catch (ObjectNotFoundException) { }
             }
             return created;
         }
@@ -330,7 +298,8 @@ public sealed partial class VaultSession
         string parentDirId,
         string cleartextName,
         byte[] ciphertext,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool createOnly = false)
     {
         var name = cleartextName.Trim();
         var prepared = WithCryptor(cryptor =>
@@ -348,13 +317,19 @@ public sealed partial class VaultSession
             var folder = prepared.parentPrefix + display + "/";
             ciphertextKey = folder + "contents.c9r";
             await _store.PutObjectAsync(folder + "name.c9s", Encoding.UTF8.GetBytes(prepared.encName), ct);
-            await _store.PutObjectAsync(ciphertextKey, ciphertext, ct);
+            if (createOnly)
+                await ConditionalPutAsync(ciphertextKey, ciphertext, PutCondition.CreateOnly, ct);
+            else
+                await _store.PutObjectAsync(ciphertextKey, ciphertext, ct);
         }
         else
         {
             display = prepared.encName;
             ciphertextKey = prepared.parentPrefix + prepared.encName;
-            await _store.PutObjectAsync(ciphertextKey, ciphertext, ct);
+            if (createOnly)
+                await ConditionalPutAsync(ciphertextKey, ciphertext, PutCondition.CreateOnly, ct);
+            else
+                await _store.PutObjectAsync(ciphertextKey, ciphertext, ct);
         }
 
         return new VaultNode
@@ -409,5 +384,36 @@ public sealed partial class VaultSession
         var p = path.StartsWith('/') ? path : "/" + path;
         if (p.Length > 1 && p.EndsWith('/')) p = p.TrimEnd('/');
         return p;
+    }
+
+    /// <summary>Writes an existing dir.c9r (same bytes) under a new encrypted directory name. Create-only.</summary>
+    private async Task<VaultNode> CopyDirectoryMarkerAsync(
+        string parentDirId,
+        string cleartextName,
+        byte[] dirMarkerBytes,
+        CancellationToken ct)
+    {
+        var name = cleartextName.Trim();
+        var prepared = WithCryptor(cryptor =>
+        {
+            var encName = cryptor.EncryptFileName(name, Encoding.UTF8.GetBytes(parentDirId)) + ".c9r";
+            var parentPrefix = DirLayout.CiphertextDirectoryPrefix(Prefix, cryptor, parentDirId);
+            var shortened = encName.Length > Metadata.ShorteningThreshold;
+            var display = shortened ? DirLayout.ShortenedName(encName) : encName;
+            var folderPrefix = parentPrefix + display + "/";
+            return (encName, folderPrefix, folderPrefix + "dir.c9r", display, shortened);
+        });
+        if (prepared.shortened)
+            await ConditionalPutAsync(prepared.folderPrefix + "name.c9s", Encoding.UTF8.GetBytes(prepared.encName), PutCondition.CreateOnly, ct);
+        await ConditionalPutAsync(prepared.Item3, dirMarkerBytes, PutCondition.CreateOnly, ct);
+        return new VaultNode
+        {
+            CleartextName = name,
+            Kind = NodeKind.Directory,
+            CipherName = prepared.display,
+            ParentDirId = parentDirId,
+            DirId = Encoding.UTF8.GetString(dirMarkerBytes).Trim(),
+            CiphertextKey = prepared.Item3,
+        };
     }
 }

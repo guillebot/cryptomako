@@ -44,6 +44,9 @@ extension VaultSession {
         }
 
         let idData = Data(childDirId.utf8)
+        // dir.c9r holds the ID in plain text; the dirid.c9r backup is encrypted like a
+        // regular file (header + content), as stock Cryptomator writes it.
+        let backupData = try encryptSmall(idData)
         let transferToken = TransferMetrics.beginPut(
             name: name + "/",
             operation: "Create directory",
@@ -59,11 +62,12 @@ extension VaultSession {
                 let markerKey = prepared.dirMarkerKey
                 let idKey = prepared.dirIdKey
                 let payload = idData
+                let backup = backupData
                 group.addTask { try await self.store.putObject(key: markerKey, data: payload) }
-                group.addTask { try await self.store.putObject(key: idKey, data: payload) }
+                group.addTask { try await self.store.putObject(key: idKey, data: backup) }
                 try await group.waitForAll()
             }
-            TransferMetrics.endPutSuccess(token: transferToken, bytes: Int64(idData.count * 2))
+            TransferMetrics.endPutSuccess(token: transferToken, bytes: Int64(idData.count + backupData.count))
         } catch {
             TransferMetrics.endPutFailure(token: transferToken, error: error)
             throw error
@@ -89,7 +93,9 @@ extension VaultSession {
         contentsURL: URL,
         diagnosticPath: String? = nil,
         diagnosticSourceID: String? = nil,
-        diagnosticRunID: UUID? = nil
+        diagnosticRunID: UUID? = nil,
+        existing: VaultNode? = nil,
+        condition: PutCondition = .none
     ) async throws -> VaultNode {
         // Validate the raw name first: trimming would silently turn "Icon\r" into "Icon".
         try VaultName.validate(cleartextName)
@@ -128,24 +134,30 @@ extension VaultSession {
             let ciphertextKey: String
             let displayCipherName: String
             let cipherSize = (try? cipherURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-            if prepared.encName.count > config.shorteningThreshold {
+            var nameKey: String?
+            if let existing, existing.kind == .file, existing.parentDirId == parentDirId, existing.cleartextName == name {
+                // Overwrite the object that is actually stored (it may be an unpadded or
+                // padded spelling written by another app), never a second copy.
+                ciphertextKey = existing.ciphertextKey
+                displayCipherName = existing.cipherName
+            } else if prepared.encName.count > config.shorteningThreshold {
                 let short = DirLayout.shortenedName(ciphertextFileName: prepared.encName)
                 let folder = prepared.parentPrefix + short + "/"
                 ciphertextKey = folder + "contents.c9r"
                 displayCipherName = short
-                let nameKey = folder + "name.c9s"
-                let nameData = Data(prepared.encName.utf8)
-                let contentKey = ciphertextKey
-                let contentURL = cipherURL
-                try await withThrowingTaskGroup(of: Void.self) { group in
-                    group.addTask { try await self.store.putObject(key: nameKey, data: nameData) }
-                    group.addTask { try await self.store.putObject(key: contentKey, from: contentURL) }
-                    try await group.waitForAll()
-                }
+                nameKey = folder + "name.c9s"
             } else {
                 ciphertextKey = prepared.parentPrefix + prepared.encName
-                try await store.putObject(key: ciphertextKey, from: cipherURL)
                 displayCipherName = prepared.encName
+            }
+            let eTag: String?
+            do {
+                eTag = try await store.putObject(key: ciphertextKey, from: cipherURL, condition: condition)
+            } catch ObjectStoreError.preconditionFailed {
+                throw VaultError.conflict(name)
+            }
+            if let nameKey {
+                try await store.putObject(key: nameKey, data: Data(prepared.encName.utf8))
             }
             TransferMetrics.endPutSuccess(token: transferToken, bytes: cipherSize)
             // Local ciphertext size is authoritative; skip remote HEAD (extra RTT).
@@ -157,7 +169,7 @@ extension VaultSession {
                 dirId: nil,
                 ciphertextKey: ciphertextKey,
                 size: cipherSize,
-                eTag: nil
+                eTag: eTag
             )
         } catch {
             TransferMetrics.endPutFailure(token: transferToken, error: error)
@@ -175,6 +187,11 @@ extension VaultSession {
             try await store.deleteObject(key: node.ciphertextKey)
         } else {
             try await store.deleteObject(key: node.ciphertextKey)
+        }
+        // Other spellings of the same name (padded / unpadded .c9r or .c9s) would
+        // otherwise reappear after the delete.
+        for shadow in node.shadows where shadow.kind != .directory {
+            try? await deleteFile(node: shadow)
         }
         TransferMetrics.recordDeleteSuccess(vaultID: metricsVaultID)
     }
@@ -242,6 +259,19 @@ extension VaultSession {
             )
         }
         try? await store.deleteObject(key: childPrefix + "dirid.c9r")
+        // Another spelling of this folder's marker: the same folder listed twice
+        // goes with it; a different folder under the same name is deleted only
+        // when the caller asked for a recursive delete.
+        for shadow in node.shadows where shadow.kind == .directory {
+            if shadow.dirId == dirId {
+                try? await store.deleteObject(key: shadow.ciphertextKey)
+                if shadow.cipherName.hasSuffix(".c9s") {
+                    try? await store.deleteObject(key: shadow.ciphertextKey.replacingOccurrences(of: "dir.c9r", with: "") + "name.c9s")
+                }
+            } else if recursive {
+                try await deleteDirectory(node: shadow, recursive: true, onProgress: onProgress)
+            }
+        }
         TransferMetrics.recordDeleteSuccess(vaultID: metricsVaultID)
         onProgress?()
     }

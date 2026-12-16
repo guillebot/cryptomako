@@ -28,6 +28,8 @@ type VaultSettings struct {
 	AccessKey      string `json:"accessKey"`
 	LocalVaultPath string `json:"localVaultPath,omitempty"`
 	AutoReconnect  bool   `json:"autoReconnect"`
+
+	extra extraKeys // keys this build does not know; written back on save
 }
 
 // IsLocal reports a vault directory on disk.
@@ -49,6 +51,8 @@ type VaultProfile struct {
 	// "remove from this computer when locked": on unmount, wait for uploads,
 	// then wipe local copies. Off by default.
 	RemoveFromMacWhenLocked bool `json:"removeFromMacWhenLocked"`
+
+	extra extraKeys
 }
 
 // VaultProfiles is the vaults.json file.
@@ -57,6 +61,8 @@ type VaultProfiles struct {
 	Profiles          []VaultProfile `json:"profiles"`
 	SyncVolumeVaultID *string        `json:"syncVolumeVaultID,omitempty"`
 	DefaultVaultID    *string        `json:"defaultVaultID,omitempty"`
+
+	extra extraKeys
 }
 
 // LegacyVaultName is what the migrated single vault is called (same as macOS).
@@ -77,11 +83,12 @@ func DefaultVaultsPath() string {
 func LoadOrMigrateVaults(storePath, legacyConfigPath string) (*VaultProfiles, error) {
 	if data, err := os.ReadFile(storePath); err == nil {
 		var p VaultProfiles
-		if jerr := json.Unmarshal(data, &p); jerr == nil {
-			return &p, nil
+		if jerr := json.Unmarshal(data, &p); jerr != nil {
+			// Never drop or replace vaults silently: leave the file alone and say why.
+			return nil, fmt.Errorf("can't read the vault list %s: %v. Nothing was changed. Fix the file (or move it away to start over) and try again", storePath, jerr)
 		}
-		aside := fmt.Sprintf("%s.unreadable-%d", storePath, time.Now().Unix())
-		_ = os.Rename(storePath, aside)
+		p.applyDefaults()
+		return &p, nil
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -99,6 +106,32 @@ func LoadOrMigrateVaults(storePath, legacyConfigPath string) (*VaultProfiles, er
 		return nil, err
 	}
 	return store, nil
+}
+
+// applyDefaults fills keys an older or other-platform vaults.json may omit.
+func (v *VaultProfiles) applyDefaults() {
+	if v.Version == 0 {
+		v.Version = 1
+	}
+	if v.Profiles == nil {
+		v.Profiles = []VaultProfile{}
+	}
+	for i := range v.Profiles {
+		p := &v.Profiles[i]
+		if p.ID == "" {
+			p.ID = newID()
+		}
+		if p.Settings.StorageMode == "" {
+			if p.Settings.LocalVaultPath != "" {
+				p.Settings.StorageMode = "local"
+			} else {
+				p.Settings.StorageMode = "s3"
+			}
+		}
+		if p.Settings.Region == "" && !p.Settings.IsLocal() {
+			p.Settings.Region = "us-east-1"
+		}
+	}
 }
 
 func legacySettings(path string) (VaultSettings, bool) {
@@ -296,6 +329,11 @@ func (v *VaultProfiles) Default() *VaultProfile {
 
 // Add a profile; empty name defaults to the bucket.
 func (v *VaultProfiles) Add(name string, s VaultSettings) (*VaultProfile, error) {
+	if !s.IsLocal() {
+		if err := ValidateEndpoint(s.Endpoint); err != nil {
+			return nil, err
+		}
+	}
 	others := v.names("")
 	if strings.TrimSpace(name) == "" {
 		name = SuggestVaultName(s, others)

@@ -9,6 +9,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/guillebot/cryptomako/linux/internal/config"
 )
@@ -22,6 +23,12 @@ const defaultShorteningThreshold = 220
 type Entry struct {
 	Name  string
 	IsDir bool
+	// Size is the cleartext size computed from the ciphertext length (-1 if unknown).
+	Size int64
+	// ModTime is the object's last-modified time (zero if unknown).
+	ModTime time.Time
+	// ETag of the ciphertext object ("" if unknown), for conditional uploads.
+	ETag string
 }
 
 type nodeKind int
@@ -39,6 +46,12 @@ type node struct {
 	parentDirID   string
 	dirID         string
 	ciphertextKey string
+	size          int64 // ciphertext bytes, -1 unknown
+	modTime       time.Time
+	etag          string
+	// shadows: other entries in the folder that decrypt to the same name and
+	// kind (padded and unpadded spellings), hidden from listings.
+	shadows []node
 }
 
 // Session is an unlocked vault handle (cleartext UX; ciphertext stays on store).
@@ -51,6 +64,10 @@ type Session struct {
 	cfg     config.Config
 	store   objectStore
 	cryptor *Cryptor
+
+	// ListCacheTTL reuses folder listings for this long (0 disables).
+	ListCacheTTL time.Duration
+	cache        listCache
 }
 
 // Unlock opens a format-8 SIV_GCM vault from local disk or S3 config.
@@ -133,6 +150,7 @@ func unlockWithStore(cfg config.Config, store objectStore) (*Session, error) {
 		CipherCombo:      payload.CipherCombo,
 		RootCipherPrefix: rootPrefix,
 		shorteningThresh: thresh,
+		ListCacheTTL:     DefaultListCacheTTL,
 		cfg:              cfg,
 		store:            store,
 		cryptor:          cryptor,
@@ -175,7 +193,7 @@ func (s *Session) List(cleartextPath string, recursive bool) ([]Entry, error) {
 		out := make([]Entry, 0, len(nodes))
 		for _, n := range nodes {
 			p := joinClear(start, n.clearName)
-			out = append(out, Entry{Name: p, IsDir: n.kind == nodeDir})
+			out = append(out, n.entry(p))
 		}
 		return out, nil
 	}
@@ -201,7 +219,7 @@ func (s *Session) List(cleartextPath string, recursive bool) ([]Entry, error) {
 		n := top.nodes[top.idx]
 		top.idx++
 		childPath := joinClear(top.path, n.clearName)
-		out = append(out, Entry{Name: childPath, IsDir: n.kind == nodeDir})
+		out = append(out, n.entry(childPath))
 		if n.kind == nodeDir && n.dirID != "" {
 			childNodes, err := s.listDir(n.dirID)
 			if err != nil {
@@ -234,17 +252,20 @@ func (s *Session) Open(cleartextPath string) (io.ReadCloser, error) {
 }
 
 func (s *Session) listDir(dirID string) ([]node, error) {
+	if nodes, ok := s.cachedDir(dirID); ok {
+		return nodes, nil
+	}
 	prefix, err := s.cryptor.dirPrefix(dirID)
 	if err != nil {
 		return nil, err
 	}
-	objects, prefixes, err := s.store.ListImmediate(prefix)
+	objects, prefixes, err := listInfo(s.store, prefix)
 	if err != nil {
 		return nil, err
 	}
 	var nodes []node
-	for _, key := range objects {
-		name := strings.TrimPrefix(key, prefix)
+	for _, obj := range objects {
+		name := strings.TrimPrefix(obj.Key, prefix)
 		if name == "" || strings.Contains(name, "/") {
 			continue
 		}
@@ -252,7 +273,10 @@ func (s *Session) listDir(dirID string) ([]node, error) {
 			continue
 		}
 		if strings.HasSuffix(name, ".c9r") {
-			if n, ok := s.nodeForFile(name, dirID, key); ok {
+			if n, ok := s.nodeForFile(name, dirID, obj.Key); ok {
+				n.size = obj.Size
+				n.modTime = obj.ModTime
+				n.etag = obj.ETag
 				nodes = append(nodes, n)
 			}
 		}
@@ -266,9 +290,11 @@ func (s *Session) listDir(dirID string) ([]node, error) {
 			nodes = append(nodes, n)
 		}
 	}
+	nodes = dedupeTwins(nodes)
 	sort.Slice(nodes, func(i, j int) bool {
 		return strings.ToLower(nodes[i].clearName) < strings.ToLower(nodes[j].clearName)
 	})
+	s.rememberDir(dirID, nodes)
 	return nodes, nil
 }
 
@@ -284,6 +310,7 @@ func (s *Session) nodeForFile(name, parentDirID, key string) (node, bool) {
 		cipherName:    name,
 		parentDirID:   parentDirID,
 		ciphertextKey: key,
+		size:          -1,
 	}, true
 }
 
@@ -351,13 +378,16 @@ func (s *Session) nodeForShortened(cipherName, parentDirID, folderPrefix string)
 		}, true
 	}
 	contentsKey := folderPrefix + "contents.c9r"
-	if s.store.Exists(contentsKey) {
+	if info, ok := s.statKey(contentsKey); ok {
 		return node{
 			clearName:     clear,
 			kind:          nodeFile,
 			cipherName:    cipherName,
 			parentDirID:   parentDirID,
 			ciphertextKey: contentsKey,
+			size:          info.Size,
+			modTime:       info.ModTime,
+			etag:          info.ETag,
 		}, true
 	}
 	if s.store.Exists(folderPrefix + "symlink.c9r") {

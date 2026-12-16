@@ -1,4 +1,5 @@
 import AppKit
+import CryptoMakoShared
 import Foundation
 
 /// Lightweight GitHub Releases check for SwiftPM / unsigned builds.
@@ -11,7 +12,7 @@ enum UpdateChecker {
     static let releasesPageURL = URL(string: "https://github.com/\(owner)/\(repo)/releases")!
 
     private static let latestAPI = URL(
-        string: "https://api.github.com/repos/\(owner)/\(repo)/releases/latest"
+        string: "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=30"
     )!
 
     enum Outcome: Sendable {
@@ -106,58 +107,28 @@ enum UpdateChecker {
                 return .unexpected("HTTP \(http.statusCode)\(body.isEmpty ? "" : ": \(body.prefix(120))")")
             }
 
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
                 return .unexpected("invalid JSON")
             }
-            // GitHub returns a message object for some error shapes even with 200 rarely;
-            // empty tag means no usable release.
-            guard let tag = json["tag_name"] as? String, !tag.isEmpty else {
+            switch ReleaseVersion.evaluate(releases: json, currentMarketing: AppVersion.marketing) {
+            case .noRelease:
                 return .noReleases
-            }
-            let latest = normalizeTag(tag)
-            let current = normalizeTag(AppVersion.marketing)
-            let htmlURL = (json["html_url"] as? String).flatMap(URL.init(string:))
-
-            if compareVersions(latest, current) == .orderedDescending {
+            case let .updateAvailable(latest, htmlURL):
                 return .updateAvailable(current: AppVersion.displayString, latest: latest, htmlURL: htmlURL)
+            case let .upToDate(latest):
+                return .upToDate(current: AppVersion.displayString, latest: latest)
             }
-            return .upToDate(current: AppVersion.displayString, latest: latest)
         } catch {
             return .networkError(error.localizedDescription)
         }
     }
 
     static func normalizeTag(_ tag: String) -> String {
-        var t = tag.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.lowercased().hasPrefix("v") {
-            t = String(t.dropFirst())
-        }
-        // Drop swift-run suffix for comparison.
-        if let range = t.range(of: "-dev") {
-            t = String(t[..<range.lowerBound])
-        }
-        return t
+        ReleaseVersion.normalizeTag(tag)
     }
 
     /// Numeric-ish semver compare: `1.2.3` vs `1.10.0`. Non-numeric segments compare as strings.
     static func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        let left = lhs.split(separator: ".").map(String.init)
-        let right = rhs.split(separator: ".").map(String.init)
-        let count = max(left.count, right.count)
-        for i in 0..<count {
-            let a = i < left.count ? left[i] : "0"
-            let b = i < right.count ? right[i] : "0"
-            if let ai = Int(a), let bi = Int(b) {
-                if ai != bi {
-                    return ai < bi ? .orderedAscending : .orderedDescending
-                }
-            } else {
-                let c = a.compare(b, options: .numeric)
-                if c != .orderedSame {
-                    return c
-                }
-            }
-        }
-        return .orderedSame
+        ReleaseVersion.compare(lhs, rhs)
     }
 }

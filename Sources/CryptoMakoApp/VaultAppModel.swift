@@ -23,6 +23,8 @@ final class VaultAppModel: ObservableObject {
     private(set) var store = VaultProfilesStore()
     /// App-level message (Backup tab, sync volume, migration). Vault messages live on each vault.
     @Published var detail = ""
+    /// vaults.json exists but can't be read: nothing may write it until it is fixed.
+    private(set) var vaultsFileUnreadable = false
     /// Why the last Backup / Sync start request did not start, shown on the Backup tab.
     @Published var backupStartError = ""
     @Published var transfer = TransferSnapshot.empty
@@ -105,6 +107,11 @@ final class VaultAppModel: ObservableObject {
         vaults.filter { $0.id != id }.map(\.name)
     }
 
+    /// What Finder shows for every other vault (Finder names must not share a folder).
+    func otherFinderNames(except id: String?) -> [String] {
+        vaults.filter { $0.id != id }.map(\.finderDisplayName)
+    }
+
     func owner(ofDomainIdentifier domainID: String, except id: String) -> VaultController? {
         vaults.first { $0.id != id && $0.domainIdentifier == domainID }
     }
@@ -131,11 +138,15 @@ final class VaultAppModel: ObservableObject {
             switch outcome {
             case .migratedLegacyVault:
                 Self.log.notice("migration: single-vault settings became vault #1 (legacy files kept in place)")
-            case .recoveredFromUnreadableStore:
-                detail = "vaults.json could not be read; it was set aside and your first vault was restored from the saved settings."
             case .alreadyMigrated, .freshInstall:
                 break
             }
+        } catch let unreadable as VaultProfilesStore.UnreadableError {
+            // Show why and change nothing: no vaults are loaded, and adding one is refused,
+            // so vaults.json is never overwritten while it can't be read.
+            Self.log.error("vaults.json unreadable: \(unreadable.reason, privacy: .public)")
+            vaultsFileUnreadable = true
+            detail = unreadable.errorDescription ?? unreadable.reason
         } catch {
             // Never lose the single vault: run it from the legacy settings without vaults.json.
             Self.log.error("migration: could not write vaults.json: \(error.localizedDescription, privacy: .public)")
@@ -206,7 +217,7 @@ final class VaultAppModel: ObservableObject {
         }
     }
 
-    private func observeVaults() {
+    func observeVaults() {
         vaultObservers = [:]
         for vault in vaults {
             // Forward each vault's changes so the menu bar and window lists refresh.
@@ -218,6 +229,11 @@ final class VaultAppModel: ObservableObject {
     /// Write vaults.json (verified) and, for the migrated vault, the legacy
     /// settings.json / poc.json mirror the CLI and older tools read.
     func persistProfiles() throws {
+        if vaultsFileUnreadable, let url = VaultProfilesStore.defaultURL {
+            // Re-read for the current reason; never overwrite a file we couldn't parse.
+            _ = try VaultProfilesStore.read(from: url)
+            vaultsFileUnreadable = false
+        }
         var next = store
         next.profiles = vaults.map(\.profile)
         if let id = next.syncVolumeVaultID, next.profile(id: id) == nil {
@@ -234,17 +250,22 @@ final class VaultAppModel: ObservableObject {
 
     /// Add a vault from the Add Vault sheet. Secrets go straight to its own Keychain items.
     @discardableResult
-    func addVault(name rawName: String, settings: VaultSettings, secretKey: String, password: String) throws -> VaultController {
+    func addVault(name rawName: String, finderName rawFinderName: String = "", settings: VaultSettings, secretKey: String, password: String) throws -> VaultController {
         let name = VaultFinderName.normalize(rawName)
         if let problem = VaultFinderName.problem(name, others: vaults.map(\.name)) {
             throw NSError(domain: "CryptoMako", code: 10, userInfo: [NSLocalizedDescriptionKey: problem.description])
+        }
+        let finderName = VaultFinderName.storedFinderName(rawFinderName)
+        let shown = finderName ?? VaultFinderName.defaultFinderName(forVaultName: name)
+        if let problem = VaultFinderName.finderNameProblem(shown, others: vaults.map(\.finderDisplayName)) {
+            throw NSError(domain: "CryptoMako", code: 10, userInfo: [NSLocalizedDescriptionKey: "Name in Finder: \(problem.description)"])
         }
         var normalized = settings
         normalized.normalizeForSave()
         // A fresh install has no legacy vault: the first vault added takes the legacy
         // names so the CLI keeps working with it.
         let legacy = vaults.isEmpty && store.legacyProfile == nil
-        let profile = VaultProfile(name: name, settings: normalized, usesLegacyStorage: legacy)
+        let profile = VaultProfile(name: name, settings: normalized, usesLegacyStorage: legacy, finderName: finderName)
         let vault = VaultController(profile: profile, app: self)
         vaults.append(vault)
         do {
@@ -297,7 +318,7 @@ final class VaultAppModel: ObservableObject {
 
     func lockAll() {
         for vault in vaults where vault.isUnlocked || vault.status == .connecting {
-            vault.lock()
+            vault.lockFromUser()
         }
     }
 
@@ -945,3 +966,98 @@ final class VaultAppModel: ObservableObject {
 final class MainTabSelection: ObservableObject {
     @Published var selection: VaultAppModel.MainTab = .vault
 }
+
+extension VaultAppModel {
+    /// "Import Vault…": pick a .cryptomako-vault file, enter the passphrase, add a new vault.
+    /// Returns true when a vault was imported.
+    @MainActor
+    @discardableResult
+    func importVaultFromFile() -> Bool {
+        let panel = NSOpenPanel()
+        panel.title = "Import Vault"
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.cryptomakoVault, .data]
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        guard let data = try? Data(contentsOf: url) else {
+            Self.showImportError("Can't read \(url.lastPathComponent).")
+            return false
+        }
+        // Retry on a wrong passphrase; stop on a damaged file.
+        while true {
+            guard let passphrase = PassphrasePrompt.askExisting(fileName: url.lastPathComponent) else { return false }
+            let payload: VaultExportPayload
+            do {
+                payload = try VaultExportFile.open(data, passphrase: passphrase)
+            } catch VaultExportFile.ExportError.wrongPassphraseOrDamaged {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Wrong passphrase, or the file is damaged"
+                alert.informativeText = "Nothing was imported."
+                alert.addButton(withTitle: "Try Again")
+                alert.addButton(withTitle: "Cancel")
+                if alert.runModal() == .alertFirstButtonReturn { continue }
+                return false
+            } catch {
+                Self.showImportError(error.localizedDescription)
+                return false
+            }
+            do {
+                let (vault, notes) = try addImportedVault(payload)
+                Self.showImportSuccess(vault: vault, notes: notes)
+                return true
+            } catch {
+                Self.showImportError(error.localizedDescription)
+                return false
+            }
+        }
+    }
+
+    static func showImportSuccess(vault: VaultController, notes: [String]) {
+        let alert = NSAlert()
+        alert.messageText = "Imported \(vault.name)"
+        alert.informativeText = (["The vault was added with its saved passwords. Unlock it to use it."] + notes).joined(separator: "\n")
+        alert.runModal()
+    }
+
+    static func showImportError(_ message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Could not import the vault"
+        alert.informativeText = message + "\n\nNothing was imported."
+        alert.runModal()
+    }
+
+    /// Adds the imported vault as a NEW non-legacy profile (fresh id, per-vault
+    /// Keychain items), even when this Mac has no vaults yet.
+    @discardableResult
+    func addImportedVault(_ payload: VaultExportPayload) throws -> (VaultController, [String]) {
+        let plan = VaultImportPlanner.plan(payload, existing: vaults.map(\.profile))
+        let vault = VaultController(profile: plan.profile, app: self)
+        vaults.append(vault)
+        do {
+            try persistProfiles()
+        } catch {
+            vaults.removeAll { $0.id == vault.id }
+            throw error
+        }
+        do {
+            if !plan.s3SecretKey.isEmpty {
+                try CredentialStore.saveSharedOrLocal(plan.s3SecretKey, account: vault.files.secretKeyAccount)
+            }
+            if !plan.vaultPassword.isEmpty {
+                try CredentialStore.saveSharedOrLocal(plan.vaultPassword, account: vault.files.passwordAccount)
+            }
+        } catch {
+            vaults.removeAll { $0.id == vault.id }
+            try? persistProfiles()
+            CredentialStore.delete(account: vault.files.secretKeyAccount)
+            CredentialStore.delete(account: vault.files.passwordAccount)
+            throw error
+        }
+        observeVaults()
+        vault.bootstrap(autoUnlock: false)
+        return (vault, plan.notes)
+    }
+}
+

@@ -89,6 +89,7 @@ private struct AppTextSizeModifier: ViewModifier {
 struct VaultTabView: View {
     @EnvironmentObject private var model: VaultAppModel
     @State private var showAddVault = false
+    @State private var showImportVault = false
     @State private var showTransferFailures = false
 
     var body: some View {
@@ -123,6 +124,10 @@ struct VaultTabView: View {
             VaultEditorSheet(mode: .add)
                 .environmentObject(model)
         }
+        .sheet(isPresented: $showImportVault) {
+            ImportVaultSheet()
+                .environmentObject(model)
+        }
     }
 
     private var header: some View {
@@ -144,6 +149,12 @@ struct VaultTabView: View {
                 Button("Lock All") { model.lockAll() }
                     .help("Lock every vault and disconnect them in Finder.")
             }
+            Button {
+                showImportVault = true
+            } label: {
+                Label("Import Vault…", systemImage: "square.and.arrow.down")
+            }
+            .help("Add a vault from an encrypted .cryptomako-vault file or a pasted share string.")
             Button {
                 showAddVault = true
             } label: {
@@ -171,8 +182,11 @@ struct VaultTabView: View {
                 .appFont(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("Add Vault…") { showAddVault = true }
-                .keyboardShortcut(.defaultAction)
+            HStack {
+                Button("Add Vault…") { showAddVault = true }
+                    .keyboardShortcut(.defaultAction)
+                Button("Import Vault…") { showImportVault = true }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -411,7 +425,7 @@ struct VaultCardView: View {
                 Button("Mount") { Task { await vault.mount() } }
                     .disabled(vault.busy || vault.isUnmounting)
             }
-            Button("Lock") { vault.lock() }
+            Button("Lock") { vault.lockFromUser() }
                 .disabled(vault.busy)
                 .help(vault.removeFromMacWhenLocked ? VaultController.lockRemoveNote : VaultController.lockFinderNote)
         } else {
@@ -452,6 +466,10 @@ struct VaultCardView: View {
             Button("Back Up Vault Key…") { Task { await vault.backUpVaultKeyAndReport() } }
                 .disabled(vault.busy)
                 .help(VaultKeyBackup.explanation)
+            Button("Export Vault…") { Task { await vault.exportVault() } }
+                .help("Save this vault's connection and saved passwords to an encrypted .cryptomako-vault file, to import it on another Mac.")
+            Button("Share Vault…") { Task { await ShareWindowController.show(vault: vault) } }
+                .help("Show this vault's connection and saved passwords, with a share string and QR code, after Touch ID or your login password.")
             Divider()
             Button("Remove Vault…", role: .destructive) {
                 if let reason = model.removeBlockedReason(vault) {
@@ -498,13 +516,21 @@ struct RenameVaultPopover: View {
         VaultFinderName.problem(text, others: model.otherVaultNames(except: vault.id))?.description
     }
 
+    private var renameFinderNote: String {
+        if let custom = vault.finderName {
+            return "Finder keeps showing “\(custom)” (set in Edit Connection)."
+        }
+        let shown = VaultFinderName.defaultFinderName(forVaultName: text)
+        return "Finder shows “\(shown)” (~/Library/CloudStorage/\(VaultFinderName.cloudStorageFolderName(shown)))."
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Finder name").appFont(.headline)
-            TextField("Name", text: $text)
+            Text(VaultFieldLabels.vaultName).appFont(.headline)
+            TextField(VaultFieldLabels.vaultName, text: $text)
                 .frame(width: 260)
                 .onSubmit { apply() }
-            Text(error ?? problem ?? "Shown in the Finder sidebar and as ~/Library/CloudStorage/CryptoMako-\(text.replacingOccurrences(of: " ", with: "")).")
+            Text(error ?? problem ?? renameFinderNote)
                 .appFont(.caption2)
                 .foregroundStyle(error != nil || problem != nil ? Color.red : Color.secondary)
                 .frame(width: 260, alignment: .leading)
@@ -571,14 +597,20 @@ struct VaultDetailsView: View {
             .toggleStyle(.checkbox)
             .help("Unlock on launch and reconnect when the S3 endpoint becomes reachable again (VPN/internet).")
             Toggle(
-                "Remove from Mac when locked",
+                LeaveNoTraces.settingTitle,
                 isOn: Binding(
                     get: { vault.removeFromMacWhenLocked },
                     set: { vault.removeFromMacWhenLocked = $0; vault.onRemoveFromMacChanged() }
                 )
             )
             .toggleStyle(.checkbox)
-            .help("When you lock this vault (or quit CryptoMako), wait for uploads, then remove its Finder location so macOS deletes the downloaded copies and the listing from this Mac. Unlock adds it back. Changes that never uploaded are kept, never dropped.")
+            .help(LeaveNoTraces.settingHelp)
+            if vault.removeFromMacWhenLocked {
+                Text(LeaveNoTraces.limitsNote)
+                    .appFont(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button("List root") { Task { await vault.refreshListing(listMode: .root) } }
                     .disabled(vault.busy || !vault.isUnlocked)
@@ -631,6 +663,13 @@ struct VaultDetailsView: View {
                 .appFont(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
+            HStack {
+                Button("Share Vault…") { Task { await ShareWindowController.show(vault: vault) } }
+                    .help("Show this vault's connection and saved passwords, with a share string and QR code, after Touch ID or your login password.")
+                Button("Export Vault…") { Task { await vault.exportVault() } }
+                    .help("Save this vault's connection and saved passwords to an encrypted .cryptomako-vault file.")
+                Spacer()
+            }
         }
     }
 
@@ -687,6 +726,8 @@ struct VaultEditorSheet: View {
     @State private var password = ""
     @State private var name = ""
     @State private var nameEdited = false
+    /// "Name in Finder" (empty = "CryptoMako - <vault name>").
+    @State private var finderName = ""
     @State private var unlockNow = true
     @State private var error: String?
     @State private var working = false
@@ -706,12 +747,25 @@ struct VaultEditorSheet: View {
         VaultFinderName.problem(name, others: model.otherVaultNames(except: editing?.id))?.description
     }
 
+    private var finderNameProblem: String? {
+        let shown = VaultFinderName.storedFinderName(finderName)
+            ?? VaultFinderName.defaultFinderName(forVaultName: editing?.name ?? name)
+        return VaultFinderName.finderNameProblem(shown, others: model.otherFinderNames(except: editing?.id))?.description
+    }
+
+    private func fieldHelp(_ text: String) -> some View {
+        Text(text)
+            .appFont(.caption2)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private var connectionProblem: String? {
         if settings.isLocal { return settings.localVaultPath.isEmpty ? "Choose the vault directory." : nil }
         if let p = settings.s3EndpointProblem { return p }
-        if settings.bucket.isEmpty { return "Enter the bucket." }
-        if settings.accessKey.isEmpty { return "Enter the access key." }
-        if editing == nil && secretKey.isEmpty { return "Enter the secret key." }
+        if settings.bucket.isEmpty { return VaultFieldLabels.missingBucket }
+        if settings.accessKey.isEmpty { return VaultFieldLabels.missingAccessKeyID }
+        if editing == nil && secretKey.isEmpty { return VaultFieldLabels.missingSecretAccessKey }
         return nil
     }
 
@@ -728,42 +782,71 @@ struct VaultEditorSheet: View {
                     .pickerStyle(.segmented)
                     if settings.storageMode == .local {
                         HStack {
-                            TextField("Local vault directory", text: $settings.localVaultPath)
+                            TextField(VaultFieldLabels.localFolder, text: $settings.localVaultPath)
                             Button("Choose…") { chooseLocal() }
                         }
                         Text("Local vaults are for testing; Finder only mounts S3 vaults.")
                             .appFont(.caption2)
                             .foregroundStyle(.secondary)
                     } else {
-                        TextField("Endpoint (https://…)", text: $settings.endpoint)
-                        TextField("Region", text: $settings.region)
-                        TextField("Bucket", text: $settings.bucket)
-                        TextField("Vault prefix (folder with vault.cryptomator)", text: $settings.prefix)
-                        Text("Object key: \(settings.vaultObjectKeyPreview)")
+                        TextField(VaultFieldLabels.endpoint, text: $settings.endpoint, prompt: Text(VaultFieldLabels.endpointPrompt))
+                        fieldHelp(VaultFieldLabels.endpointHelp)
+                        TextField(VaultFieldLabels.region, text: $settings.region, prompt: Text(VaultFieldLabels.regionPrompt))
+                        fieldHelp(VaultFieldLabels.regionHelp)
+                        TextField(VaultFieldLabels.bucket, text: $settings.bucket, prompt: Text(VaultFieldLabels.bucketPrompt))
+                        TextField(VaultFieldLabels.prefix, text: $settings.prefix, prompt: Text(VaultFieldLabels.prefixPrompt))
+                        Text("Vault file: \(settings.vaultObjectKeyPreview)")
                             .appFont(.caption2)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
-                        TextField("Access key", text: $settings.accessKey)
-                        SecureField(editing == nil ? "Secret key" : "Secret key (leave empty to keep)", text: $secretKey)
+                        TextField(VaultFieldLabels.accessKeyID, text: $settings.accessKey, prompt: Text(VaultFieldLabels.accessKeyIDPrompt))
+                        SecureField(
+                            VaultFieldLabels.secretAccessKey,
+                            text: $secretKey,
+                            prompt: Text(editing == nil ? VaultFieldLabels.secretAccessKeyPrompt : VaultFieldLabels.secretAccessKeyKeepPrompt)
+                        )
                     }
                     if !creatingNew {
-                        SecureField(editing == nil ? "Vault password" : "Vault password (leave empty to keep)", text: $password)
+                        SecureField(
+                            VaultFieldLabels.vaultPassword,
+                            text: $password,
+                            prompt: editing == nil ? nil : Text(VaultFieldLabels.vaultPasswordKeepPrompt)
+                        )
                     }
                 }
                 if editing == nil && settings.storageMode == .s3 {
                     bucketCheckSection
                 }
                 if editing == nil {
-                    Section("Finder") {
-                        TextField("Finder name", text: Binding(
+                    Section("Name") {
+                        TextField(VaultFieldLabels.vaultName, text: Binding(
                             get: { name },
                             set: { name = $0; nameEdited = true }
                         ))
-                        Text(nameProblem ?? "Shown in Finder → Locations. Letters, numbers, spaces, - _ . ( ); up to \(VaultFinderName.maxLength) characters.")
+                        Text(nameProblem ?? VaultFieldLabels.vaultNameHelp)
                             .appFont(.caption2)
                             .foregroundStyle(nameProblem == nil ? Color.secondary : Color.red)
+                        TextField(
+                            VaultFieldLabels.finderName,
+                            text: $finderName,
+                            prompt: Text(VaultFinderName.defaultFinderName(forVaultName: name))
+                        )
+                        Text(finderNameProblem ?? VaultFieldLabels.finderNameHelp(vaultName: name))
+                            .appFont(.caption2)
+                            .foregroundStyle(finderNameProblem == nil ? Color.secondary : Color.red)
                         Toggle("Unlock and mount in Finder now", isOn: $unlockNow)
                         Toggle("Automatic connect / reconnect", isOn: $settings.autoReconnect)
+                    }
+                } else {
+                    Section("Finder") {
+                        TextField(
+                            VaultFieldLabels.finderName,
+                            text: $finderName,
+                            prompt: Text(VaultFinderName.defaultFinderName(forVaultName: editing?.name ?? ""))
+                        )
+                        Text(finderNameProblem ?? VaultFieldLabels.finderNameHelp(vaultName: editing?.name ?? ""))
+                            .appFont(.caption2)
+                            .foregroundStyle(finderNameProblem == nil ? Color.secondary : Color.red)
                     }
                 }
             }
@@ -781,12 +864,12 @@ struct VaultEditorSheet: View {
                 if creatingNew {
                     Button(working ? "Creating…" : "Create New Vault") { submitCreate() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(working || connectionProblem != nil || nameProblem != nil || createProblem != nil)
+                        .disabled(working || connectionProblem != nil || nameProblem != nil || finderNameProblem != nil || createProblem != nil)
                         .help(connectionProblem ?? nameProblem ?? createProblem ?? "")
                 } else {
                     Button(editing == nil ? "Add Vault" : "Save") { submit() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(working || connectionProblem != nil || (editing == nil && (nameProblem != nil || password.isEmpty || addBlockedByProbe)))
+                        .disabled(working || connectionProblem != nil || finderNameProblem != nil || (editing == nil && (nameProblem != nil || password.isEmpty || addBlockedByProbe)))
                         .help(connectionProblem ?? nameProblem ?? (addBlockedByProbe ? "There is no vault at this location yet." : ""))
                 }
             }
@@ -810,7 +893,8 @@ struct VaultEditorSheet: View {
                 settings = draft.settings
             } else if let v = editing {
                 settings = v.settings
-            } else {
+            }
+            if let v = editing { finderName = v.finderName ?? "" } else {
                 settings = VaultSettings()
                 name = ""
             }
@@ -976,13 +1060,14 @@ struct VaultEditorSheet: View {
 
     private func submitCreate() {
         error = nil
-        guard createProblem == nil, nameProblem == nil, connectionProblem == nil else { return }
+        guard createProblem == nil, nameProblem == nil, finderNameProblem == nil, connectionProblem == nil else { return }
         working = true
         var snapshot = settings
         snapshot.normalizeForSave()
         let secret = secretKey
         let pass = password
-        let finderName = name
+        let vaultName = name
+        let finderNameValue = finderName
         let mount = unlockNow
         Task { @MainActor in
             defer { working = false }
@@ -994,7 +1079,7 @@ struct VaultEditorSheet: View {
                 return
             }
             do {
-                let vault = try model.addVault(name: finderName, settings: snapshot, secretKey: secret, password: pass)
+                let vault = try model.addVault(name: vaultName, finderName: finderNameValue, settings: snapshot, secretKey: secret, password: pass)
                 vault.detail = "Created a new vault. Use Back Up Vault Key… in the ••• menu to keep a copy of its key files."
                 if mount {
                     Task { await vault.unlock(listMode: .root) }
@@ -1035,13 +1120,28 @@ struct VaultEditorSheet: View {
             if !password.isEmpty { v.password = password }
             v.save(persistSecrets: true)
             v.startConnectivityMonitor()
+            if VaultFinderName.storedFinderName(finderName) != v.finderName {
+                let wanted = finderName
+                working = true
+                Task { @MainActor in
+                    defer { working = false }
+                    switch await v.setFinderName(wanted) {
+                    case .refused(let why):
+                        error = "Connection saved. Name in Finder not changed: \(why)"
+                    case .renamed, .finderKeptOldName:
+                        clearDraft()
+                        dismiss()
+                    }
+                }
+                return
+            }
             clearDraft()
             dismiss()
             return
         }
         working = true
         do {
-            let vault = try model.addVault(name: name, settings: settings, secretKey: secretKey, password: password)
+            let vault = try model.addVault(name: name, finderName: finderName, settings: settings, secretKey: secretKey, password: password)
             if unlockNow {
                 Task { await vault.unlock(listMode: .root) }
             }

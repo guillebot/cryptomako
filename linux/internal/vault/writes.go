@@ -2,8 +2,8 @@ package vault
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -83,47 +83,85 @@ func (s *Session) createDirectory(parentDirID, name string) (string, error) {
 	idData := []byte(childDirID)
 
 	if shortened {
-		if err := s.store.Put(folder+"name.c9s", []byte(encName)); err != nil {
+		if err := s.put(folder+"name.c9s", []byte(encName)); err != nil {
 			return "", err
 		}
 	}
-	if err := s.store.Put(folder+"dir.c9r", idData); err != nil {
+	if err := s.put(folder+"dir.c9r", idData); err != nil {
 		return "", err
 	}
 	childPrefix, err := s.cryptor.dirPrefix(childDirID)
 	if err != nil {
 		return "", err
 	}
-	// Match macOS CryptoMako: plaintext dir ID in dirid.c9r (recoverability aid).
-	if err := s.store.Put(childPrefix+"dirid.c9r", idData); err != nil {
+	// dirid.c9r is the folder ID encrypted like file content, as Cryptomator
+	// writes it (recovery aid; listings ignore it). dir.c9r stays plaintext.
+	backup, err := s.cryptor.EncryptContent(idData)
+	if err != nil {
+		return "", err
+	}
+	if err := s.put(childPrefix+"dirid.c9r", backup); err != nil {
 		return "", err
 	}
 	return childDirID, nil
 }
 
 func (s *Session) putFileInDir(parentDirID, name string, clear []byte) error {
-	encName, err := s.cryptor.EncryptFileName(name, parentDirID)
-	if err != nil {
-		return err
-	}
-	parentPrefix, err := s.cryptor.dirPrefix(parentDirID)
-	if err != nil {
-		return err
-	}
+	_, err := s.putFileInDirIf(parentDirID, name, clear, PutCondition{})
+	return err
+}
+
+func (s *Session) putFileInDirIf(parentDirID, name string, clear []byte, cond PutCondition) (string, error) {
 	ct, err := s.cryptor.EncryptContent(clear)
 	if err != nil {
-		return err
+		return "", err
 	}
-	shortened := len(encName) > s.shorteningThresh
-	if shortened {
-		display := ShortenedName(encName)
-		folder := parentPrefix + display + "/"
-		if err := s.store.Put(folder+"name.c9s", []byte(encName)); err != nil {
-			return err
+	// Overwrite the object that is actually stored (it may use an unpadded name
+	// written by an older build) instead of creating a padded twin.
+	// Uses the cached listing when there is one, so bulk uploads never re-list a
+	// folder per file; otherwise one HEAD checks the other spelling.
+	if nodes, ok := s.cachedDir(parentDirID); ok {
+		for _, n := range nodes {
+			if n.clearName == name && n.kind == nodeFile {
+				return s.putIf(n.ciphertextKey, ct, cond)
+			}
 		}
-		return s.store.Put(folder+"contents.c9r", ct)
 	}
-	return s.store.Put(parentPrefix+encName, ct)
+	loc, err := s.locate(parentDirID, name)
+	if err != nil {
+		return "", err
+	}
+	if other := otherSpelling(loc); other != "" {
+		if _, ok := s.statKey(other); ok {
+			return s.putIf(other, ct, cond)
+		}
+	}
+	key := loc.fileKey()
+	if loc.shortened {
+		// Content first (it carries the condition), then the name.
+		etag, err := s.putIf(key, ct, cond)
+		if err != nil {
+			return "", err
+		}
+		return etag, s.put(loc.folder+"name.c9s", []byte(loc.encName))
+	}
+	return s.putIf(key, ct, cond)
+}
+
+// otherSpelling is the stored-key spelling an older build may have used for loc
+// (unpadded .c9s folder, or the unpadded/padded twin of a .c9r name).
+func otherSpelling(loc cipherLoc) string {
+	if loc.shortened {
+		folder := strings.TrimSuffix(loc.folder, "/")
+		i := strings.LastIndexByte(folder, '/')
+		hash := strings.TrimSuffix(folder[i+1:], ".c9s")
+		bare := strings.TrimRight(hash, "=")
+		if bare == hash {
+			return ""
+		}
+		return folder[:i+1] + bare + ".c9s/contents.c9r"
+	}
+	return twinKey(loc.fileKey())
 }
 
 // Size tiers match macOS / Windows BackupSyncEngine (cleartext bytes).
@@ -515,18 +553,57 @@ func (s *Session) DeleteFile(cleartextPath string) error {
 	if err != nil {
 		return err
 	}
+	if n.kind == nodeDir {
+		return fmt.Errorf("%w: %s", ErrIsDir, cleartextPath)
+	}
 	if n.kind != nodeFile {
 		return fmt.Errorf("%w: %s", errNotAFile, cleartextPath)
 	}
-	if strings.HasSuffix(n.cipherName, ".c9s") {
-		folder := strings.TrimSuffix(n.ciphertextKey, "contents.c9r")
-		_ = s.store.Delete(folder + "name.c9s") // best-effort companion
-		if err := s.store.Delete(n.ciphertextKey); err != nil {
-			return err
-		}
-		return nil
+	return s.deleteFileNode(n)
+}
+
+func (s *Session) deleteFileNode(n node) error {
+	if err := s.deleteEntryObjects(n); err != nil {
+		return err
 	}
-	return s.store.Delete(n.ciphertextKey)
+	// Other spellings of the same name would reappear after the delete.
+	for _, sh := range n.shadows {
+		if sh.kind != nodeDir {
+			_ = s.deleteEntryObjects(sh)
+		}
+	}
+	if len(n.shadows) == 0 {
+		if twin := twinKey(n.ciphertextKey); twin != "" {
+			_ = s.del(twin)
+		}
+	}
+	return nil
+}
+
+// deleteEntryObjects deletes an entry's own objects (file, symlink or dir.c9r
+// plus a .c9s folder's name.c9s), never a folder's contents.
+func (s *Session) deleteEntryObjects(n node) error {
+	if err := s.del(n.ciphertextKey); err != nil {
+		return err
+	}
+	if strings.HasSuffix(n.cipherName, ".c9s") {
+		folder := n.ciphertextKey[:strings.LastIndexByte(n.ciphertextKey, '/')+1]
+		_ = s.del(folder + "name.c9s") // best-effort companion
+	}
+	return nil
+}
+
+// RemoveDir removes an empty cleartext directory. A directory that still has
+// entries is refused with ErrNotEmpty and nothing is deleted (rmdir semantics).
+func (s *Session) RemoveDir(cleartextPath string) error {
+	n, err := s.resolve(cleartextPath)
+	if err != nil {
+		return err
+	}
+	if n.kind != nodeDir {
+		return fmt.Errorf("%w: %s", ErrNotDir, cleartextPath)
+	}
+	return s.deleteDirectory(n, false)
 }
 
 // DeletePath removes a file or directory (directories recursively). Fail-closed
@@ -556,7 +633,7 @@ func (s *Session) deleteDirectory(n node, recursive bool) error {
 	}
 	if len(children) > 0 {
 		if !recursive {
-			return fmt.Errorf("vault: directory not empty")
+			return ErrNotEmpty
 		}
 		for _, ch := range children {
 			switch ch.kind {
@@ -570,9 +647,9 @@ func (s *Session) deleteDirectory(n node, recursive bool) error {
 					if ch.kind == nodeSymlink {
 						folder = strings.TrimSuffix(ch.ciphertextKey, "symlink.c9r")
 					}
-					_ = s.store.Delete(folder + "name.c9s")
+					_ = s.del(folder + "name.c9s")
 				}
-				if err := s.store.Delete(ch.ciphertextKey); err != nil {
+				if err := s.del(ch.ciphertextKey); err != nil {
 					return err
 				}
 			}
@@ -580,75 +657,218 @@ func (s *Session) deleteDirectory(n node, recursive bool) error {
 	}
 	// Parent dir marker
 	if n.ciphertextKey != "" {
-		if err := s.store.Delete(n.ciphertextKey); err != nil {
+		if err := s.del(n.ciphertextKey); err != nil {
 			return err
 		}
 		if strings.HasSuffix(n.cipherName, ".c9s") {
 			folder := strings.TrimSuffix(n.ciphertextKey, "dir.c9r")
-			_ = s.store.Delete(folder + "name.c9s")
+			_ = s.del(folder + "name.c9s")
 		}
 	}
 	childPrefix, err := s.cryptor.dirPrefix(n.dirID)
 	if err != nil {
 		return err
 	}
-	_ = s.store.Delete(childPrefix + "dirid.c9r")
+	_ = s.del(childPrefix + "dirid.c9r")
+	// Other spellings of the same folder name: the same folder ID loses only its
+	// marker; a different folder hidden under the name goes too when recursive.
+	for _, sh := range n.shadows {
+		switch {
+		case sh.kind != nodeDir:
+		case sh.dirID == n.dirID:
+			_ = s.deleteEntryObjects(sh)
+		case recursive:
+			sh.shadows = nil
+			if err := s.deleteDirectory(sh, true); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
-// Rename moves a cleartext file or directory. Fail-closed: destination put must
-// succeed before source delete; a failed delete surfaces as an error (no silent success).
+// Rename moves a cleartext file or directory, replacing an existing target file
+// (or empty target directory) like rename(2). Files are moved by copying their
+// ciphertext to the new encrypted name (content encryption does not depend on the
+// name), directories by moving only their dir.c9r, so children are untouched.
+// Fail-closed: the new object is written before the old one is deleted.
 func (s *Session) Rename(oldPath, newPath string) error {
+	return s.rename(oldPath, newPath, false)
+}
+
+// RenameNoReplace is Rename that fails with ErrExists when newPath exists.
+func (s *Session) RenameNoReplace(oldPath, newPath string) error {
+	return s.rename(oldPath, newPath, true)
+}
+
+type cipherLoc struct {
+	encName      string
+	shortened    bool
+	parentPrefix string
+	folder       string // <parent>/<name>.c9r/ or <parent>/<hash>.c9s/
+}
+
+func (l cipherLoc) fileKey() string {
+	if l.shortened {
+		return l.folder + "contents.c9r"
+	}
+	return l.parentPrefix + l.encName
+}
+
+func (s *Session) locate(parentDirID, name string) (cipherLoc, error) {
+	encName, err := s.cryptor.EncryptFileName(name, parentDirID)
+	if err != nil {
+		return cipherLoc{}, err
+	}
+	parentPrefix, err := s.cryptor.dirPrefix(parentDirID)
+	if err != nil {
+		return cipherLoc{}, err
+	}
+	loc := cipherLoc{encName: encName, parentPrefix: parentPrefix}
+	display := encName
+	if len(encName) > s.shorteningThresh {
+		loc.shortened = true
+		display = ShortenedName(encName)
+	}
+	loc.folder = parentPrefix + display + "/"
+	return loc, nil
+}
+
+// dirIDOf resolves an existing directory path to its dir ID ("" is the root).
+func (s *Session) dirIDOf(parts []string) (string, error) {
+	if len(parts) == 0 {
+		return "", nil
+	}
+	p := "/" + strings.Join(parts, "/")
+	n, err := s.resolve(p)
+	if err != nil {
+		return "", err
+	}
+	if n.kind != nodeDir || n.dirID == "" {
+		return "", fmt.Errorf("%w: %s", ErrNotDir, p)
+	}
+	return n.dirID, nil
+}
+
+func (s *Session) rename(oldPath, newPath string, noReplace bool) error {
 	oldPath = normalizePath(oldPath)
 	newPath = normalizePath(newPath)
 	if oldPath == "/" || newPath == "/" {
-		return fmt.Errorf("vault: cannot rename root")
+		return fmt.Errorf("%w: cannot rename the root", ErrInvalid)
 	}
 	if oldPath == newPath {
 		return nil
 	}
-	if _, err := s.resolve(newPath); err == nil {
-		return fmt.Errorf("vault: already exists: %s", newPath)
+	if strings.HasPrefix(newPath, oldPath+"/") {
+		return fmt.Errorf("%w: cannot move %s into itself", ErrInvalid, oldPath)
 	}
-	n, err := s.resolve(oldPath)
+	src, err := s.resolve(oldPath)
 	if err != nil {
 		return err
 	}
-	switch n.kind {
+	newParts := splitPath(newPath)
+	newName := newParts[len(newParts)-1]
+	newParentID, err := s.dirIDOf(newParts[:len(newParts)-1])
+	if err != nil {
+		return err
+	}
+	dst, derr := s.resolve(newPath)
+	exists := derr == nil
+	if derr != nil && !errors.Is(derr, errNotFound) {
+		return derr
+	}
+	if exists {
+		if noReplace {
+			return fmt.Errorf("%w: %s", ErrExists, newPath)
+		}
+		switch {
+		case src.kind == nodeDir && dst.kind != nodeDir:
+			return fmt.Errorf("%w: %s", ErrNotDir, newPath)
+		case src.kind != nodeDir && dst.kind == nodeDir:
+			return fmt.Errorf("%w: %s", ErrIsDir, newPath)
+		case src.kind == nodeDir:
+			children, err := s.listDir(dst.dirID)
+			if err != nil {
+				return err
+			}
+			if len(children) > 0 {
+				return fmt.Errorf("%w: %s", ErrNotEmpty, newPath)
+			}
+		}
+	}
+	loc, err := s.locate(newParentID, newName)
+	if err != nil {
+		return err
+	}
+	switch src.kind {
 	case nodeFile:
-		r, err := s.Open(oldPath)
-		if err != nil {
-			return err
-		}
-		data, err := io.ReadAll(r)
-		r.Close()
-		if err != nil {
-			return err
-		}
-		if err := s.PutFile(newPath, data); err != nil {
-			return err
-		}
-		return s.DeleteFile(oldPath)
-	case nodeDir:
-		if err := s.EnsureDir(newPath); err != nil {
-			return err
-		}
-		children, err := s.List(oldPath, false)
-		if err != nil {
-			return err
-		}
-		for _, e := range children {
-			base := path.Base(e.Name)
-			if err := s.Rename(e.Name, joinClear(newPath, base)); err != nil {
+		target := loc.fileKey()
+		if exists {
+			target = dst.ciphertextKey // the stored key (padded or not)
+		} else if loc.shortened {
+			if err := s.put(loc.folder+"name.c9s", []byte(loc.encName)); err != nil {
 				return err
 			}
 		}
-		n2, err := s.resolve(oldPath)
+		if target == src.ciphertextKey {
+			return nil
+		}
+		// Server-side copy when the store can (one PUT, atomic on S3), else get+put.
+		if err := s.copyKey(src.ciphertextKey, target); err != nil {
+			return err
+		}
+		if exists {
+			for _, sh := range dst.shadows {
+				if sh.kind != nodeDir {
+					_ = s.deleteEntryObjects(sh)
+				}
+			}
+		}
+		src.shadows = filterShadows(src.shadows, func(sh node) bool { return sh.ciphertextKey != target })
+		return s.deleteFileNode(src)
+	case nodeDir:
+		if exists {
+			if err := s.deleteDirectory(dst, false); err != nil {
+				return err
+			}
+		}
+		dirData, err := s.store.Get(src.ciphertextKey)
 		if err != nil {
 			return err
 		}
-		return s.deleteDirectory(n2, false)
+		if loc.shortened {
+			if err := s.put(loc.folder+"name.c9s", []byte(loc.encName)); err != nil {
+				return err
+			}
+		}
+		if err := s.put(loc.folder+"dir.c9r", dirData); err != nil {
+			return err
+		}
+		if loc.folder+"dir.c9r" == src.ciphertextKey {
+			return nil
+		}
+		if err := s.deleteEntryObjects(src); err != nil {
+			return err
+		}
+		// The same folder under its other spelling moves along; a different
+		// folder hidden under the same name stays where it was.
+		for _, sh := range src.shadows {
+			if sh.kind == nodeDir && sh.dirID == src.dirID && sh.ciphertextKey != loc.folder+"dir.c9r" {
+				_ = s.deleteEntryObjects(sh)
+			}
+		}
+		return nil
 	default:
-		return fmt.Errorf("vault: cannot rename %s", oldPath)
+		return fmt.Errorf("%w: cannot rename %s", ErrInvalid, oldPath)
 	}
+}
+
+func filterShadows(in []node, keep func(node) bool) []node {
+	var out []node
+	for _, n := range in {
+		if keep(n) {
+			out = append(out, n)
+		}
+	}
+	return out
 }

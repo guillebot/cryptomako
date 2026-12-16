@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CryptoMakoS3
 import CryptoMakoShared
 import CryptoMakoVault
@@ -102,6 +103,8 @@ final class VaultController: ObservableObject, Identifiable {
     let usesLegacyStorage: Bool
     let addedAt: Date
     @Published private(set) var name: String
+    /// Custom "Name in Finder"; nil = "CryptoMako - <name>". See `finderDisplayName`.
+    @Published private(set) var finderName: String?
     @Published var settings: VaultSettings
     @Published private(set) var domainIdentifier: String?
     /// "Remove from Mac when locked" (vaults.json profile, off by default).
@@ -118,8 +121,14 @@ final class VaultController: ObservableObject, Identifiable {
             domainIdentifier: domainIdentifier,
             usesLegacyStorage: usesLegacyStorage,
             addedAt: addedAt,
-            removeFromMacWhenLocked: removeFromMacWhenLocked
+            removeFromMacWhenLocked: removeFromMacWhenLocked,
+            finderName: finderName
         )
+    }
+
+    /// The File Provider domain displayName: what Finder shows under Locations.
+    var finderDisplayName: String {
+        VaultFinderName.effectiveFinderName(custom: finderName, vaultName: name)
     }
 
     // MARK: Session state
@@ -127,6 +136,8 @@ final class VaultController: ObservableObject, Identifiable {
     @Published var secretKey = ""
     @Published var password = ""
     @Published var status: Status = .locked
+    /// Sent each time this vault locks (the Share Vault window closes on it).
+    let lockEvents = PassthroughSubject<Void, Never>()
     /// TCP reachability of settings.endpoint (S3). nil = not probed yet / local mode.
     @Published var endpointReachable: Bool? = nil
     @Published var connectivityBanner: String = ""
@@ -148,6 +159,10 @@ final class VaultController: ObservableObject, Identifiable {
     private var lastReachable: Bool?
     private var unlockInFlight = false
     private var capabilityRefreshWatch: Task<Void, Never>?
+    /// Wakes the File Provider every RemotePollPolicy.appKeepAlive while unlocked and
+    /// mounted, so other devices' changes reach Finder even when fileproviderd has
+    /// suspended the extension (the extension throttles and diffs; see RemoteChangeLedger).
+    private var remoteChangePing: Task<Void, Never>?
     /// A "Remove from Mac when locked" lock is waiting for uploads or removing the domain.
     private(set) var lockRemovalInFlight = false
 
@@ -155,13 +170,14 @@ final class VaultController: ObservableObject, Identifiable {
     private(set) var activeSession: VaultSession?
     private var activeStore: (any ObjectStore)?
 
-    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "vault")
+    static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "vault")
 
     init(profile: VaultProfile, app: VaultAppModel?) {
         self.id = profile.id
         self.usesLegacyStorage = profile.usesLegacyStorage
         self.addedAt = profile.addedAt
         self.name = profile.name
+        self.finderName = profile.finderName
         self.settings = profile.settings
         self.domainIdentifier = profile.domainIdentifier
         self.removeFromMacWhenLocked = profile.removeFromMacWhenLocked
@@ -231,7 +247,7 @@ final class VaultController: ObservableObject, Identifiable {
     static let lockFinderNote =
         "Lock disconnects this vault in Finder until you unlock. Files already downloaded stay on this Mac until you use Free up space."
     static let lockRemoveNote =
-        "Remove from Mac when locked is on: Lock waits for uploads, then removes this vault from Finder and deletes its downloaded files from this Mac. Unlock adds it back."
+        "Leave no traces when locked is on: Lock waits for uploads, then erases this vault's downloaded files, Finder listings, caches and temporary files from this Mac. Nothing is deleted from the bucket. Unlock adds it back."
 
     // MARK: - Launch
 
@@ -310,6 +326,27 @@ final class VaultController: ObservableObject, Identifiable {
         lock(respectRemoveSetting: true)
     }
 
+    /// Lock from a button or menu. With "Leave no traces when locked", ask first and list
+    /// what will be erased (automatic locks — quit, sleep, launch clean-up — don't ask).
+    func lockFromUser() {
+        guard removeFromMacWhenLocked, bundledApp, LeaveNoTraces.Trigger.manual.asksToConfirm else {
+            lock()
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Lock “\(name)” and erase it from this Mac?"
+        alert.informativeText = "This erases:\n"
+            + LeaveNoTraces.erasedItems.map { "• " + $0 }.joined(separator: "\n")
+            + "\n\nChanges still uploading are waited for first, never dropped. Nothing is deleted from the bucket.\n\n"
+            + LeaveNoTraces.limitsNote
+        alert.addButton(withTitle: "Lock and Erase")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        lock()
+    }
+
     /// `respectRemoveSetting: false` is for Remove Vault, which removes the domain itself.
     func lock(respectRemoveSetting: Bool) {
         if respectRemoveSetting, removeFromMacWhenLocked, bundledApp {
@@ -341,6 +378,7 @@ final class VaultController: ObservableObject, Identifiable {
         activeStore = nil
         activeSession = nil
         status = .locked
+        lockEvents.send()
         jti = nil
         sessionUser = ""
         sessionLocation = ""
@@ -364,6 +402,8 @@ final class VaultController: ObservableObject, Identifiable {
     enum LockRemovalContext {
         case lock
         case quit
+        /// The Mac is going to sleep: no prompts, short wait.
+        case sleep
         /// Launch cleanup of a vault that is already locked: no prompts.
         case launch
     }
@@ -380,7 +420,7 @@ final class VaultController: ObservableObject, Identifiable {
             detail = "Locking — waiting for uploads to finish before removing \(name) from this Mac…"
         }
         let coordinator = LockRemovalCoordinator(
-            waitForPendingUploads: { [weak self] in await self?.pendingChangesAfterWait() ?? 0 },
+            waitForPendingUploads: { [weak self] in await self?.pendingChangesAfterWait(context: context) ?? 0 },
             askWhenPending: { [weak self] pending in
                 await self?.askAboutPendingUploads(pending, context: context) ?? .cancelLock
             },
@@ -417,11 +457,12 @@ final class VaultController: ObservableObject, Identifiable {
 
     /// 0 when nothing is pending. Bounded: 45s for this vault's uploads, then 30s for
     /// fileproviderd to hand over changes it still holds.
-    private func pendingChangesAfterWait() async -> Int {
+    private func pendingChangesAfterWait(context: LockRemovalContext) async -> Int {
         // Once locked the extension refuses uploads, so waiting cannot help; removal
         // preserves whatever is dirty.
         guard isUnlocked else { return 0 }
-        let drained = await TransferMetrics.waitUntilIdle(vaultID: id, timeoutSeconds: 45, quietSeconds: 0.75) { [weak self] snap in
+        let uploadWait = context == .sleep ? LeaveNoTraces.Trigger.sleep.uploadWait : LeaveNoTraces.Trigger.manual.uploadWait
+        let drained = await TransferMetrics.waitUntilIdle(vaultID: id, timeoutSeconds: uploadWait, quietSeconds: 0.75) { [weak self] snap in
             Task { @MainActor in
                 guard let self else { return }
                 let mine = snap.counters(forVault: self.id)
@@ -434,7 +475,7 @@ final class VaultController: ObservableObject, Identifiable {
             return max(TransferMetrics.load(vaultID: id).inFlight, 1)
         }
         guard let manager = await ownDomainManager() else { return 0 }
-        let settled = await Self.withTimeout(seconds: 30) {
+        let settled = await Self.withTimeout(seconds: context == .sleep ? 5 : 30) {
             do {
                 try await manager.waitForStabilization()
             } catch {
@@ -473,13 +514,15 @@ final class VaultController: ObservableObject, Identifiable {
     }
 
     private func askAboutPendingUploads(_ pending: Int, context: LockRemovalContext) async -> LockRemovalChoice {
-        if context == .launch { return .lockKeepingOnMac }
+        // Sleep and launch clean-up can't ask: keep the changes on this Mac (they upload
+        // after the next Unlock) and retry the clean-up on wake / next launch.
+        if context == .launch || context == .sleep { return .lockKeepingOnMac }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
         let changes = pending == 1 ? "1 change" : "\(pending) changes"
         alert.messageText = "\(changes) in “\(name)” haven't finished uploading"
-        alert.informativeText = "“Remove from Mac when locked” deletes this vault's files from this Mac. "
+        alert.informativeText = "“\(LeaveNoTraces.settingTitle)” erases this vault's files from this Mac. "
             + "Keep waiting for the uploads, or lock without removing (the changes stay on this Mac and upload after you unlock)."
         alert.addButton(withTitle: "Keep Waiting")
         alert.addButton(withTitle: context == .quit ? "Quit Without Removing" : "Lock Without Removing")
@@ -497,7 +540,9 @@ final class VaultController: ObservableObject, Identifiable {
         guard let domainID = domainIdentifier else { return nil }
         let domains = try await NSFileProviderManager.domains()
         var preserved: URL?
+        var oldNames = [finderDisplayName]
         for d in domains where d.identifier.rawValue == domainID {
+            oldNames.append(d.displayName)
             if let url = try await NSFileProviderManager.remove(d, mode: .preserveDirtyUserData) {
                 preserved = url
             }
@@ -506,7 +551,7 @@ final class VaultController: ObservableObject, Identifiable {
         if kept == nil {
             // Best effort: an empty CloudStorage folder nobody owns any more.
             let remaining = (try? await NSFileProviderManager.domains()) ?? []
-            _ = Self.removeCloudStorageLeftover(named: name, registered: remaining)
+            for n in Set(oldNames) { _ = Self.removeCloudStorageLeftover(named: n, registered: remaining) }
         }
         await refreshMountState()
         return kept
@@ -516,13 +561,36 @@ final class VaultController: ObservableObject, Identifiable {
     /// is already dropped by lockSession; this removes the on-disk materialized-items list
     /// and capability-refresh state of the removed domain.
     private func clearFinderCaches() async {
-        for url in files.finderCacheFiles {
+        for url in files.finderCacheFiles + files.legacyFinderCacheFiles {
             try? FileManager.default.removeItem(at: url)
         }
+        // Transfer history holds the last file names this vault moved.
+        TransferMetrics.reset(vaultID: id)
+        // Temp files that can hold vault data (age-gated while anything else transfers).
+        let othersBusy = TransferMetrics.load().inFlight > 0
+            || (app.map { a in a.vaults.contains { a.isBackupRunning(into: $0.id) } } ?? false)
+        let swept = NoTracesTempFiles.sweep(othersBusy: othersBusy) + FuseTempFiles.sweep()
+        if swept > 0 { Self.log.notice("no traces: removed \(swept, privacy: .public) temp file(s)") }
+        Self.resetQuickLookThumbnails()
         listingLines = []
         finderURL = nil
         capabilityRefreshWatch?.cancel()
         capabilityRefreshWatch = nil
+        remoteChangePing?.cancel()
+        remoteChangePing = nil
+    }
+
+    /// Quick Look keeps thumbnails of files it previewed in a per-user cache macOS owns;
+    /// there is no per-file removal, so reset it (macOS rebuilds other files' thumbnails).
+    private static func resetQuickLookThumbnails() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/qlmanage")
+        p.arguments = ["-r", "cache"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch {
+            log.error("no traces: qlmanage -r cache failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func revealPreservedChanges(_ url: URL) {
@@ -864,7 +932,7 @@ final class VaultController: ObservableObject, Identifiable {
         guard let domainIdentifier else { return nil }
         return NSFileProviderDomain(
             identifier: NSFileProviderDomainIdentifier(domainIdentifier),
-            displayName: name
+            displayName: finderDisplayName
         )
     }
 
@@ -907,15 +975,15 @@ final class VaultController: ObservableObject, Identifiable {
                 if mine.isDisconnected, let manager = NSFileProviderManager(for: mine) {
                     try await manager.reconnect()
                 }
-                if mine.displayName != name {
+                if mine.displayName != finderDisplayName, finderRenameBlocker == nil {
                     try await NSFileProviderManager.add(domain)
                 }
-                detail = "Finder connected. Finder → Locations → \(name). (\(pluginNote))"
+                detail = "Finder connected. Finder → Locations → \(finderDisplayName). (\(pluginNote))"
             } else {
                 // Best-effort wipe of a stale folder this vault left behind (no domain owns it).
-                _ = Self.removeCloudStorageLeftover(named: name, registered: existing)
+                _ = Self.removeCloudStorageLeftover(named: finderDisplayName, registered: existing)
                 try await NSFileProviderManager.add(domain)
-                detail = "Mounted. Finder → Locations → \(name). (\(pluginNote))"
+                detail = "Mounted. Finder → Locations → \(finderDisplayName). (\(pluginNote))"
             }
             isMounted = true
             await refreshMountState()
@@ -928,13 +996,31 @@ final class VaultController: ObservableObject, Identifiable {
         }
     }
 
-    /// Re-add with the current name when Finder still shows an old one (rename while locked).
+    /// Why Finder's name can't be changed right now (nil = it can). Same rule as Rename:
+    /// never while uploads are in flight or a backup into this vault runs.
+    var finderRenameBlocker: String? {
+        if TransferMetrics.load(vaultID: id).inFlight > 0 {
+            return "Wait until uploads finish (Remote idle), then rename."
+        }
+        if app?.isBackupRunning(into: id) == true {
+            return "A backup into this vault is running. Rename when it finishes."
+        }
+        return nil
+    }
+
+    /// Re-add with the current Finder name when Finder still shows an old one (rename
+    /// while locked, or the 1.2.6 upgrade to "CryptoMako - <name>"). Deferred while
+    /// uploads or a backup run; the next mount or unlock applies it.
     private func applyNameIfNeeded() async {
         guard let domain = domain(),
               let existing = try? await NSFileProviderManager.domains(),
               let mine = existing.first(where: { $0.identifier == domain.identifier }),
-              mine.displayName != name
+              mine.displayName != finderDisplayName
         else { return }
+        if let why = finderRenameBlocker {
+            Self.log.notice("rename: Finder keeps \(mine.displayName, privacy: .public) for now: \(why, privacy: .public)")
+            return
+        }
         do {
             try await NSFileProviderManager.add(domain)
             await refreshMountState()
@@ -954,7 +1040,7 @@ final class VaultController: ObservableObject, Identifiable {
         try? await Task.sleep(nanoseconds: 400_000_000)
         await mount()
         if isMounted {
-            detail = "Finder refreshed. Open \(name) under Locations — the remote listing should repopulate."
+            detail = "Finder refreshed. Open \(finderDisplayName) under Locations — the remote listing should repopulate."
         }
     }
 
@@ -987,12 +1073,17 @@ final class VaultController: ObservableObject, Identifiable {
         }
         var removed = false
         var errors: [String] = []
+        var oldNames = [finderDisplayName]
         let domains = (try? await NSFileProviderManager.domains()) ?? []
         if let domainID = domainIdentifier {
             for d in domains where d.identifier.rawValue == domainID {
+                oldNames.append(d.displayName)
                 do {
                     try await NSFileProviderManager.remove(d)
                     removed = true
+                    // The system forgot everything this domain listed: so does the
+                    // remote-change ledger (a re-added domain starts from scratch).
+                    if let url = files.remoteChanges { try? FileManager.default.removeItem(at: url) }
                 } catch {
                     errors.append(error.localizedDescription)
                 }
@@ -1001,7 +1092,9 @@ final class VaultController: ObservableObject, Identifiable {
         var cleaned = false
         if cleanupLeftoverFolder {
             let remaining = (try? await NSFileProviderManager.domains()) ?? []
-            cleaned = Self.removeCloudStorageLeftover(named: name, registered: remaining)
+            for n in Set(oldNames) where Self.removeCloudStorageLeftover(named: n, registered: remaining) {
+                cleaned = true
+            }
         }
         await refreshMountState()
         if errors.isEmpty {
@@ -1122,36 +1215,60 @@ final class VaultController: ObservableObject, Identifiable {
         if let problem = VaultFinderName.problem(newName, others: app?.otherVaultNames(except: id) ?? []) {
             return .refused(problem.description)
         }
-        if newName == name { return .renamed }
-        if TransferMetrics.load(vaultID: id).inFlight > 0 {
-            return .refused("Wait until uploads finish (Remote idle), then rename.")
+        return await applyNames(name: newName, finderName: finderName)
+    }
+
+    /// Set the optional "Name in Finder" (empty = "CryptoMako - <vault name>").
+    /// Same in-place domain rename as Rename.
+    func setFinderName(_ raw: String) async -> RenameResult {
+        if let problem = VaultFinderName.finderNameProblem(raw, others: app?.otherFinderNames(except: id) ?? []) {
+            return .refused(problem.description)
         }
-        if app?.isBackupRunning(into: id) == true {
-            return .refused("A backup into this vault is running. Rename when it finishes.")
-        }
+        return await applyNames(name: name, finderName: VaultFinderName.storedFinderName(raw))
+    }
+
+    private func applyNames(name newName: String, finderName newFinderName: String?) async -> RenameResult {
+        if newName == name && newFinderName == finderName { return .renamed }
         let oldName = name
+        let oldFinderName = finderName
+        let oldShown = finderDisplayName
+        let newShown = newFinderName ?? VaultFinderName.defaultFinderName(forVaultName: newName)
+        let finderChanges = newShown != oldShown
+        if finderChanges {
+            if let problem = VaultFinderName.finderNameProblem(newShown, others: app?.otherFinderNames(except: id) ?? []) {
+                return .refused("Finder would show “\(newShown)”: \(problem.description)")
+            }
+            if let why = finderRenameBlocker { return .refused(why) }
+        }
         name = newName
+        finderName = newFinderName
         do {
             try app?.persistProfiles()
         } catch {
             name = oldName
+            finderName = oldFinderName
             return .refused("Could not save the name: \(error.localizedDescription)")
+        }
+        let what = newName == oldName ? "Finder name set to \(newShown)" : "Renamed to \(newName)"
+        guard finderChanges else {
+            detail = "\(what). Finder still shows \(newShown)."
+            return .renamed
         }
         guard bundledApp, let domain = domain(),
               let existing = try? await NSFileProviderManager.domains(),
               existing.contains(where: { $0.identifier == domain.identifier })
         else {
-            detail = "Renamed to \(newName). Finder uses the new name when the vault is mounted."
+            detail = "\(what). Finder shows \(newShown) when the vault is mounted."
             return .renamed
         }
         do {
             try await NSFileProviderManager.add(domain)
             await refreshMountState()
-            detail = "Renamed to \(newName). Finder → Locations → \(newName)."
+            detail = "\(what). Finder → Locations → \(newShown)."
             return .renamed
         } catch {
             Self.log.error("rename: re-adding the domain failed: \(error.localizedDescription, privacy: .public)")
-            detail = "Renamed to \(newName), but Finder still shows \(oldName)."
+            detail = "\(what), but Finder still shows \(oldShown)."
             return .finderKeptOldName(error.localizedDescription)
         }
     }
@@ -1388,7 +1505,23 @@ final class VaultController: ObservableObject, Identifiable {
 
     /// After mount: scan once if needed and nudge the working set every 5 minutes
     /// (up to 2 hours) until the extension records completion. Metadata-only.
+    func startRemoteChangePing() {
+        remoteChangePing?.cancel()
+        remoteChangePing = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(RemotePollPolicy.appKeepAlive * 1_000_000_000))
+                if Task.isCancelled { return }
+                guard let self else { return }
+                guard let domain = await MainActor.run(body: { self.isUnlocked && self.isMounted ? self.domain() : nil }),
+                      let manager = NSFileProviderManager(for: domain)
+                else { continue }
+                try? await manager.signalEnumerator(for: .workingSet)
+            }
+        }
+    }
+
     func startCapabilityRefreshWatch() {
+        startRemoteChangePing()
         capabilityRefreshWatch?.cancel()
         let files = self.files
         capabilityRefreshWatch = Task { [weak self] in
@@ -1437,6 +1570,8 @@ final class VaultController: ObservableObject, Identifiable {
         connectivityTask = nil
         capabilityRefreshWatch?.cancel()
         capabilityRefreshWatch = nil
+        remoteChangePing?.cancel()
+        remoteChangePing = nil
     }
 
     private func probeEndpointOnce() async {

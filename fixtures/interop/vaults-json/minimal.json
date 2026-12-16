@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "id": "0E4F6A2B-1C3D-4E5F-8A9B-0C1D2E3F4A5B",
+      "name": "Minimal",
+      "settings": {
+        "endpoint": "https://s3.example.com",
+        "bucket": "vault",
+        "accessKey": "AKIAEXAMPLE"
+      }
+    }
+  ]
+}

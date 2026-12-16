@@ -45,10 +45,44 @@ public struct VaultStateFiles: Sendable, Equatable {
         return directory?.appendingPathComponent(name)
     }
 
+    /// App-group subfolder for Finder caches, excluded from Time Machine (1.2.10).
+    public static let cacheDirectoryName = "finder-cache"
+
+    public var cacheDirectory: URL? {
+        directory?.appendingPathComponent(Self.cacheDirectoryName, isDirectory: true)
+    }
+
+    /// Where a Finder cache file lives: inside cacheDirectory (created on first use and
+    /// excluded from Time Machine). A file still at the pre-1.2.10 top-level path is moved.
+    public func cacheURL(base: String) -> URL? {
+        guard let dir = cacheDirectory, let old = url(base: base) else { return nil }
+        let new = dir.appendingPathComponent(old.lastPathComponent)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            BackupExclusion.exclude(dir)
+        }
+        if fm.fileExists(atPath: old.path) {
+            if fm.fileExists(atPath: new.path) {
+                try? fm.removeItem(at: old)
+            } else {
+                try? fm.moveItem(at: old, to: new)
+            }
+        }
+        return new
+    }
+
     public var lockState: URL? { url(base: "vault-lock-state") }
-    public var capabilityRefresh: URL? { url(base: "capability-refresh-v2") }
-    public var capabilityItems: URL? { url(base: "capability-refresh-items") }
+    public var capabilityRefresh: URL? { cacheURL(base: "capability-refresh-v2") }
+    public var capabilityItems: URL? { cacheURL(base: "capability-refresh-items") }
     public var backupSyncState: URL? { url(base: "backup-sync-state") }
+    /// What the File Provider last reported per folder (remote change polling).
+    public var remoteChanges: URL? { cacheURL(base: "fileprovider-remote-changes") }
+
+    /// Pre-1.2.10 top-level paths of the Finder caches (wiped too, in case a copy remains).
+    public var legacyFinderCacheFiles: [URL] {
+        ["capability-refresh-v2", "capability-refresh-items", "fileprovider-remote-changes"].compactMap { url(base: $0) }
+    }
 
     public var secretKeyAccount: String {
         suffix.map { "\(AppIdentifiers.secretKeyAccount).\($0)" } ?? AppIdentifiers.secretKeyAccount
@@ -60,14 +94,14 @@ public struct VaultStateFiles: Sendable, Equatable {
 
     /// Every app-group file this vault owns (for removal of a vault).
     public var allFiles: [URL] {
-        [lockState, capabilityRefresh, capabilityItems, backupSyncState].compactMap { $0 }
+        [lockState, capabilityRefresh, capabilityItems, backupSyncState, remoteChanges].compactMap { $0 }
     }
 
     /// Per-domain caches that describe what Finder had (cleartext names of materialized
     /// items, capability-refresh progress). Cleared when "Remove from Mac when locked"
     /// removes the domain; lock state and Backup bookkeeping are kept.
     public var finderCacheFiles: [URL] {
-        [capabilityRefresh, capabilityItems].compactMap { $0 }
+        [capabilityRefresh, capabilityItems, remoteChanges].compactMap { $0 }
     }
 }
 
@@ -77,8 +111,12 @@ public struct VaultStateFiles: Sendable, Equatable {
 /// under `stateFiles.secretKeyAccount` / `passwordAccount`.
 public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     public var id: String
-    /// Finder name (File Provider domain displayName). See `VaultFinderName`.
+    /// Vault name (CryptoMako window, menu bar, CLI). Unique; see `VaultFinderName`.
     public var name: String
+    /// Optional "Name in Finder" (File Provider domain displayName). nil = the
+    /// default "CryptoMako - <name>" (`VaultFinderName.defaultFinderName`). vaults.json
+    /// key `finderName` (1.2.6); other platforms may ignore it.
+    public var finderName: String?
     public var settings: VaultSettings
     /// `cryptomako.<jti>` once known (first unlock, or adopted from the domain
     /// 1.0.23 registered). The extension finds its vault by this.
@@ -92,6 +130,8 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     /// Finder location, so macOS deletes the downloaded copies and the listing, instead of
     /// only disconnecting it. Unlock adds it back and it enumerates fresh.
     public var removeFromMacWhenLocked: Bool
+    /// Keys written by other platforms that this version doesn't know; kept on save.
+    public var unknownKeys: [String: JSONValue] = [:]
 
     public init(
         id: String = UUID().uuidString,
@@ -100,10 +140,12 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         domainIdentifier: String? = nil,
         usesLegacyStorage: Bool = false,
         addedAt: Date = Date(),
-        removeFromMacWhenLocked: Bool = false
+        removeFromMacWhenLocked: Bool = false,
+        finderName: String? = nil
     ) {
         self.id = id
         self.name = name
+        self.finderName = VaultFinderName.storedFinderName(finderName)
         self.settings = settings
         self.domainIdentifier = domainIdentifier
         self.usesLegacyStorage = usesLegacyStorage
@@ -113,7 +155,7 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, settings, domainIdentifier, usesLegacyStorage, addedAt, removeFromMacWhenLocked
+        case id, name, finderName, settings, domainIdentifier, usesLegacyStorage, addedAt, removeFromMacWhenLocked
     }
 
     /// vaults.json written before 1.2.3 has no removeFromMacWhenLocked: it stays off.
@@ -123,9 +165,34 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         name = try c.decode(String.self, forKey: .name)
         settings = try c.decode(VaultSettings.self, forKey: .settings)
         domainIdentifier = try c.decodeIfPresent(String.self, forKey: .domainIdentifier)
-        usesLegacyStorage = try c.decode(Bool.self, forKey: .usesLegacyStorage)
-        addedAt = try c.decode(Date.self, forKey: .addedAt)
+        // Optional in vaults.json (Linux/Windows may omit them): defaults apply.
+        usesLegacyStorage = try c.decodeIfPresent(Bool.self, forKey: .usesLegacyStorage) ?? false
+        addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date(timeIntervalSince1970: 0)
         removeFromMacWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .removeFromMacWhenLocked) ?? false
+        // Before 1.2.6 there is no finderName: the default applies.
+        finderName = VaultFinderName.storedFinderName(try c.decodeIfPresent(String.self, forKey: .finderName))
+        unknownKeys = try UnknownJSONKeys.decode(
+            from: decoder,
+            known: ["id", "name", "finderName", "settings", "domainIdentifier", "usesLegacyStorage", "addedAt", "removeFromMacWhenLocked"]
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(finderName, forKey: .finderName)
+        try c.encode(settings, forKey: .settings)
+        try c.encodeIfPresent(domainIdentifier, forKey: .domainIdentifier)
+        try c.encode(usesLegacyStorage, forKey: .usesLegacyStorage)
+        try c.encode(addedAt, forKey: .addedAt)
+        try c.encode(removeFromMacWhenLocked, forKey: .removeFromMacWhenLocked)
+        try UnknownJSONKeys.encode(unknownKeys, to: encoder)
+    }
+
+    /// What Finder shows: the custom "Name in Finder", or "CryptoMako - <name>".
+    public var effectiveFinderName: String {
+        finderName ?? VaultFinderName.defaultFinderName(forVaultName: name)
     }
 
     public func stateFiles(directory: URL? = VaultStateFiles.appGroupDirectory) -> VaultStateFiles {
@@ -156,6 +223,64 @@ public struct VaultProfilesStore: Codable, Equatable, Sendable {
     public var syncVolumeVaultID: String?
     /// Vault the command-line tools use when none is named (`cryptomako vaults use`).
     public var defaultVaultID: String?
+    /// Keys written by other platforms that this version doesn't know; kept on save.
+    public var unknownKeys: [String: JSONValue] = [:]
+
+    private enum CodingKeys: String, CodingKey {
+        case version, profiles, syncVolumeVaultID, defaultVaultID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? Self.currentVersion
+        profiles = try c.decodeIfPresent([VaultProfile].self, forKey: .profiles) ?? []
+        syncVolumeVaultID = try c.decodeIfPresent(String.self, forKey: .syncVolumeVaultID)
+        defaultVaultID = try c.decodeIfPresent(String.self, forKey: .defaultVaultID)
+        unknownKeys = try UnknownJSONKeys.decode(from: decoder, known: ["version", "profiles", "syncVolumeVaultID", "defaultVaultID"])
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(version, forKey: .version)
+        try c.encode(profiles, forKey: .profiles)
+        try c.encodeIfPresent(syncVolumeVaultID, forKey: .syncVolumeVaultID)
+        try c.encodeIfPresent(defaultVaultID, forKey: .defaultVaultID)
+        try UnknownJSONKeys.encode(unknownKeys, to: encoder)
+    }
+
+    /// vaults.json exists but can't be decoded. Nothing is moved, rewritten or dropped.
+    public struct UnreadableError: LocalizedError, Equatable {
+        public let path: String
+        public let reason: String
+        public var errorDescription: String? {
+            "Can't read the vault list \(path): \(reason). Nothing was changed. Fix the file (or move it away to start over) and try again."
+        }
+    }
+
+    /// Decodes vaults.json, throwing UnreadableError with the reason when it can't.
+    public static func read(from url: URL) throws -> VaultProfilesStore {
+        let data: Data
+        do { data = try Data(contentsOf: url) } catch {
+            throw UnreadableError(path: url.path, reason: error.localizedDescription)
+        }
+        do { return try JSONDecoder.vaultProfiles.decode(VaultProfilesStore.self, from: data) } catch {
+            throw UnreadableError(path: url.path, reason: describe(error))
+        }
+    }
+
+    static func describe(_ error: Error) -> String {
+        switch error as? DecodingError {
+        case .dataCorrupted(let ctx): return "not valid JSON (\(ctx.debugDescription))"
+        case .keyNotFound(let key, let ctx): return "missing \"\(key.stringValue)\" at \(pathText(ctx.codingPath))"
+        case .typeMismatch(_, let ctx), .valueNotFound(_, let ctx):
+            return "wrong value at \(pathText(ctx.codingPath)) (\(ctx.debugDescription))"
+        default: return error.localizedDescription
+        }
+    }
+
+    private static func pathText(_ path: [CodingKey]) -> String {
+        path.isEmpty ? "top level" : path.map { $0.intValue.map { "[\($0)]" } ?? $0.stringValue }.joined(separator: ".")
+    }
 
     public init(version: Int = VaultProfilesStore.currentVersion, profiles: [VaultProfile] = [], syncVolumeVaultID: String? = nil, defaultVaultID: String? = nil) {
         self.version = version
@@ -199,8 +324,6 @@ public struct VaultProfilesStore: Codable, Equatable, Sendable {
         case migratedLegacyVault
         /// No legacy settings either: fresh install with zero vaults.
         case freshInstall
-        /// vaults.json existed but could not be decoded; moved aside, vault #1 rebuilt from legacy settings.
-        case recoveredFromUnreadableStore
     }
 
     /// Idempotent and crash-safe. Never deletes or rewrites any legacy file:
@@ -214,21 +337,15 @@ public struct VaultProfilesStore: Codable, Equatable, Sendable {
         now: Date = Date()
     ) throws -> (store: VaultProfilesStore, outcome: MigrationOutcome) {
         guard let storeURL else { throw CocoaError(.fileNoSuchFile) }
-        var recovered = false
         if FileManager.default.fileExists(atPath: storeURL.path) {
-            if let existing = load(from: storeURL) {
-                return (existing, .alreadyMigrated)
-            }
-            // Unreadable (truncated / future format): keep it for inspection, never overwrite in place.
-            let aside = storeURL.deletingLastPathComponent()
-                .appendingPathComponent("\(fileName).unreadable-\(Int(now.timeIntervalSince1970))")
-            try? FileManager.default.moveItem(at: storeURL, to: aside)
-            recovered = true
+            // Unreadable (truncated / future format / hand-edited): report it and leave the file
+            // exactly as it is. Never move it aside or start over, which would drop vaults.
+            return (try read(from: storeURL), .alreadyMigrated)
         }
         guard let legacy = legacySettings(), legacy.hasAnyConnectionValue else {
             let empty = VaultProfilesStore()
             try empty.save(to: storeURL)
-            return (empty, recovered ? .recoveredFromUnreadableStore : .freshInstall)
+            return (empty, .freshInstall)
         }
         let first = VaultProfile(
             id: newID(),
@@ -240,7 +357,7 @@ public struct VaultProfilesStore: Codable, Equatable, Sendable {
         )
         let store = VaultProfilesStore(profiles: [first])
         try store.save(to: storeURL)
-        return (store, recovered ? .recoveredFromUnreadableStore : .migratedLegacyVault)
+        return (store, .migratedLegacyVault)
     }
 
     // MARK: Lookup
@@ -348,6 +465,7 @@ public enum VaultFinderName {
         case leadingDot
         case disallowedCharacter(Character)
         case duplicate(String)
+        case tooLongFinderName(Int)
 
         public var description: String {
             switch self {
@@ -357,7 +475,8 @@ public enum VaultFinderName {
             case .disallowedCharacter(let c):
                 let shown = c.unicodeScalars.allSatisfy { CharacterSet.controlCharacters.contains($0) } ? "a control character" : "“\(c)”"
                 return "The name can't contain \(shown). Use letters, numbers, spaces, - _ . ( )."
-            case .duplicate(let other): return "“\(other)” already uses this Finder name."
+            case .duplicate(let other): return "“\(other)” already uses this name."
+            case .tooLongFinderName(let n): return "Use at most \(n) characters."
             }
         }
     }
@@ -388,6 +507,62 @@ public enum VaultFinderName {
         let key = folderKey(name)
         if let clash = others.first(where: { folderKey($0) == key }) { return .duplicate(clash) }
         return nil
+    }
+
+    // MARK: Name in Finder (1.2.6)
+
+    /// Prefix of the default Finder name.
+    public static let finderNamePrefix = "CryptoMako - "
+    /// "CryptoMako - " plus a 40-character vault name, with room to spare.
+    public static let finderNameMaxLength = 60
+
+    /// Default "Name in Finder": "CryptoMako - <vault name>". The vault migrated from
+    /// the single-vault app is named "CryptoMako"; it gets "CryptoMako - Vault"
+    /// instead of "CryptoMako - CryptoMako".
+    public static func defaultFinderName(forVaultName vaultName: String) -> String {
+        let n = normalize(vaultName)
+        if n.isEmpty || folderKey(n) == folderKey(VaultProfilesStore.legacyDomainDisplayName) {
+            return finderNamePrefix + "Vault"
+        }
+        return finderNamePrefix + n
+    }
+
+    /// Stored form of a custom Finder name: nil when empty or a bare "CryptoMako"
+    /// (= use the default, "CryptoMako - <vault name>").
+    public static func storedFinderName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let n = normalize(raw)
+        if n.isEmpty || isBareAppName(n) { return nil }
+        return n
+    }
+
+    /// "CryptoMako" alone says nothing about which vault it is (1.2.10).
+    public static func isBareAppName(_ name: String) -> Bool {
+        folderKey(normalize(name)) == folderKey(VaultProfilesStore.legacyDomainDisplayName)
+    }
+
+    /// The name Finder shows: the custom one unless empty or bare, else the default.
+    public static func effectiveFinderName(custom: String?, vaultName: String) -> String {
+        storedFinderName(custom) ?? defaultFinderName(forVaultName: vaultName)
+    }
+
+    /// nil = valid. Empty is valid (= the default). `others` are the effective
+    /// Finder names of every other vault (two locations can't share a folder).
+    public static func finderNameProblem(_ raw: String, others: [String]) -> Problem? {
+        let name = normalize(raw)
+        if name.isEmpty { return nil }
+        if name.replacingOccurrences(of: ".", with: "").isEmpty { return .empty }
+        if name.count > finderNameMaxLength { return .tooLongFinderName(finderNameMaxLength) }
+        if name.hasPrefix(".") { return .leadingDot }
+        if let bad = name.first(where: { !isAllowed($0) }) { return .disallowedCharacter(bad) }
+        let key = folderKey(name)
+        if let clash = others.first(where: { folderKey($0) == key }) { return .duplicate(clash) }
+        return nil
+    }
+
+    /// The ~/Library/CloudStorage folder macOS uses for a Finder name.
+    public static func cloudStorageFolderName(_ finderName: String) -> String {
+        "CryptoMako-" + normalize(finderName).replacingOccurrences(of: " ", with: "")
     }
 
     /// Default from the bucket (plus the last prefix folder), made valid and unique.

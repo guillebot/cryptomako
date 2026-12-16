@@ -1,0 +1,16 @@
+# Public interop test vaults: their masterkey.cryptomator files are wrapped with public
+# test passwords (fixtures/interop/*/PASSWORD.txt) and vault.cryptomator is a signed
+# vault config (JWT). Neither is a secret; everything else uses gitleaks' default rules.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "interop test vaults (public test passwords)"
+paths = ['''^fixtures/interop/[^/]+/vault/(masterkey|vault)\.cryptomator$''']
+
+# Dummy access key IDs (AKIA-prefixed placeholders, not real keys) committed in the first
+# commit of windows/persist-credentials; renamed in the next commit. History is kept (no force-push).
+[[allowlists]]
+description = "dummy test access key IDs in commit 5760076"
+commits = ["5760076210b3232ac050572d71e7c1ee4b59744f"]
+paths = ['''^windows/tests/CryptoMako\\.Vault\\.Tests/CredentialPersistenceTests\\.cs$''']

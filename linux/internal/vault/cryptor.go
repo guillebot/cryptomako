@@ -87,10 +87,12 @@ func (c *Cryptor) EncryptFileName(clearName, dirID string) (string, error) {
 	return base64.URLEncoding.EncodeToString(enc) + ".c9r", nil
 }
 
-// ShortenedName is SHA-1(base64url) of the full encrypted name including .c9r.
+// ShortenedName is base64url(SHA-1) of the full encrypted name including .c9r,
+// padded like stock Cryptomator writes it (27 characters + "=").
+// CryptoMako before 1.2.8 wrote it unpadded; readers accept both.
 func ShortenedName(ciphertextFileName string) string {
 	sum := sha1.Sum([]byte(ciphertextFileName))
-	return base64URLEncodeNoPad(sum[:]) + ".c9s"
+	return base64.URLEncoding.EncodeToString(sum[:]) + ".c9s"
 }
 
 func padBase64(s string) string {

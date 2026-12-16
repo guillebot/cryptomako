@@ -46,7 +46,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             ? AppPreferences.Deserialize(File.ReadAllText(AppPaths.PreferencesPath))
             : new AppPreferences();
         Vaults = LoadVaultsSafe();
+        PersistLegacyVaultInVaultsJson();
         _selectedId = Vaults.Default?.Id;
+        if (VaultsLoadError is not null) AppendLog(VaultsLoadError);
         RebuildControllers();
         BackupSources = File.Exists(AppPaths.BackupSourcesPath)
             ? BackupSourcesStore.LoadFromFile(AppPaths.BackupSourcesPath)
@@ -64,6 +66,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     /// <summary>All configured vaults (vaults.json). Vault #1 is the migrated settings.json.</summary>
     public VaultProfilesStore Vaults { get; private set; }
+
+    /// <summary>Message when vaults.json could not be read (the file is left unchanged and saving is refused).</summary>
+    public static string? VaultsLoadError { get; private set; }
 
     public IReadOnlyList<VaultProfile> VaultProfiles => Vaults.Profiles;
 
@@ -91,10 +96,46 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public int UnlockedCount => _controllers.Count(c => c.IsUnlocked);
 
+    /// <summary>
+    /// vaults.json keeps every vault's connection settings, vault #1 included. Older builds saved
+    /// vault #1 to settings.json only, so its vaults.json entry can be stale (e.g. accessKey "").
+    /// Copy settings.json into it once, and copy vault #1's secrets from the unsuffixed Credential
+    /// Manager entries to its per-vault entries. settings.json and the old entries are kept.
+    /// </summary>
+    private void PersistLegacyVaultInVaultsJson()
+    {
+        if (Vaults.LoadError is not null) return;
+        try
+        {
+            if (VaultProfilesStore.AdoptLegacySettings(Vaults, AppPaths.SettingsPath))
+            {
+                Vaults.Save(AppPaths.VaultsPath);
+                AppendLog($"copied vault #1 settings from settings.json into {AppPaths.VaultsPath}");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or VaultProfilesFormatException)
+        {
+            AppendLog("could not update vaults.json with vault #1 settings: " + ex.Message);
+        }
+        var copied = VaultSecrets.MigrateLegacySecrets(_secrets, Vaults);
+        if (copied.Count > 0)
+            AppendLog("copied vault #1 secrets to per-vault Credential Manager entries: " + string.Join(", ", copied));
+    }
+
     private static VaultProfilesStore LoadVaultsSafe()
     {
-        try { return VaultProfilesStore.LoadOrMigrate(AppPaths.VaultsPath, AppPaths.SettingsPath); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return new VaultProfilesStore(); }
+        try
+        {
+            var store = VaultProfilesStore.LoadOrReport(AppPaths.VaultsPath, AppPaths.SettingsPath);
+            if (store.LoadError is not null) VaultsLoadError = store.LoadError;
+            return store;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Unreadable for now (locked/permissions): do not let a later save replace it.
+            VaultsLoadError = $"Cannot read the vault list {AppPaths.VaultsPath}: {ex.Message}. The file was left unchanged.";
+            return new VaultProfilesStore { LoadError = VaultsLoadError };
+        }
     }
 
     private VaultController MakeController(VaultProfile? profile, VaultSettings settings)
@@ -662,26 +703,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public void SaveSettings()
     {
         Settings.NormalizeForSave();
-        if (ActiveVault is { UsesLegacyStorage: false } active)
+        if (ActiveVault is { } active)
         {
+            // Every vault, vault #1 included, keeps its settings in vaults.json.
             active.Settings = Settings.Clone();
             Vaults.Save(AppPaths.VaultsPath);
+            // Vault #1 also mirrors them to settings.json, which older builds and the CLI read.
+            if (active.UsesLegacyStorage)
+                Settings.SaveToFile(AppPaths.SettingsPath);
         }
         else
         {
-            // Vault #1 (or no vault yet) keeps settings.json; a first save migrates it into vault #1.
+            // No vault yet: settings.json; the first save migrates it into vault #1.
             Settings.SaveToFile(AppPaths.SettingsPath);
-            if (ActiveVault is null)
-            {
-                Vaults = LoadVaultsSafe();
-                RebuildControllers();
-                RaiseVaultsChanged();
-            }
+            Vaults = LoadVaultsSafe();
+            foreach (var created in Vaults.Profiles) VaultSecrets.AdoptDraftSecrets(_secrets, created);
+            PersistLegacyVaultInVaultsJson();
+            RebuildControllers();
+            RaiseVaultsChanged();
         }
         Preferences.ClampSyncWorkers();
         Directory.CreateDirectory(Path.GetDirectoryName(AppPaths.PreferencesPath)!);
         File.WriteAllText(AppPaths.PreferencesPath, Preferences.Serialize());
-        AppendLog($"saved settings → {(ActiveVault is { UsesLegacyStorage: false } ? AppPaths.VaultsPath : AppPaths.SettingsPath)}");
+        AppendLog($"saved settings → {(ActiveVault is null ? AppPaths.SettingsPath : ActiveVault.UsesLegacyStorage ? AppPaths.VaultsPath + " (mirrored to settings.json)" : AppPaths.VaultsPath)}");
         // Bandwidth cap applies live to a running Sync; workers/excludes need the next Sync.
         var live = Volatile.Read(ref _liveBandwidthLimiter);
         if (live is not null)
@@ -1178,6 +1222,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public void ReloadSettingsFromDisk()
     {
         Vaults = LoadVaultsSafe();
+        PersistLegacyVaultInVaultsJson();
         RebuildControllers();
         if (_controllers.Count == 0 && _draft is not null && File.Exists(AppPaths.SettingsPath) && !_draft.IsUnlocked)
             _draft.Settings = VaultSettings.LoadFromFile(AppPaths.SettingsPath);

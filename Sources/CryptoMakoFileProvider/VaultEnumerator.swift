@@ -1,3 +1,4 @@
+import CryptoMakoShared
 import CryptoMakoVault
 import FileProvider
 import Foundation
@@ -9,16 +10,19 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
     /// `parentItemIdentifier` matches (FPFS disconnects on mismatch — e.g. `d:id` vs `d:/id`).
     private let containerIdentifier: NSFileProviderItemIdentifier
     private let index: VaultIndex
+    private let tracker: RemoteChangeTracker
     private var task: Task<Void, Never>?
 
     init(
         dirId: String,
         containerIdentifier: NSFileProviderItemIdentifier,
-        index: VaultIndex
+        index: VaultIndex,
+        tracker: RemoteChangeTracker
     ) {
         self.dirId = dirId
         self.containerIdentifier = containerIdentifier
         self.index = index
+        self.tracker = tracker
     }
 
     func invalidate() {
@@ -26,78 +30,77 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
         task = nil
     }
 
+    /// Vault nodes of one folder → File Provider items (symlinks are not shown).
+    static func items(
+        for nodes: [VaultNode],
+        dirId: String,
+        containerIdentifier: NSFileProviderItemIdentifier
+    ) -> [VaultItem] {
+        var items: [VaultItem] = []
+        for node in nodes {
+            switch node.kind {
+            case .directory:
+                guard let childId = node.dirId else { continue }
+                items.append(
+                    VaultItem.directory(
+                        dirId: childId,
+                        parentDirId: dirId,
+                        name: node.cleartextName,
+                        parentItemIdentifier: containerIdentifier
+                    )
+                )
+            case .file:
+                items.append(VaultItem.file(node: node, parentItemIdentifier: containerIdentifier))
+            case .symlink:
+                continue
+            }
+        }
+        return items
+    }
+
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
-        task = Task {
+        task = Task { [dirId, containerIdentifier, index, tracker] in
             do {
-                // Refresh listing from S3, but keep DirectoryIndex parent map via children().
+                // Always a fresh S3 listing: never serve a folder from an older cache.
                 await index.invalidateListing()
                 let nodes = try await index.children(of: dirId)
-                log.info("enumerate dirId=\(self.dirId, privacy: .private(mask: .hash)) count=\(nodes.count)")
-                var items: [NSFileProviderItem] = []
-                for node in nodes {
-                    switch node.kind {
-                    case .directory:
-                        guard let childId = node.dirId else { continue }
-                        items.append(
-                            VaultItem.directory(
-                                dirId: childId,
-                                parentDirId: dirId,
-                                name: node.cleartextName,
-                                parentItemIdentifier: containerIdentifier
-                            )
-                        )
-                    case .file:
-                        items.append(
-                            VaultItem.file(node: node, parentItemIdentifier: containerIdentifier)
-                        )
-                    case .symlink:
-                        continue
-                    }
-                }
+                log.info("enumerate dirId=\(dirId, privacy: .private(mask: .hash)) count=\(nodes.count)")
+                let items = Self.items(for: nodes, dirId: dirId, containerIdentifier: containerIdentifier)
                 observer.didEnumerate(items)
+                // This is now exactly what the system has for this folder: remote
+                // changes are diffed against it from here on.
+                await tracker.recordEnumeration(dirId: dirId, containerId: containerIdentifier, items: items)
                 observer.finishEnumerating(upTo: nil)
             } catch {
-                log.error("enumerate failed dirId=\(self.dirId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private(mask: .hash))")
+                log.error("enumerate failed dirId=\(dirId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private(mask: .hash))")
                 observer.finishEnumeratingWithError(error)
             }
         }
     }
 
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
-        // Push a full refresh of children. A no-op finish left FPFS stuck on stale
-        // directory capabilities (Delete hidden in Finder) after VaultItem updates.
-        task = Task {
+        // Replicated extensions normally get changes through the working set only;
+        // if the system does ask a folder, report adds, updates and deletes for it.
+        // Every child is pushed as updated too: a no-op finish once left FPFS stuck on
+        // stale directory capabilities (Delete hidden in Finder) after VaultItem updates.
+        task = Task { [dirId, containerIdentifier, index, tracker] in
             do {
                 await index.invalidateListing()
                 let nodes = try await index.children(of: dirId)
-                var updated: [NSFileProviderItem] = []
-                for node in nodes {
-                    switch node.kind {
-                    case .directory:
-                        guard let childId = node.dirId else { continue }
-                        updated.append(
-                            VaultItem.directory(
-                                dirId: childId,
-                                parentDirId: dirId,
-                                name: node.cleartextName,
-                                parentItemIdentifier: containerIdentifier
-                            )
-                        )
-                    case .file:
-                        updated.append(
-                            VaultItem.file(node: node, parentItemIdentifier: containerIdentifier)
-                        )
-                    case .symlink:
-                        continue
-                    }
+                let items = Self.items(for: nodes, dirId: dirId, containerIdentifier: containerIdentifier)
+                let known = await tracker.known(dirId: dirId) ?? [:]
+                let diff = RemoteChangeDiff.diff(known: known, current: RemoteChangeTracker.children(of: items))
+                if !diff.deleted.isEmpty {
+                    observer.didDeleteItems(withIdentifiers: diff.deleted.map { NSFileProviderItemIdentifier($0) })
                 }
-                if !updated.isEmpty {
-                    observer.didUpdate(updated)
+                if !items.isEmpty {
+                    observer.didUpdate(items)
                 }
+                await tracker.recordEnumeration(dirId: dirId, containerId: containerIdentifier, items: items)
                 observer.finishEnumeratingChanges(upTo: Self.makeAnchor(), moreComing: false)
             } catch {
                 log.error(
-                    "enumerateChanges failed dirId=\(self.dirId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private(mask: .hash))"
+                    "enumerateChanges failed dirId=\(dirId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private(mask: .hash))"
                 )
                 observer.finishEnumeratingWithError(error)
             }

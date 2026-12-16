@@ -175,7 +175,7 @@ public final class VaultSession: @unchecked Sendable {
             guard name.hasSuffix(".c9r") else { continue }
             let cipherBare = String(name.dropLast(4))
             guard let clear = try? withCryptor({
-                try Self.validated(cryptor.decryptFileName(cipherBare, dirId: Data(dirId.utf8)))
+                try Self.validated(cryptor.decryptFileName(CipherNamePadding.padded(cipherBare), dirId: Data(dirId.utf8)))
             }) else { continue }
             names.insert(clear)
         }
@@ -193,7 +193,7 @@ public final class VaultSession: @unchecked Sendable {
             // Only count as a file if contents exist (dirs also use .c9s).
             guard (try? await store.headObject(key: folderPrefix + "contents.c9r")) != nil else { continue }
             guard let clear = try? withCryptor({
-                try Self.validated(cryptor.decryptFileName(cipherBare, dirId: Data(dirId.utf8)))
+                try Self.validated(cryptor.decryptFileName(CipherNamePadding.padded(cipherBare), dirId: Data(dirId.utf8)))
             }) else { continue }
             names.insert(clear)
         }
@@ -205,26 +205,39 @@ public final class VaultSession: @unchecked Sendable {
         guard VaultName.isValid(cleartextName) else { return nil }
         let name = cleartextName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard VaultName.isValid(name) else { return nil }
-        let dirMarkerKey: String = try withCryptor {
+        // Padded spelling first (what CryptoMako writes), then the unpadded one
+        // older Windows builds wrote (its .c9s hash is over the unpadded name).
+        let markerKeys: [String] = try withCryptor {
             let encName = try cryptor.encryptFileName(name, dirId: Data(parentDirId.utf8)) + ".c9r"
             let parentPrefix = try DirLayout.ciphertextDirectoryPrefix(
                 prefix: location.prefix,
                 cryptor: cryptor,
                 dirId: parentDirId
             )
-            let display = encName.count > config.shorteningThreshold
-                ? DirLayout.shortenedName(ciphertextFileName: encName)
-                : encName
-            return parentPrefix + display + "/dir.c9r"
+            let unpaddedName = CipherNamePadding.unpadded(String(encName.dropLast(4))) + ".c9r"
+            var keys: [String] = []
+            for candidate in [encName, unpaddedName] {
+                let displays = candidate.count > config.shorteningThreshold
+                    ? DirLayout.shortenedNameVariants(ciphertextFileName: candidate)
+                    : [candidate]
+                for display in displays {
+                    let key = parentPrefix + display + "/dir.c9r"
+                    if !keys.contains(key) { keys.append(key) }
+                }
+            }
+            return keys
         }
-        do {
-            let data = try await store.getObject(key: dirMarkerKey)
-            let id = String(data: data, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return id.isEmpty ? nil : id
-        } catch ObjectStoreError.notFound {
-            return nil
+        for dirMarkerKey in markerKeys {
+            do {
+                let data = try await store.getObject(key: dirMarkerKey)
+                let id = String(data: data, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return id.isEmpty ? nil : id
+            } catch ObjectStoreError.notFound {
+                continue
+            }
         }
+        return nil
     }
 
     public func list(dirId: String = "") async throws -> [VaultNode] {
@@ -267,6 +280,7 @@ public final class VaultSession: @unchecked Sendable {
             }
         }
 
+        nodes = CipherNamePadding.dedupe(nodes)
         nodes.sort { $0.cleartextName.localizedStandardCompare($1.cleartextName) == .orderedAscending }
         return nodes
     }
@@ -378,7 +392,7 @@ public final class VaultSession: @unchecked Sendable {
         let cipherBare = String(name.dropLast(4)) // strip .c9r
         let clear: String
         do {
-            clear = try withCryptor { try Self.validated(cryptor.decryptFileName(cipherBare, dirId: Data(parentDirId.utf8))) }
+            clear = try withCryptor { try Self.validated(cryptor.decryptFileName(CipherNamePadding.padded(cipherBare), dirId: Data(parentDirId.utf8))) }
         } catch {
             return nil
         }
@@ -390,7 +404,8 @@ public final class VaultSession: @unchecked Sendable {
             dirId: nil,
             ciphertextKey: object.key,
             size: object.size,
-            eTag: object.eTag
+            eTag: object.eTag,
+            modified: object.lastModified
         )
     }
 
@@ -405,7 +420,7 @@ public final class VaultSession: @unchecked Sendable {
         let cipherBare = String(cipherName.dropLast(4))
         let clear: String
         do {
-            clear = try withCryptor { try Self.validated(cryptor.decryptFileName(cipherBare, dirId: Data(parentDirId.utf8))) }
+            clear = try withCryptor { try Self.validated(cryptor.decryptFileName(CipherNamePadding.padded(cipherBare), dirId: Data(parentDirId.utf8))) }
         } catch {
             return nil
         }
@@ -455,7 +470,7 @@ public final class VaultSession: @unchecked Sendable {
         }
         let clear: String
         do {
-            clear = try withCryptor { try Self.validated(cryptor.decryptFileName(cipherBare, dirId: Data(parentDirId.utf8))) }
+            clear = try withCryptor { try Self.validated(cryptor.decryptFileName(CipherNamePadding.padded(cipherBare), dirId: Data(parentDirId.utf8))) }
         } catch {
             return nil
         }

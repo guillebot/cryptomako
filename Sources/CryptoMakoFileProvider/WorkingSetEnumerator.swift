@@ -429,12 +429,14 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
     private let refresher: CapabilityRefresher
     private let index: VaultIndex
     private let domainDisplayName: String
+    private let tracker: RemoteChangeTracker
     private var task: Task<Void, Never>?
 
-    init(refresher: CapabilityRefresher, index: VaultIndex, domainDisplayName: String) {
+    init(refresher: CapabilityRefresher, index: VaultIndex, domainDisplayName: String, tracker: RemoteChangeTracker) {
         self.refresher = refresher
         self.index = index
         self.domainDisplayName = domainDisplayName
+        self.tracker = tracker
     }
 
     func invalidate() {
@@ -448,7 +450,56 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
         let st = CapabilityRefreshState.load(from: refresher.files.capabilityRefresh)
-        completionHandler(NSFileProviderSyncAnchor(st.completedAnchor(revision: FileProviderCapabilitySets.metadataRevision)))
+        let revision = FileProviderCapabilitySets.metadataRevision
+        if st.needsRefresh(revision: revision) {
+            completionHandler(NSFileProviderSyncAnchor(st.completedAnchor(revision: revision)))
+            return
+        }
+        Task { [tracker] in
+            completionHandler(NSFileProviderSyncAnchor(await tracker.anchor))
+        }
+    }
+
+    /// One poll pass: list the folders the system knows, report what changed remotely,
+    /// move the anchor. Throttled (`RemotePollPolicy.minimumGap`) so the app's ping and
+    /// the extension timer never double up.
+    private func remoteChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
+        task = Task { [tracker, index] in
+            let kind = await tracker.anchorKind(anchor.rawValue)
+            if await tracker.claimSeeding(anchorKind: kind) {
+                // Upgrade from <= 1.2.8 (or a lost ledger): we cannot know what the system
+                // has, so ask it to re-import the domain once. Every folder it shows is
+                // enumerated again and recorded; stale entries (e.g. folders from before a
+                // remote wipe) are dropped by the system.
+                observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(await tracker.anchor), moreComing: false)
+                await tracker.scheduleReimport()
+                return
+            }
+            guard let plan = await tracker.beginPass(force: false) else {
+                observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(await tracker.anchor), moreComing: false)
+                return
+            }
+            do {
+                _ = try await index.session()
+            } catch {
+                await tracker.abortPass()
+                observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(await tracker.anchor), moreComing: false)
+                return
+            }
+            let result = await RemoteChangePass.run(directories: plan.directories, index: index)
+            RemoteChangePass.report(result, to: observer)
+            let next = await tracker.endPass(
+                listed: result.listed,
+                forgotten: result.forgotten,
+                changed: result.changed,
+                failures: result.failures,
+                startedAt: plan.startedAt
+            )
+            if result.changed || result.failures > 0 {
+                log.notice("remote changes: \(plan.directories.count, privacy: .public) folder(s) polled, \(result.updated.count, privacy: .public) added/updated, \(result.deleted.count, privacy: .public) deleted, \(result.failures, privacy: .public) listing failure(s)")
+            }
+            observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(next), moreComing: false)
+        }
     }
 
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
@@ -457,8 +508,9 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
         // Decide from the shared state, not the anchor: fileproviderd can adopt a new
         // anchor via currentSyncAnchor without ever asking for changes (1.0.18 bug).
         guard st.needsRefresh(revision: revision) else {
-            log.notice("capability refresh: working set asked for changes; nothing needed (state=\(st.completedRevision ?? "none", privacy: .public) gen \(st.completedGeneration, privacy: .public)/\(st.requestedGeneration, privacy: .public))")
-            observer.finishEnumeratingChanges(upTo: anchor, moreComing: false)
+            // Capability refresh is done: this is the remote-change channel (other
+            // devices' adds, edits, renames and deletes).
+            remoteChanges(for: observer, from: anchor)
             return
         }
         let anchorState = WorkingSetRefresh.state(of: anchor.rawValue)
