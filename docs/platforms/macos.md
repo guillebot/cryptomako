@@ -1,6 +1,6 @@
 # CryptoMako for macOS
 
-Version 1.2.12 (planned). Requires macOS 14 (Sonoma) or later. Install with
+Version 1.2.12. Requires macOS 14 (Sonoma) or later. Install with
 `brew tap guillebot/cryptomako && brew install --cask cryptomako`, or use the
 notarized DMG on [Releases](https://github.com/guillebot/cryptomako/releases).
 

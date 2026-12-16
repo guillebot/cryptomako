@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.12 (planned)
+## 1.2.12
 
 ### macOS
 - Finder names: the Finder location uses the vault name, or the custom
@@ -16,8 +16,10 @@
 
 ### Windows
 - List root / List recursive, and a UI that stays responsive during backup. (#108)
-- Other Windows changes are still in open PRs. Check them against `main` at
-  release time.
+- The UI stays responsive during backup, with a UI stall watchdog. (#124)
+- Not in 1.2.12, planned for 1.2.13: Windows share vault and import (#129),
+  Explorer names (#130), backup skip parity (#127) and the large-file backup
+  timeout fix (#134).
 
 ## 1.2.11
 

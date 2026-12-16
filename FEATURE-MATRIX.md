@@ -6,8 +6,8 @@ merged on that platform's `main` yet. Only features merged on each platform's
 
 | Feature | macOS 1.2.12 | Linux | Windows (main) | iOS 1.0 (112) | Android (main, active) |
 |---|---|---|---|---|---|
-| Share vault (text + QR) | yes | no (planned) | coming (#129) | yes | yes |
-| Scan QR / paste share string | paste only | no (planned) | coming (#129) | yes | yes |
+| Share vault (text + QR) | yes | no (planned) | coming (1.2.13, #129) | yes | yes |
+| Scan QR / paste share string | paste only | no (planned) | coming (1.2.13, #129) | yes | yes |
 | Encrypted .cryptomako-vault export/import | yes | no | no | no | no |
 | Hide from Spotlight | yes (.noindex) | n/a | n/a | no | no |
 | Trash | yes | no | no | yes | yes |
