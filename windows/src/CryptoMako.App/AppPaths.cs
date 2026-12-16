@@ -3,8 +3,11 @@ namespace CryptoMako.App;
 /// <summary>
 /// App data locations. Production uses %APPDATA%\CryptoMako and %LOCALAPPDATA%\CryptoMako.
 /// Tests (and only tests) redirect them with CRYPTOMAKO_APPDATA_DIR / CRYPTOMAKO_LOCALAPPDATA_DIR.
-/// When CRYPTOMAKO_TEST_ISOLATION=1 (set by the test assembly's ModuleInitializer), resolving to the
-/// real folders throws, so a test can never read or write Guillermo's real configuration.
+/// The overrides are honored only when CRYPTOMAKO_TEST_ISOLATION=1 is set AND the process is a test
+/// host (testhost / xunit). The Desktop app and CLI ignore them otherwise and use the real folders,
+/// so an app started from a shell that still has test variables set (for example after a test run)
+/// never reads an empty temp configuration. When isolation applies, resolving to the real folders
+/// throws, so a test can never read or write Guillermo's real configuration.
 /// </summary>
 public static class AppPaths
 {
@@ -12,13 +15,57 @@ public static class AppPaths
     public const string LocalAppDataOverrideEnv = "CRYPTOMAKO_LOCALAPPDATA_DIR";
     public const string TestIsolationEnv = "CRYPTOMAKO_TEST_ISOLATION";
 
-    private static bool IsolationRequired =>
-        Environment.GetEnvironmentVariable(TestIsolationEnv) == "1";
+    private static readonly Lazy<bool> TestHost = new(DetectTestHost);
+    private static int _warnedIgnoredOverride;
+
+    /// <summary>True when this process is a test host (testhost.exe, xunit console runner, or an entry assembly of a test framework).</summary>
+    public static bool IsTestHostProcess => TestHost.Value;
+
+    /// <summary>Overrides apply only in a test host that also set CRYPTOMAKO_TEST_ISOLATION=1.</summary>
+    public static bool OverridesHonored =>
+        OverridesAllowed(Environment.GetEnvironmentVariable(TestIsolationEnv), IsTestHostProcess);
+
+    /// <summary>Pure decision: isolation flag "1" and a test host process.</summary>
+    public static bool OverridesAllowed(string? isolationValue, bool isTestHost) =>
+        isolationValue == "1" && isTestHost;
+
+    /// <summary>Pure classification of process/entry assembly names.</summary>
+    public static bool LooksLikeTestHost(string? processName, string? entryAssemblyName)
+    {
+        static bool Match(string? n) =>
+            !string.IsNullOrEmpty(n) &&
+            (n.StartsWith("testhost", StringComparison.OrdinalIgnoreCase)
+             || n.StartsWith("xunit", StringComparison.OrdinalIgnoreCase)
+             || n.StartsWith("ReSharperTestRunner", StringComparison.OrdinalIgnoreCase));
+        return Match(processName) || Match(entryAssemblyName);
+    }
+
+    private static bool DetectTestHost()
+    {
+        string? proc = null;
+        try { proc = Path.GetFileNameWithoutExtension(Environment.ProcessPath); } catch { /* ignore */ }
+        string? entry = null;
+        try { entry = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Name; } catch { /* ignore */ }
+        return LooksLikeTestHost(proc, entry);
+    }
+
+    private static bool IsolationRequired => OverridesHonored;
 
     private static string Resolve(string overrideEnv, Environment.SpecialFolder folder)
     {
         var real = Path.GetFullPath(Path.Combine(Environment.GetFolderPath(folder), "CryptoMako"));
         var ov = Environment.GetEnvironmentVariable(overrideEnv);
+        if (!string.IsNullOrWhiteSpace(ov) && !OverridesHonored)
+        {
+            if (Interlocked.Exchange(ref _warnedIgnoredOverride, 1) == 0)
+            {
+                var msg = $"CryptoMako: ignoring {AppDataOverrideEnv}/{LocalAppDataOverrideEnv} overrides " +
+                          $"(honored only in a test host with {TestIsolationEnv}=1); using the real app data folders.";
+                try { Console.Error.WriteLine(msg); } catch { /* ignore */ }
+                System.Diagnostics.Trace.WriteLine(msg);
+            }
+            return real;
+        }
         if (string.IsNullOrWhiteSpace(ov))
         {
             if (IsolationRequired)

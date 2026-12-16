@@ -337,7 +337,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             (store as IDisposable)?.Dispose();
         }
 
-        var p = AddVault(name, settings, r.SavePassword ? r.Password : null, settings.IsLocal ? null : r.SecretKey,
+        // macOS parity: the vault password is always kept in this vault's Credential Manager entry,
+        // so automatic unlock at launch works (macOS saves it to the Keychain when a vault is added).
+        var p = AddVault(name, settings, string.IsNullOrEmpty(r.Password) ? null : r.Password, settings.IsLocal ? null : r.SecretKey,
             r.RemoveFromPcWhenLocked);
         await SelectVaultAsync(p.Id);
         if (!string.IsNullOrEmpty(r.Password))
@@ -464,6 +466,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         var c = ControllerFor(id) ?? throw new InvalidOperationException("No such vault.");
         await c.UnlockAsync(password, ct);
+        RememberPasswordAfterUnlock(c, password);
+    }
+
+    /// <summary>
+    /// macOS parity (VaultController.unlock saves snapshotPassword to the vault's Keychain item
+    /// "vault-password.&lt;id&gt;" after a successful unlock): after a successful unlock with a typed
+    /// password, keep it in this vault's Credential Manager entry
+    /// (CryptoMako/CRYPTOMAKO_PASSWORD.&lt;id&gt;), so "Automatic connect / reconnect" can unlock at launch.
+    /// A failed unlock never reaches here, so a wrong password is not saved. Never throws.
+    /// </summary>
+    internal void RememberPasswordAfterUnlock(VaultController c, string? typedPassword)
+    {
+        if (string.IsNullOrEmpty(typedPassword)) return;
+        try
+        {
+            if (VaultSecrets.Get(_secrets, SecretAccounts.Password, c.Profile) == typedPassword) return;
+            VaultSecrets.Set(_secrets, SecretAccounts.Password, c.Profile, typedPassword);
+            AppendLog($"[{c.Name}] vault password saved to {(WindowsCredentialStore.IsSupported ? "Credential Manager" : "the secret store")} (macOS saves it to the Keychain after unlock)");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[{c.Name}] could not save the vault password: " + ex.Message);
+        }
     }
 
     public AppPreferences Preferences { get; private set; }
@@ -614,6 +639,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     /// <summary>Changes whenever a log line is appended (UI skips work when unchanged).</summary>
     public long LogVersion => _log.Version;
 
+    /// <summary>Lines the on-screen log view shows (the newest ones); the full buffer stays in memory.</summary>
+    public const int LogViewLines = 300;
+
+    /// <summary>Newest <see cref="LogViewLines"/> log lines, for the log view.</summary>
+    public string LogTail(int maxLines = LogViewLines) => _log.Tail(maxLines);
+
     public string Password
     {
         get => _password;
@@ -725,6 +756,16 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         Preferences.ClampSyncWorkers();
         Directory.CreateDirectory(Path.GetDirectoryName(AppPaths.PreferencesPath)!);
         File.WriteAllText(AppPaths.PreferencesPath, Preferences.Serialize());
+        // macOS parity (VaultController.save stores a non-empty password in the Keychain).
+        if (!string.IsNullOrEmpty(Password) && (ActiveVault is not null || _draft is not null))
+        {
+            try
+            {
+                VaultSecrets.Set(_secrets, SecretAccounts.Password, ActiveVault, Password);
+                AppendLog("vault password saved to " + (WindowsCredentialStore.IsSupported ? "Credential Manager" : "the secret store"));
+            }
+            catch (Exception ex) { AppendLog("could not save the vault password: " + ex.Message); }
+        }
         AppendLog($"saved settings → {(ActiveVault is null ? AppPaths.SettingsPath : ActiveVault.UsesLegacyStorage ? AppPaths.VaultsPath + " (mirrored to settings.json)" : AppPaths.VaultsPath)}");
         // Bandwidth cap applies live to a running Sync; workers/excludes need the next Sync.
         var live = Volatile.Read(ref _liveBandwidthLimiter);
@@ -760,13 +801,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public async Task UnlockAsync(CancellationToken ct = default)
     {
         var password = Password;
+        var target = Selected;
         try
         {
-            await Selected.UnlockAsync(password, ct);
+            await target.UnlockAsync(password, ct);
+            RememberPasswordAfterUnlock(target, password);
         }
         finally
         {
-            Password = ""; // passphrase only needed for unlock; store keeps it if saved
+            Password = ""; // passphrase only needed for unlock; saved to Credential Manager above
         }
     }
 

@@ -26,6 +26,31 @@ public sealed class LogBuffer
         get { lock (_gate) return _version; }
     }
 
+    /// <summary>
+    /// Text of only the newest <paramref name="maxLines"/> lines. The log view renders this instead
+    /// of the whole buffer: laying out 2000 wrapped lines in the TextBox on every refresh stalled
+    /// the UI thread for 50-190 ms while a backup was writing log lines.
+    /// </summary>
+    public string Tail(int maxLines)
+    {
+        lock (_gate)
+        {
+            if (maxLines >= _lines.Count) return Text;
+            var skip = _lines.Count - Math.Max(0, maxLines);
+            var sb = new StringBuilder();
+            var i = 0;
+            var first = true;
+            foreach (var l in _lines)
+            {
+                if (i++ < skip) continue;
+                if (!first) sb.Append('\n');
+                sb.Append(l);
+                first = false;
+            }
+            return sb.ToString();
+        }
+    }
+
     public int Count
     {
         get { lock (_gate) return _lines.Count; }
