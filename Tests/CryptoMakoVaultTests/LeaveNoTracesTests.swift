@@ -101,11 +101,11 @@ final class LeaveNoTracesTests: XCTestCase {
     func testFinderNameIsNeverBareCryptoMako() {
         XCTAssertNil(VaultFinderName.storedFinderName("CryptoMako"))
         XCTAssertNil(VaultFinderName.storedFinderName("  cryptomako "))
-        XCTAssertEqual(VaultFinderName.effectiveFinderName(custom: "CryptoMako", vaultName: "TrueNAS"), "CryptoMako - TrueNAS")
-        XCTAssertEqual(VaultFinderName.effectiveFinderName(custom: nil, vaultName: "TrueNAS"), "CryptoMako - TrueNAS")
+        XCTAssertEqual(VaultFinderName.effectiveFinderName(custom: "CryptoMako", vaultName: "TrueNAS"), "TrueNAS")
+        XCTAssertEqual(VaultFinderName.effectiveFinderName(custom: nil, vaultName: "TrueNAS"), "TrueNAS")
         XCTAssertEqual(VaultFinderName.effectiveFinderName(custom: "Photos", vaultName: "TrueNAS"), "Photos")
-        XCTAssertEqual(VaultFinderName.effectiveFinderName(custom: nil, vaultName: "CryptoMako"), "CryptoMako - Vault")
-        XCTAssertEqual(VaultFinderName.storedFinderName("CryptoMako - Work"), "CryptoMako - Work")
+        XCTAssertEqual(VaultFinderName.effectiveFinderName(custom: nil, vaultName: "CryptoMako"), "Vault")
+        XCTAssertEqual(VaultFinderName.storedFinderName("CryptoMako - Work"), "Work")
     }
 
     func testOldProfilesKeepTheirSetting() throws {

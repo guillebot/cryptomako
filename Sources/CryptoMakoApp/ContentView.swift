@@ -518,10 +518,10 @@ struct RenameVaultPopover: View {
 
     private var renameFinderNote: String {
         if let custom = vault.finderName {
-            return "Finder keeps showing “\(custom)” (set in Edit Connection)."
+            return "Finder keeps showing “\(VaultFinderName.sidebarName(forDisplayName: custom))” (set in Edit Connection)."
         }
         let shown = VaultFinderName.defaultFinderName(forVaultName: text)
-        return "Finder shows “\(shown)” (~/Library/CloudStorage/\(VaultFinderName.cloudStorageFolderName(shown)))."
+        return VaultFieldLabels.finderSidebarNote(shown) + " (~/Library/CloudStorage/\(VaultFinderName.cloudStorageFolderName(shown)))."
     }
 
     var body: some View {
@@ -726,7 +726,7 @@ struct VaultEditorSheet: View {
     @State private var password = ""
     @State private var name = ""
     @State private var nameEdited = false
-    /// "Name in Finder" (empty = "CryptoMako - <vault name>").
+    /// "Name in Finder" (empty = the vault name; Finder shows "CryptoMako - <name>").
     @State private var finderName = ""
     @State private var unlockNow = true
     @State private var error: String?
