@@ -159,17 +159,17 @@ func TestWrongPasswordFailClosed(t *testing.T) {
 	}
 }
 
-func TestShortenedNameNoPad(t *testing.T) {
-	// SHA-1 → base64url without padding + .c9s
+func TestShortenedNameIsPaddedLikeCryptomator(t *testing.T) {
+	// SHA-1 → base64url with "=" padding + .c9s (stock Cryptomator; 1.2.8 and later)
 	got := ShortenedName("AaBbCcDdEeFfGgHhIiJjKkLlMmNnOoPpQqRrSsTtUuVvWwXxYyZz0123456789+/=======.c9r")
 	if !strings.HasSuffix(got, ".c9s") {
 		t.Fatalf("%q", got)
 	}
 	base := strings.TrimSuffix(got, ".c9s")
-	if strings.Contains(base, "=") {
-		t.Fatalf("padding present: %q", got)
+	if !strings.HasSuffix(base, "=") {
+		t.Fatalf("padding missing: %q", got)
 	}
-	if len(base) != 27 {
+	if len(base) != 28 {
 		t.Fatalf("len=%d %q", len(base), got)
 	}
 }

@@ -171,8 +171,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.model.refreshTransfers()
             }
         }
+        observeSleepForNoTraceVaults()
         // SwiftUI shows the WindowGroup window itself at launch; MainWindowAccessor adopts it.
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// "Leave no traces when locked": the Mac going to sleep locks those vaults and
+    /// erases them without asking (like quit). Uploads that don't finish in time stay on
+    /// this Mac; the clean-up is retried on wake.
+    private func observeSleepForNoTraceVaults() {
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                for vault in self.model.vaults where vault.removeFromMacWhenLocked && vault.bundledApp && vault.isUnlocked {
+                    await vault.lockRemovingFromMac(context: .sleep)
+                }
+            }
+        }
+        center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                for vault in self.model.vaults where vault.removeFromMacWhenLocked && vault.bundledApp && !vault.isUnlocked {
+                    if await vault.hasRegisteredDomain() {
+                        await vault.lockRemovingFromMac(context: .launch)
+                    }
+                }
+            }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

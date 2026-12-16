@@ -435,7 +435,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func lockVault(_ sender: Any?) {
-        vault(from: sender)?.lock()
+        vault(from: sender)?.lockFromUser()
         rebuildMenu()
     }
 

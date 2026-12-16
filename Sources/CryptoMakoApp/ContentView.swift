@@ -89,6 +89,7 @@ private struct AppTextSizeModifier: ViewModifier {
 struct VaultTabView: View {
     @EnvironmentObject private var model: VaultAppModel
     @State private var showAddVault = false
+    @State private var showImportVault = false
     @State private var showTransferFailures = false
 
     var body: some View {
@@ -123,6 +124,10 @@ struct VaultTabView: View {
             VaultEditorSheet(mode: .add)
                 .environmentObject(model)
         }
+        .sheet(isPresented: $showImportVault) {
+            ImportVaultSheet()
+                .environmentObject(model)
+        }
     }
 
     private var header: some View {
@@ -144,6 +149,12 @@ struct VaultTabView: View {
                 Button("Lock All") { model.lockAll() }
                     .help("Lock every vault and disconnect them in Finder.")
             }
+            Button {
+                showImportVault = true
+            } label: {
+                Label("Import Vault…", systemImage: "square.and.arrow.down")
+            }
+            .help("Add a vault from an encrypted .cryptomako-vault file or a pasted share string.")
             Button {
                 showAddVault = true
             } label: {
@@ -171,8 +182,11 @@ struct VaultTabView: View {
                 .appFont(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("Add Vault…") { showAddVault = true }
-                .keyboardShortcut(.defaultAction)
+            HStack {
+                Button("Add Vault…") { showAddVault = true }
+                    .keyboardShortcut(.defaultAction)
+                Button("Import Vault…") { showImportVault = true }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -411,7 +425,7 @@ struct VaultCardView: View {
                 Button("Mount") { Task { await vault.mount() } }
                     .disabled(vault.busy || vault.isUnmounting)
             }
-            Button("Lock") { vault.lock() }
+            Button("Lock") { vault.lockFromUser() }
                 .disabled(vault.busy)
                 .help(vault.removeFromMacWhenLocked ? VaultController.lockRemoveNote : VaultController.lockFinderNote)
         } else {
@@ -452,6 +466,10 @@ struct VaultCardView: View {
             Button("Back Up Vault Key…") { Task { await vault.backUpVaultKeyAndReport() } }
                 .disabled(vault.busy)
                 .help(VaultKeyBackup.explanation)
+            Button("Export Vault…") { Task { await vault.exportVault() } }
+                .help("Save this vault's connection and saved passwords to an encrypted .cryptomako-vault file, to import it on another Mac.")
+            Button("Share Vault…") { Task { await ShareWindowController.show(vault: vault) } }
+                .help("Show this vault's connection and saved passwords, with a share string and QR code, after Touch ID or your login password.")
             Divider()
             Button("Remove Vault…", role: .destructive) {
                 if let reason = model.removeBlockedReason(vault) {
@@ -579,14 +597,20 @@ struct VaultDetailsView: View {
             .toggleStyle(.checkbox)
             .help("Unlock on launch and reconnect when the S3 endpoint becomes reachable again (VPN/internet).")
             Toggle(
-                "Remove from Mac when locked",
+                LeaveNoTraces.settingTitle,
                 isOn: Binding(
                     get: { vault.removeFromMacWhenLocked },
                     set: { vault.removeFromMacWhenLocked = $0; vault.onRemoveFromMacChanged() }
                 )
             )
             .toggleStyle(.checkbox)
-            .help("When you lock this vault (or quit CryptoMako), wait for uploads, then remove its Finder location so macOS deletes the downloaded copies and the listing from this Mac. Unlock adds it back. Changes that never uploaded are kept, never dropped.")
+            .help(LeaveNoTraces.settingHelp)
+            if vault.removeFromMacWhenLocked {
+                Text(LeaveNoTraces.limitsNote)
+                    .appFont(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button("List root") { Task { await vault.refreshListing(listMode: .root) } }
                     .disabled(vault.busy || !vault.isUnlocked)
@@ -639,6 +663,13 @@ struct VaultDetailsView: View {
                 .appFont(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
+            HStack {
+                Button("Share Vault…") { Task { await ShareWindowController.show(vault: vault) } }
+                    .help("Show this vault's connection and saved passwords, with a share string and QR code, after Touch ID or your login password.")
+                Button("Export Vault…") { Task { await vault.exportVault() } }
+                    .help("Save this vault's connection and saved passwords to an encrypted .cryptomako-vault file.")
+                Spacer()
+            }
         }
     }
 

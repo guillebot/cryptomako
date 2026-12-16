@@ -312,6 +312,94 @@ public final class S3ObjectStore: ObjectStore {
         }
     }
 
+    /// True once the provider rejected If-Match / If-None-Match: from then on the
+    /// stored ETag is checked with a HEAD right before each upload.
+    private let conditionalUnsupported = OSAllocatedUnfairLock(initialState: false)
+
+    public func putObject(key: String, from fileURL: URL, condition: PutCondition) async throws -> String? {
+        if condition == .none || conditionalUnsupported.withLock({ $0 }) {
+            try await checkByHead(key: key, condition: condition)
+            return try await putFile(key: key, fileURL: fileURL, headers: [:])
+        }
+        var headers: [String: String] = [:]
+        switch condition {
+        case .ifMatch(let tag):
+            headers["If-Match"] = "\"\(ETag.normalized(tag) ?? tag)\""
+        case .ifNoneMatch:
+            headers["If-None-Match"] = "*"
+        case .none:
+            break
+        }
+        do {
+            return try await putFile(key: key, fileURL: fileURL, headers: headers)
+        } catch ObjectStoreError.transport(let message) where Self.rejectsConditionalHeaders(message) {
+            conditionalUnsupported.withLock { $0 = true }
+            Self.putLog.notice("S3 provider rejects conditional uploads; checking the ETag with HEAD before each upload instead")
+            try await checkByHead(key: key, condition: condition)
+            return try await putFile(key: key, fileURL: fileURL, headers: [:])
+        }
+    }
+
+    static func rejectsConditionalHeaders(_ message: String) -> Bool {
+        if message.contains("HTTP 501") || message.contains("NotImplemented") { return true }
+        guard message.contains("HTTP 400") else { return false }
+        let lower = message.lowercased()
+        return lower.contains("if-match") || lower.contains("if-none-match") || lower.contains("conditional")
+    }
+
+    private func putFile(key: String, fileURL: URL, headers: [String: String]) async throws -> String? {
+        let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        var eTag: String?
+        try await withTransientPutRetry(key: key) {
+            var request = try self.signedRequest(method: "PUT", key: key, query: [], payloadHash: "UNSIGNED-PAYLOAD")
+            request.setValue(String(size), forHTTPHeaderField: "Content-Length")
+            for (name, value) in headers {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+            let (body, response) = try await self.nextSession().upload(for: request, fromFile: fileURL)
+            try self.check(response, key: key, body: body, method: "PUT")
+            eTag = ETag.normalized((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag"))
+        }
+        return eTag
+    }
+
+    /// Server-side copy (x-amz-copy-source); falls back to download + upload when the
+    /// provider refuses it.
+    public func copyObject(from source: String, to destination: String) async throws {
+        let copySource = "/" + settings.bucket + "/" + Self.encodeCopySource(source)
+        do {
+            var request = try signedRequest(
+                method: "PUT",
+                key: destination,
+                query: [],
+                extraSignedHeaders: ["x-amz-copy-source": copySource]
+            )
+            request.setValue("0", forHTTPHeaderField: "Content-Length")
+            let (body, response) = try await send(request, key: destination)
+            try check(response, key: destination, body: body, method: "PUT")
+            // CopyObject can answer 200 with an <Error> body.
+            if String(decoding: body.prefix(1024), as: UTF8.self).contains("<Error>") {
+                throw ObjectStoreError.transport("server-side copy failed for \(destination)\(Self.errorDetail(body))")
+            }
+        } catch ObjectStoreError.notFound(let key) {
+            throw ObjectStoreError.notFound(key)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Self.putLog.notice("server-side copy unavailable (\(error.localizedDescription, privacy: .private(mask: .hash))); copying through the app")
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("cryptomako-copy-\(UUID().uuidString).c9r")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            try await getObject(key: source, to: tmp)
+            try await putObject(key: destination, from: tmp)
+        }
+    }
+
+    static func encodeCopySource(_ key: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~/")
+        return key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+    }
+
     public func deleteObject(key: String) async throws {
         let request = try signedRequest(method: "DELETE", key: key, query: [])
         let (body, response) = try await send(request, key: key)
@@ -320,7 +408,7 @@ public final class S3ObjectStore: ObjectStore {
 
     // MARK: - Request building
 
-    private func signedRequest(method: String, key: String, query: [URLQueryItem], payloadHash: String = SigV4.emptyPayloadSHA256) throws -> URLRequest {
+    private func signedRequest(method: String, key: String, query: [URLQueryItem], payloadHash: String = SigV4.emptyPayloadSHA256, extraSignedHeaders: [String: String] = [:]) throws -> URLRequest {
         guard var components = URLComponents(url: settings.endpoint, resolvingAgainstBaseURL: false) else {
             throw ObjectStoreError.transport("bad endpoint")
         }
@@ -349,7 +437,8 @@ public final class S3ObjectStore: ObjectStore {
                 secretKey: settings.secretKey,
                 region: settings.region
             ),
-            payloadHash: payloadHash
+            payloadHash: payloadHash,
+            extraHeaders: extraSignedHeaders
         )
         for (name, value) in headers {
             request.setValue(value, forHTTPHeaderField: name)
@@ -378,6 +467,10 @@ public final class S3ObjectStore: ObjectStore {
             let code = body.flatMap(S3ErrorBody.parse)?.code
             guard code == "NoSuchBucket" else { throw ObjectStoreError.notFound(key) }
             throw ObjectStoreError.transport("HTTP 404 for \(key) (\(method))\(Self.errorDetail(body))")
+        case 412:
+            throw ObjectStoreError.preconditionFailed(key)
+        case 409 where body.flatMap(S3ErrorBody.parse)?.code == "ConditionalRequestConflict":
+            throw ObjectStoreError.preconditionFailed(key)
         case 403:
             throw ObjectStoreError.transport("access denied for \(key) (HTTP 403, \(method))\(Self.errorDetail(body))")
         default:

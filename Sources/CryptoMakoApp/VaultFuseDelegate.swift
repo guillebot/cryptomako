@@ -1,3 +1,4 @@
+import CryptoMakoS3
 import CryptoMakoVault
 import CryptoMakoShared
 import Foundation
@@ -73,6 +74,52 @@ final class VaultFuseDelegate: NSObject, CryptoMakoVaultFS {
     func removeItem(atPath path: String) throws {
         guard let node = try findNode(path) else { throw posix(ENOENT) }
         try bridge.call { try await $0.deleteNode(node, recursive: true) }
+    }
+
+    /// rename(2): moves the ciphertext to its new encrypted name (folders: only dir.c9r).
+    func moveItem(atPath source: String, toPath destination: String) throws {
+        if source == destination { return }
+        let src = source.hasSuffix("/") ? String(source.dropLast()) : source
+        if destination.hasPrefix(src + "/") { throw posix(EINVAL) }
+        // A file still being written under the old name is committed first.
+        for state in openStates(atOrUnder: src) where state.path == src {
+            try commitIfNeeded(state)
+        }
+        guard let node = try findNode(source) else { throw posix(ENOENT) }
+        let (parentPath, name) = split(destination)
+        let parentId = try resolveDirId(parentPath)
+        var replace = false
+        if let existing = try findNode(destination) {
+            switch (node.kind == .directory, existing.kind == .directory) {
+            case (false, false):
+                replace = true
+            case (true, true):
+                let children = try bridge.call { try await $0.list(dirId: existing.dirId ?? "") }
+                guard children.isEmpty else { throw posix(ENOTEMPTY) }
+                try bridge.call { try await $0.deleteDirectory(node: existing, recursive: false) }
+            case (false, true):
+                throw posix(EISDIR)
+            case (true, false):
+                throw posix(ENOTDIR)
+            }
+        }
+        let moved: VaultNode
+        do {
+            moved = try bridge.call {
+                try await $0.rename(node, toParentDirId: parentId, newName: name, replaceExisting: replace)
+            }
+        } catch VaultError.alreadyExists {
+            throw posix(EEXIST)
+        }
+        for state in openStates(atOrUnder: src) {
+            if state.path == src {
+                state.path = destination
+                state.node = moved
+                state.eTag = moved.eTag
+            } else {
+                state.path = destination + state.path.dropFirst(src.count)
+            }
+        }
     }
 
     func createFile(
@@ -180,18 +227,57 @@ final class VaultFuseDelegate: NSObject, CryptoMakoVaultFS {
         }
     }
 
+    /// Uploads a dirty file. New files use If-None-Match: *, edits If-Match with the
+    /// ETag seen on open; on a 412 the server copy stays and ours is saved as
+    /// "name (Conflict from <device> YYYY-MM-DD HHmm).ext". Later writes through the
+    /// same handle go to that conflict copy.
     private func commitIfNeeded(_ state: OpenState) throws {
         guard state.dirty else { return }
         let (parentPath, name) = split(state.path)
         let parentId = try resolveDirId(parentPath)
-        _ = try bridge.call {
-            try await $0.createOrOverwriteFile(
-                parentDirId: parentId,
-                cleartextName: name,
-                contentsURL: state.tempURL
-            )
+        if let copy = state.conflictCopy {
+            let written = try bridge.call {
+                try await $0.createOrOverwriteFile(parentDirId: copy.parentDirId, cleartextName: copy.cleartextName, contentsURL: state.tempURL, existing: copy)
+            }
+            state.conflictCopy = written
+            state.dirty = false
+            return
+        }
+        let condition: PutCondition
+        if state.isNew {
+            condition = .ifNoneMatch
+        } else if let tag = state.eTag, !tag.isEmpty {
+            condition = .ifMatch(tag)
+        } else {
+            condition = .none
+        }
+        let existing = state.node.flatMap { $0.parentDirId == parentId && $0.cleartextName == name ? $0 : nil }
+        do {
+            let written = try bridge.call {
+                try await $0.createOrOverwriteFile(
+                    parentDirId: parentId,
+                    cleartextName: name,
+                    contentsURL: state.tempURL,
+                    existing: existing,
+                    condition: condition
+                )
+            }
+            state.node = written
+            state.eTag = written.eTag
+            state.isNew = false
+        } catch VaultError.conflict {
+            Self.log.notice("FUSE commit conflict for \(name, privacy: .private(mask: .hash)); saving a conflict copy")
+            let copy = try bridge.call {
+                try await $0.saveConflictCopy(parentDirId: parentId, originalName: name, contentsURL: state.tempURL)
+            }
+            state.conflictCopy = copy
         }
         state.dirty = false
+    }
+
+    private func openStates(atOrUnder path: String) -> [OpenState] {
+        openFiles.lock(); defer { openFiles.unlock() }
+        return states.values.filter { $0.path == path || $0.path.hasPrefix(path + "/") }
     }
 
     private func isRoot(_ path: String) -> Bool { path == "/" || path.isEmpty }
@@ -254,11 +340,16 @@ final class VaultFuseDelegate: NSObject, CryptoMakoVaultFS {
 }
 
 final class OpenState: NSObject {
-    let path: String
+    var path: String
     let tempURL: URL
     var dirty: Bool = false
     var isNew: Bool = false
     var size: Int64 = 0
+    /// Node and ETag as last seen on the server (for If-Match and the stored key).
+    var node: VaultNode?
+    var eTag: String?
+    /// Set after a conflict: further writes through this handle go to the copy.
+    var conflictCopy: VaultNode?
 
     private init(path: String, tempURL: URL, size: Int64) {
         self.path = path
@@ -288,6 +379,9 @@ final class OpenState: NSObject {
         }
         FuseTempFiles.restrict(url)
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? (node.size ?? 0)
-        return OpenState(path: path, tempURL: url, size: size)
+        let state = OpenState(path: path, tempURL: url, size: size)
+        state.node = node
+        state.eTag = node.eTag
+        return state
     }
 }

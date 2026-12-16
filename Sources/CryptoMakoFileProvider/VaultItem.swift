@@ -9,7 +9,7 @@ enum ItemID {
     static func directory(dirId: String, parentDirId: String) -> NSFileProviderItemIdentifier {
         if dirId.isEmpty { return .rootContainer }
         return NSFileProviderItemIdentifier(
-            ItemIdentifier.directory(dirId: dirId, parentDirId: parentDirId).rawValue
+            ItemAliases.shared.emitted(for: ItemIdentifier.directory(dirId: dirId, parentDirId: parentDirId).rawValue)
         )
     }
 
@@ -19,7 +19,9 @@ enum ItemID {
     static func directoryIdentifier(dirId: String) -> NSFileProviderItemIdentifier {
         if dirId.isEmpty { return .rootContainer }
         // Match ItemIdentifier.directory(dirId:, parentDirId: "") → "d:/<dirId>".
-        return NSFileProviderItemIdentifier(ItemIdentifier.directory(dirId: dirId, parentDirId: "").rawValue)
+        return NSFileProviderItemIdentifier(
+            ItemAliases.shared.emitted(for: ItemIdentifier.directory(dirId: dirId, parentDirId: "").rawValue)
+        )
     }
 
     /// Parent reference used from write paths that only know the parent dirId.
@@ -28,18 +30,25 @@ enum ItemID {
     }
 
     static func file(parentDirId: String, cipherName: String) -> NSFileProviderItemIdentifier {
-        NSFileProviderItemIdentifier(ItemIdentifier.file(parentDirId: parentDirId, cipherName: cipherName).rawValue)
+        NSFileProviderItemIdentifier(
+            ItemAliases.shared.emitted(for: ItemIdentifier.file(parentDirId: parentDirId, cipherName: cipherName).rawValue)
+        )
     }
 
     static func node(_ node: VaultNode) -> NSFileProviderItemIdentifier {
-        NSFileProviderItemIdentifier(ItemIdentifier.of(node).rawValue)
+        NSFileProviderItemIdentifier(ItemAliases.shared.emitted(for: ItemIdentifier.of(node).rawValue))
+    }
+
+    /// Natural identifier (no alias) for recording where a renamed item now lives.
+    static func naturalRaw(_ node: VaultNode) -> String {
+        ItemIdentifier.of(node).rawValue
     }
 
     static func parse(_ identifier: NSFileProviderItemIdentifier) -> ItemIdentifier? {
         if identifier == .rootContainer {
             return .root
         }
-        return ItemIdentifier(rawValue: identifier.rawValue)
+        return ItemIdentifier(rawValue: ItemAliases.shared.natural(for: identifier.rawValue))
     }
 }
 

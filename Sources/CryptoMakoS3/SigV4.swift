@@ -21,6 +21,7 @@ enum SigV4 {
         request: URLRequest,
         credentials: Credentials,
         payloadHash: String = emptyPayloadSHA256,
+        extraHeaders: [String: String] = [:],
         now: Date = Date()
     ) -> [String: String] {
         guard let url = request.url, let host = url.host else { return [:] }
@@ -39,6 +40,9 @@ enum SigV4 {
             "x-amz-date": amzDate,
             "x-amz-content-sha256": payloadHash,
         ]
+        for (name, value) in extraHeaders {
+            headers[name.lowercased()] = value
+        }
 
         let canonicalURI = canonicalPath(url)
         let canonicalQuery = canonicalQueryString(url)
