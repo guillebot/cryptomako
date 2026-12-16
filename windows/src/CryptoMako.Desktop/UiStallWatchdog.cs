@@ -28,6 +28,11 @@ internal sealed class UiStallWatchdog : IDisposable
     private long _stalls;
     private double _maxStallMs;
     private long _lastStallLogTicks;
+    private int _gc0AtPost, _gc1AtPost, _gc2AtPost;
+    // Last UI work done through Track, so a stall logged with a generic context can still name it.
+    private volatile string _lastWork = "";
+    private long _lastWorkEndTicks;
+    private double _lastWorkMs;
 
     public UiStallWatchdog(DispatcherQueue dispatcher, string logPath)
     {
@@ -50,8 +55,15 @@ internal sealed class UiStallWatchdog : IDisposable
     {
         var prev = _context;
         _context = tag;
+        var start = Stopwatch.GetTimestamp();
         try { action(); }
-        finally { _context = prev; }
+        finally
+        {
+            _context = prev;
+            _lastWorkMs = (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
+            _lastWorkEndTicks = Stopwatch.GetTimestamp();
+            _lastWork = tag;
+        }
     }
 
     public void Start()
@@ -74,6 +86,9 @@ internal sealed class UiStallWatchdog : IDisposable
             if (Interlocked.CompareExchange(ref _outstanding, 1, 0) == 0)
             {
                 _postedTicks = Stopwatch.GetTimestamp();
+                _gc0AtPost = GC.CollectionCount(0);
+                _gc1AtPost = GC.CollectionCount(1);
+                _gc2AtPost = GC.CollectionCount(2);
                 if (!_dispatcher.TryEnqueue(DispatcherQueuePriority.Normal, OnHeartbeat))
                     Interlocked.Exchange(ref _outstanding, 0);
             }
@@ -100,7 +115,13 @@ internal sealed class UiStallWatchdog : IDisposable
         // A long freeze delays one heartbeat; log at most 20 stall lines per second.
         if (_lastStallLogTicks != 0 && (ran - _lastStallLogTicks) * 1000.0 / Stopwatch.Frequency < 50) return;
         _lastStallLogTicks = ran;
-        _log.Append(UiStallDetector.FormatLine(DateTime.Now, stall, _context));
+        // Attribute the stall: GC collections that ran while the heartbeat waited, and the most
+        // recent tracked UI work if it ended within the last 250 ms.
+        var gc = $"+{GC.CollectionCount(0) - _gc0AtPost}/+{GC.CollectionCount(1) - _gc1AtPost}/+{GC.CollectionCount(2) - _gc2AtPost}";
+        var last = _lastWork;
+        var sinceLast = _lastWorkEndTicks == 0 ? double.MaxValue : (ran - _lastWorkEndTicks) * 1000.0 / Stopwatch.Frequency;
+        var lastText = last.Length > 0 && sinceLast <= 250 ? $"{last}:{_lastWorkMs:0}ms" : "-";
+        _log.Append(UiStallDetector.FormatLine(DateTime.Now, stall, _context) + $" gc={gc} last={lastText}");
     }
 
     private void WriteSummary(long windowTicks)

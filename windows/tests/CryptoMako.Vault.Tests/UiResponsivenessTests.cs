@@ -156,4 +156,31 @@ public class UiResponsivenessTests
         Assert.Equal("l3\nl4\nl5", buf.Text);
         Assert.Equal(v0 + 5, buf.Version);
     }
+
+    [Fact]
+    public void LogBuffer_tail_returns_only_the_newest_lines()
+    {
+        var buf = new LogBuffer();
+        for (var i = 1; i <= 1000; i++) buf.Append("l" + i);
+        var tail = buf.Tail(3);
+        Assert.Equal("l998\nl999\nl1000", tail);
+        Assert.Equal(buf.Text, buf.Tail(5000));
+        Assert.Equal(buf.Text, buf.Tail(1000));
+        Assert.Equal("", buf.Tail(0));
+    }
+
+    [Fact]
+    public void Log_coalescer_redraws_at_most_twice_per_second()
+    {
+        var clock = new FakeClock();
+        var c = new UiUpdateCoalescer(TimeSpan.FromMilliseconds(500), clock.Read);
+        var applies = 0;
+        for (var t = 0; t < 2000; t += 100)
+        {
+            c.MarkDirty();
+            if (c.TryBeginApply()) applies++;
+            clock.AdvanceMs(100);
+        }
+        Assert.Equal(4, applies);
+    }
 }

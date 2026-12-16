@@ -639,6 +639,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     /// <summary>Changes whenever a log line is appended (UI skips work when unchanged).</summary>
     public long LogVersion => _log.Version;
 
+    /// <summary>Lines the on-screen log view shows (the newest ones); the full buffer stays in memory.</summary>
+    public const int LogViewLines = 300;
+
+    /// <summary>Newest <see cref="LogViewLines"/> log lines, for the log view.</summary>
+    public string LogTail(int maxLines = LogViewLines) => _log.Tail(maxLines);
+
     public string Password
     {
         get => _password;

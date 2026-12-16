@@ -94,11 +94,21 @@ public sealed partial class MainWindow : Window
 
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _backupUiTimer;
     private readonly UiUpdateCoalescer _progressUpdates = new();
-    private readonly UiUpdateCoalescer _logUpdates = new();
+    // The log view is redrawn at most twice a second; progress stays at 10/s.
+    private readonly UiUpdateCoalescer _logUpdates = new(TimeSpan.FromMilliseconds(500));
     private readonly UiUpdateCoalescer _fullUpdates = new();
     private readonly LogViewCache _logView = new();
     private readonly UiStallWatchdog _watchdog;
     private string _backupSourcesSignature = "";
+    private TextBlock? _activeSourceProgressText;
+
+    private void UpdateActiveSourceProgressText()
+    {
+        if (_activeSourceProgressText is null || !_vm.IsBackupSyncRunning) return;
+        var phase = string.IsNullOrEmpty(_vm.BackupProgressLabel) ? "Syncing…" : _vm.BackupProgressLabel;
+        if (_activeSourceProgressText.Text != phase)
+            _activeSourceProgressText.Text = phase;
+    }
 
     private bool IsLogTabShowing() =>
         MainPivot.SelectedItem is not PivotItem item || string.Equals(item.Header?.ToString(), "Vault", StringComparison.Ordinal);
@@ -125,7 +135,7 @@ public sealed partial class MainWindow : Window
         var v = _vm.LogVersion;
         if (!_logView.NeedsRender(v)) return;
         _logView.MarkRendered(v);
-        LogBox.Text = _vm.Log;
+        LogBox.Text = _vm.LogTail();
     }
 
     private void OnMainPivotSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -875,7 +885,8 @@ public sealed partial class MainWindow : Window
         sb.Append(_vm.TransferRunVerb).Append('|').Append(_vm.IsBackupSyncRunning).Append('|')
           .Append(_vm.IsSyncTransferMode).Append('|').Append(selectedId).Append('|')
           .Append(_vm.BackupCurrentSourceName).Append('|');
-        if (_vm.IsBackupSyncRunning) sb.Append(_vm.BackupProgressLabel);
+        // The live progress label is not part of the signature: it changes constantly during a
+        // backup, and rebuilding every row for it stalled the UI thread. It is updated in place.
         sb.Append('|');
         foreach (var s in _vm.BackupSources.Sources)
         {
@@ -903,8 +914,12 @@ public sealed partial class MainWindow : Window
         var selectedId = SelectedBackupSourceId();
         var signature = BackupSourcesSignature(selectedId);
         if (signature == _backupSourcesSignature && BackupSourcesList.Items.Count == _vm.BackupSources.Sources.Count)
+        {
+            UpdateActiveSourceProgressText();
             return;
+        }
         _backupSourcesSignature = signature;
+        _activeSourceProgressText = null;
         var runVerb = _vm.TransferRunVerb;
         var syncRunning = _vm.IsBackupSyncRunning;
         var wasSyncingList = _syncingUi;
@@ -1007,7 +1022,7 @@ public sealed partial class MainWindow : Window
                 var phase = string.IsNullOrEmpty(_vm.BackupProgressLabel)
                     ? "Syncing…"
                     : _vm.BackupProgressLabel;
-                active.Children.Add(new TextBlock
+                var phaseText = new TextBlock
                 {
                     Text = phase,
                     FontSize = 12,
@@ -1015,7 +1030,9 @@ public sealed partial class MainWindow : Window
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     MaxWidth = 180,
                     VerticalAlignment = VerticalAlignment.Center,
-                });
+                };
+                _activeSourceProgressText = phaseText;
+                active.Children.Add(phaseText);
                 Grid.SetColumn(active, 1);
                 row.Children.Add(active);
             }
