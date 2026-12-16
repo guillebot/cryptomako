@@ -187,7 +187,9 @@ public class BackupLiveProgressTests
             // Encryption of 24 MiB takes well under one 500 ms tick here; the encrypt-phase share is covered by File_progress_moves_in_encrypt_phase_then_upload_phase.
             Assert.Contains(mid, u => u.BytesDone > size / 2 && u.BytesDone < size); // seen during upload
             Assert.Contains(mid, u => u.BytesPerSecond > 0);
-            Assert.All(mid, u => Assert.True(u.BytesDone < size));
+            // The body can be fully sent (100%) while the put still waits for the server response, so 100% with 0 files done is valid.
+            Assert.All(mid, u => Assert.True(u.BytesDone <= size));
+            Assert.Contains(mid, u => u.BytesDone < size);
         }
     }
 }

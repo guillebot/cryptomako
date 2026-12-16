@@ -44,6 +44,9 @@ internal sealed class FileByteProgress
     /// <summary>Ciphertext bytes streamed to the store so far.</summary>
     public long CipherRead => Interlocked.Read(ref _cipherRead);
 
+    /// <summary>The upload is being retried from byte 0: forget the bytes counted for the failed attempt.</summary>
+    public void ResetUpload() => Interlocked.Exchange(ref _cipherRead, 0);
+
     /// <summary>True while the cleartext is still being encrypted into the temp file.</summary>
     public bool Encrypting => ClearRead < _size || (_size == 0 && Interlocked.Read(ref _cipherWritten) == 0 && CipherRead == 0);
 
@@ -121,11 +124,14 @@ public static class TransferProgress
             scope.File?.Add(phase, bytes);
     }
 
+    /// <summary>The store is retrying the upload from byte 0 after a connection failure.</summary>
+    public static void ResetUploadBytes() => Current.Value?.File?.ResetUpload();
+
     /// <summary>
     /// Marks the start of a phase where no body bytes are expected to flow but the server may be
     /// busy: listing the folder and HEAD before the PUT, and waiting for the response after it.
     /// </summary>
-    internal static void BeginServerWait() => Current.Value?.Watch?.BeginServerWait();
+    public static void BeginServerWait() => Current.Value?.Watch?.BeginServerWait();
 
     /// <summary>Makes <paramref name="watch"/> the current watch until the returned scope is disposed.</summary>
     internal static IDisposable Begin(StallWatch watch) => Begin(watch, null);
