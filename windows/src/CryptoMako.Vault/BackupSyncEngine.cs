@@ -458,7 +458,11 @@ public sealed class BackupSyncEngine
         var skipped = 0;
         long skippedBytes = 0;
         var dirIds = new Dictionary<string, string?>(StringComparer.Ordinal) { [""] = vaultRootDirId };
+        // Only a few folder listings are kept at a time (jobs are checked grouped by folder), so
+        // memory does not grow with the number of folders in the backup.
         var listings = new Dictionary<string, Dictionary<string, VaultNode>>(StringComparer.Ordinal);
+        var listingOrder = new Queue<string>();
+        const int maxCachedListings = 4;
 
         async Task<string?> ExistingDirIdAsync(string relDir)
         {
@@ -485,8 +489,18 @@ public sealed class BackupSyncEngine
             foreach (var n in await session.ListNodesByDirIdAsync(dirId, ct).ConfigureAwait(false))
                 map[n.CleartextName] = n;
             listings[relDir] = map;
+            listingOrder.Enqueue(relDir);
+            while (listingOrder.Count > maxCachedListings)
+                listings.Remove(listingOrder.Dequeue());
             return map;
         }
+
+        // Group jobs by destination folder so each folder is listed once and then dropped.
+        jobs.Sort(static (a, b) =>
+        {
+            var c = string.CompareOrdinal(a.ParentRelativeDir, b.ParentRelativeDir);
+            return c != 0 ? c : string.CompareOrdinal(a.RelativePath, b.RelativePath);
+        });
 
         var checkedCount = 0;
         foreach (var job in jobs)
