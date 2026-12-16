@@ -133,6 +133,15 @@ public sealed partial class MainWindow
         modeRow.Children.Add(createRadio);
         panel.Children.Add(modeRow);
         panel.Children.Add(Row("Name", nameBox));
+        var explorerNameHint = new TextBlock { FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(FieldLabelWidth + 8, 0, 0, 0) };
+        void RefreshExplorerNameHint() => explorerNameHint.Text = ExplorerVaultNaming.HintForNewVault(
+            nameBox.Text, storageBox.SelectedIndex == 1 ? System.IO.Path.GetFileName((localPathBox.Text ?? "").TrimEnd('\\', '/')) : bucketBox.Text);
+        nameBox.TextChanged += (_, _) => RefreshExplorerNameHint();
+        bucketBox.TextChanged += (_, _) => RefreshExplorerNameHint();
+        localPathBox.TextChanged += (_, _) => RefreshExplorerNameHint();
+        storageBox.SelectionChanged += (_, _) => RefreshExplorerNameHint();
+        RefreshExplorerNameHint();
+        panel.Children.Add(explorerNameHint);
         panel.Children.Add(Row("Storage", storageBox));
         panel.Children.Add(localRow);
         panel.Children.Add(endpointRow);

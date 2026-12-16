@@ -8,7 +8,7 @@ using CryptoMako.Vault;
 namespace CryptoMako.App;
 
 /// <summary>Shared host ViewModel: Vault / Backup / Settings parity with macOS tabs.</summary>
-public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
+public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 {
     public enum Tab { Vault, Backup, Settings }
 
@@ -34,6 +34,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private string _backupCurrentPath = "";
     private string _backupPhase = "";
     private string _backupProgressLabel = "";
+    private string _backupCountersLabel = "";
+    /// <summary>macOS-style counter row: Discovered = Skipped + To upload · Uploaded · Remaining · failed.</summary>
+    public string BackupCountersLabel
+    {
+        get => _backupCountersLabel;
+        private set { if (_backupCountersLabel != value) { _backupCountersLabel = value; OnPropertyChanged(); } }
+    }
     private string _backupSpeedLabel = "";
     private string _backupEtaLabel = "";
     private string _backupCurrentSourceName = "";
@@ -645,6 +652,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     /// <summary>Newest <see cref="LogViewLines"/> log lines, for the log view.</summary>
     public string LogTail(int maxLines = LogViewLines) => _log.Tail(maxLines);
 
+    /// <summary>True when this vault's password is saved in Credential Manager (macOS hasSavedCredentials).</summary>
+    public bool HasSavedPassword(VaultController? c)
+    {
+        if (c is null) return false;
+        try { return !string.IsNullOrEmpty(VaultSecrets.Get(_secrets, SecretAccounts.Password, c.Profile)); }
+        catch { return false; }
+    }
+
+    /// <summary>macOS VaultFieldLabels.vaultPasswordKeepPrompt.</summary>
+    public const string SavedPasswordPlaceholder = "Leave empty to keep the saved one";
+
     public string Password
     {
         get => _password;
@@ -1060,8 +1078,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         catch (Exception ex)
         {
             BackupPhase = "error";
-            BackupProgressLabel = "Sync error: " + ex.Message;
-            AppendLog("sync error: " + ex.Message);
+            BackupProgressLabel = "Sync error: " + DescribeError(ex);
+            AppendLog("sync error: " + DescribeError(ex));
             throw;
         }
         finally
@@ -1312,7 +1330,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         // Counting has no known total - keep bar at 0 (Percent would be 100 if Done==Total).
         BackupProgressPercent = u.Phase == "scanning" ? 0 : DisplayProgressPercent(u);
         BackupProgressLabel = BuildBackupProgressLabel(u);
-        BackupSpeedLabel = u.BytesPerSecond > 0 ? FormatRate(u.BytesPerSecond) : "";
+        BackupCountersLabel = BuildBackupCountersLabel(u);
+        // Encrypting is local disk/CPU work; showing it as a network speed read like several Gbps.
+        BackupSpeedLabel = u.Encrypting ? "Encrypting…" : u.BytesPerSecond > 0 ? FormatRate(u.BytesPerSecond) : "";
         BackupEtaLabel = u.Phase == "scanning"
             ? ""
             : FormatEta(u.BytesDone, u.BytesTotal, u.BytesPerSecond);
@@ -1346,6 +1366,30 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         }
         return Math.Min(99, Math.Floor(u.Percent));
     }
+    /// <summary>
+    /// macOS parity counter row (BackupUploadProgress.counterBreakdown):
+    /// "Discovered N = Skipped N (bytes) + To upload N (bytes) · Uploaded N (bytes)", plus the
+    /// macOS "N failed" counter and the remaining files/bytes ("N files, B left to upload").
+    /// </summary>
+    public static string BuildBackupCountersLabel(BackupSyncProgressUpdate u)
+    {
+        static string N(long v) => v.ToString("N0", CultureInfo.InvariantCulture);
+        var discovered = u.FilesScanned > 0 ? u.FilesScanned : u.FilesSkipped + u.FilesTotal;
+        var skippedBytes = Math.Max(0, u.BytesScanned - u.BytesTotal);
+        var line = $"Discovered {N(discovered)} = Skipped {N(u.FilesSkipped)} ({FormatBytes(skippedBytes)})"
+            + $" + To upload {N(u.FilesTotal)} ({FormatBytes(u.BytesTotal)})"
+            + $" · Uploaded {N(u.FilesDone)} ({FormatBytes(u.BytesDone)})";
+        if (u.WalkFinished && u.Phase != "scanning")
+        {
+            var remainingFiles = Math.Max(0, u.FilesTotal - u.FilesDone);
+            var remainingBytes = Math.Max(0, u.BytesTotal - u.BytesDone);
+            line += $" · Remaining {N(remainingFiles)} files, {FormatBytes(remainingBytes)}";
+        }
+        if (u.FilesFailed > 0)
+            line += $" · {N(u.FilesFailed)} failed";
+        return line;
+    }
+
     /// <summary>Pure label builder (unit-tested). Scanning checked before percent format.</summary>
     public static string BuildBackupProgressLabel(BackupSyncProgressUpdate u)
     {
@@ -1417,6 +1461,22 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     /// rates = decimal bits/s (<c>bps</c>/<c>kbps</c>/<c>Mbps</c>/<c>Gbps</c>).
     /// Input is cleartext bytes/s.
     /// </summary>
+    /// <summary>
+    /// Error text including inner causes. .NET reports a failed request-body write only as
+    /// "Error while copying content to a stream."; the connection reset, timeout or disk error is inside.
+    /// </summary>
+    public static string DescribeError(Exception ex)
+    {
+        var parts = new List<string>();
+        for (Exception? e = ex; e is not null; e = e is AggregateException agg && agg.InnerExceptions.Count == 1 ? agg.InnerExceptions[0] : e.InnerException)
+        {
+            var m = e.Message?.Trim();
+            if (!string.IsNullOrEmpty(m) && !parts.Contains(m))
+                parts.Add(m);
+        }
+        return parts.Count == 0 ? ex.GetType().Name : string.Join(" -> ", parts);
+    }
+
     public static string FormatRate(double bytesPerSecond)
     {
         if (bytesPerSecond <= 0) return "";

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -150,6 +151,148 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
         return ReadETag(resp);
     }
 
+
+    /// <summary>Conditional PUT streamed from a local file (UNSIGNED-PAYLOAD, like the plain file put).</summary>
+    public async Task<string?> PutObjectConditionalFromFileAsync(string key, string sourceFilePath, PutCondition condition, CancellationToken ct = default)
+    {
+        if (!condition.IsConditional || _conditionalUnsupported)
+        {
+            if (!condition.IsConditional)
+            {
+                await PutObjectAsync(key, sourceFilePath, ct).ConfigureAwait(false);
+                return null;
+            }
+            return await ConditionalPut.HeadCompareThenPutFromFileAsync(this, key, sourceFilePath, condition, ct).ConfigureAwait(false);
+        }
+
+        var extra = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (condition.IfNoneMatchAny)
+            extra["If-None-Match"] = "*";
+        else
+            extra["If-Match"] = "\"" + ConditionalPut.NormalizeETag(condition.IfMatchETag) + "\"";
+
+        var info = new FileInfo(sourceFilePath);
+        var (resp, retried) = await SendFilePutWithRetryAsync(key, sourceFilePath, info.Length, extra, ct).ConfigureAwait(false);
+        using (resp)
+        {
+        var status = (int)resp.StatusCode;
+        if (status == 412)
+        {
+            if (retried && condition.IfNoneMatchAny && await StoredByEarlierAttemptAsync(key, info.Length, ct).ConfigureAwait(false))
+                return await CurrentETagOrNullAsync(key, ct).ConfigureAwait(false);
+            throw new PreconditionFailedException(key);
+        }
+        if (status == 501 || ((status == 400 || status == 405) && await MentionsPreconditionHeaderAsync(resp, ct).ConfigureAwait(false)))
+        {
+            _conditionalUnsupported = true;
+            throw new ConditionalRequestsUnsupportedException(status, key);
+        }
+        if (status == 409 && condition.IfNoneMatchAny)
+        {
+            if (retried && await StoredByEarlierAttemptAsync(key, info.Length, ct).ConfigureAwait(false))
+                return await CurrentETagOrNullAsync(key, ct).ConfigureAwait(false);
+            throw new PreconditionFailedException(key);
+        }
+        await EnsureSuccessAsync(resp, key, "PUT", ct).ConfigureAwait(false);
+        return ReadETag(resp);
+        }
+    }
+
+    /// <summary>Attempts for a streamed file PUT that fails with a transient network error (first try + retries).</summary>
+    public static int FilePutMaxAttempts { get; set; } = 4;
+    /// <summary>Base delay before a retry; doubled after each failed attempt.</summary>
+    public static TimeSpan FilePutRetryBaseDelay { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Sends a streamed file PUT, retrying from byte 0 of the file when the connection fails while the
+    /// body is being copied ("Error while copying content to a stream": TCP reset, a pooled connection
+    /// the server or a proxy closed, a dropped link). Each attempt opens the file again, so the body
+    /// starts at byte 0, and uses a fresh connection without Expect: 100-continue.
+    /// A retry after a failed attempt may find that the first attempt actually landed: with
+    /// If-None-Match: * the server then answers 412 although this upload stored the object, so a 412
+    /// on a retried create is accepted when the stored object has the same size as the file.
+    /// </summary>
+    private async Task<(HttpResponseMessage Resp, bool RetriedCreate)> SendFilePutWithRetryAsync(
+        string key, string sourceFilePath, long length, IReadOnlyDictionary<string, string>? extraHeaders, CancellationToken ct)
+    {
+        var attempts = Math.Max(1, FilePutMaxAttempts);
+        for (var attempt = 1; ; attempt++)
+        {
+            Stream stream = TransferProgress.Track(File.OpenRead(sourceFilePath), TransferPhase.UploadRead);
+            using var req = BuildSignedRequest(HttpMethod.Put, key, query: null, payloadHash: "UNSIGNED-PAYLOAD", extraHeaders: extraHeaders);
+            ProxyHttp.MarkStreamingUpload(req);
+            req.Headers.ExpectContinue = false;
+            req.Headers.ConnectionClose = true;
+            req.Content = new StreamContent(stream);
+            req.Content.Headers.ContentLength = length;
+            try
+            {
+                var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                return (resp, attempt > 1);
+            }
+            catch (Exception ex) when (IsTransientUploadFailure(ex, ct))
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+                if (attempt >= attempts)
+                    throw DescribeUploadFailure(ex, attempt);
+                TransferProgress.ResetUploadBytes();
+                var delay = TimeSpan.FromMilliseconds(FilePutRetryBaseDelay.TotalMilliseconds * Math.Pow(2, attempt - 1));
+                if (delay > TimeSpan.Zero)
+                    await Task.Delay(delay, ct).ConfigureAwait(false);
+                TransferProgress.BeginServerWait();
+            }
+        }
+    }
+
+    private static bool IsTransientUploadFailure(Exception ex, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return false;
+        var transient = false;
+        for (Exception? e = ex; e is not null; e = e.InnerException)
+        {
+            // Stall watchdog or caller cancellation: never retry.
+            if (e is OperationCanceledException) return false;
+            if (e is HttpRequestException or IOException or System.Net.Sockets.SocketException)
+                transient = true;
+        }
+        return transient;
+    }
+
+    /// <summary>HttpRequestException carrying the whole inner-exception chain, so the cause is visible.</summary>
+    private static HttpRequestException DescribeUploadFailure(Exception ex, int attempts)
+    {
+        var parts = new List<string>();
+        for (Exception? e = ex; e is not null; e = e.InnerException)
+        {
+            var m = e.Message?.Trim();
+            if (!string.IsNullOrEmpty(m) && !parts.Contains(m))
+                parts.Add(m);
+        }
+        return new HttpRequestException($"upload failed after {attempts} attempts: " + string.Join(" -> ", parts), ex);
+    }
+
+    /// <summary>True when a 412 on a retried create-only PUT is our own earlier attempt: same stored size.</summary>
+    private async Task<bool> StoredByEarlierAttemptAsync(string key, long length, CancellationToken ct)
+    {
+        try
+        {
+            var head = await HeadObjectAsync(key, ct).ConfigureAwait(false);
+            return head.Size == length;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task<string?> CurrentETagOrNullAsync(string key, CancellationToken ct)
+    {
+        try { return (await HeadObjectAsync(key, ct).ConfigureAwait(false)).ETag; }
+        catch (OperationCanceledException) { throw; }
+        catch { return null; }
+    }
+
     private static async Task<bool> MentionsPreconditionHeaderAsync(HttpResponseMessage resp, CancellationToken ct)
     {
         string body;
@@ -233,12 +376,9 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
     {
         // UNSIGNED-PAYLOAD streaming put (no full-file SHA256).
         var info = new FileInfo(sourceFilePath);
-        await using var stream = File.OpenRead(sourceFilePath);
-        using var req = BuildSignedRequest(HttpMethod.Put, key, query: null, payloadHash: "UNSIGNED-PAYLOAD");
-        req.Content = new StreamContent(stream);
-        req.Content.Headers.ContentLength = info.Length;
-        using var resp = await _http.SendAsync(req, ct);
-        await EnsureSuccessAsync(resp, key, "PUT", ct);
+        var (resp, _) = await SendFilePutWithRetryAsync(key, sourceFilePath, info.Length, extraHeaders: null, ct).ConfigureAwait(false);
+        using (resp)
+            await EnsureSuccessAsync(resp, key, "PUT", ct).ConfigureAwait(false);
     }
 
     public async Task DeleteObjectAsync(string key, CancellationToken ct = default)

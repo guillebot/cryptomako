@@ -181,6 +181,104 @@ public sealed partial class VaultSession
         }
     }
 
+
+    /// <summary>Conditional put of a local ciphertext file (streamed), with the same fallback as <see cref="ConditionalPutAsync"/>.</summary>
+    private async Task<string?> ConditionalPutFileAsync(string key, string cipherFilePath, PutCondition condition, CancellationToken ct)
+    {
+        if (_noConditionalHeaders)
+            return await ConditionalPut.HeadCompareThenPutFromFileAsync(_store, key, cipherFilePath, condition, ct).ConfigureAwait(false);
+        try
+        {
+            return await _store.PutObjectConditionalFromFileAsync(key, cipherFilePath, condition, ct).ConfigureAwait(false);
+        }
+        catch (ConditionalRequestsUnsupportedException)
+        {
+            _noConditionalHeaders = true;
+            return await ConditionalPut.HeadCompareThenPutFromFileAsync(_store, key, cipherFilePath, condition, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// File-streamed form of <see cref="PutCiphertextSafeAsync"/>: same conflict rules, but the
+    /// ciphertext is read from <paramref name="cipherFilePath"/> and streamed to the store, so
+    /// memory does not depend on the file size.
+    /// </summary>
+    private async Task<(VaultNode Node, bool Conflict)> PutCiphertextFileSafeAsync(
+        string parentDirId,
+        string cleartextName,
+        string cipherFilePath,
+        long cipherLength,
+        CancellationToken ct)
+    {
+        var name = cleartextName.Trim();
+        var siblings = await ListDirAsync(parentDirId, ct).ConfigureAwait(false);
+        var existing = siblings.FirstOrDefault(n => n.CleartextName == name);
+
+        if (existing is not null && existing.Kind != NodeKind.File)
+            throw new InvalidOperationException($"not a file: {name}");
+
+        PutCondition condition;
+        if (existing is null)
+        {
+            condition = PutCondition.CreateOnly;
+        }
+        else
+        {
+            var etag = _knownETags.TryGetValue(existing.CiphertextKey, out var known)
+                ? known
+                : await CurrentETagAsync(existing.CiphertextKey, ct).ConfigureAwait(false);
+            condition = etag is null ? PutCondition.Unconditional : PutCondition.IfMatch(etag);
+        }
+
+        var target = existing is null
+            ? CiphertextTarget(parentDirId, name)
+            : new CipherTarget("", existing.CipherName, existing.CiphertextKey, null);
+        try
+        {
+            if (existing is null && target.NameKey is not null)
+                await ConditionalPutAsync(target.NameKey, Encoding.UTF8.GetBytes(target.EncName), PutCondition.CreateOnly, ct).ConfigureAwait(false);
+            string? newETag;
+            if (condition.IsConditional)
+                newETag = await ConditionalPutFileAsync(target.ContentKey, cipherFilePath, condition, ct).ConfigureAwait(false);
+            else
+            {
+                // Provider gives no ETags at all: cannot compare; write (legacy behaviour).
+                await _store.PutObjectAsync(target.ContentKey, cipherFilePath, ct).ConfigureAwait(false);
+                newETag = null;
+            }
+            if (newETag is null) newETag = await CurrentETagAsync(target.ContentKey, ct).ConfigureAwait(false);
+            RememberETag(target.ContentKey, newETag);
+            return (MakeFileNode(name, parentDirId, target, cipherLength, newETag), false);
+        }
+        catch (PreconditionFailedException)
+        {
+            // Keep the server's copy; upload ours under a conflict name (create-only).
+        }
+
+        var taken = siblings.Select(s => s.CleartextName).ToHashSet(StringComparer.Ordinal);
+        var now = ConflictClock();
+        for (var attempt = 0; ; attempt++)
+        {
+            var conflictName = ConflictCopyName(name, DeviceNameForConflict(), now, attempt);
+            if (taken.Contains(conflictName)) continue;
+            var ct2 = CiphertextTarget(parentDirId, conflictName);
+            try
+            {
+                if (ct2.NameKey is not null)
+                    await ConditionalPutAsync(ct2.NameKey, Encoding.UTF8.GetBytes(ct2.EncName), PutCondition.CreateOnly, ct).ConfigureAwait(false);
+                var etag2 = await ConditionalPutFileAsync(ct2.ContentKey, cipherFilePath, PutCondition.CreateOnly, ct).ConfigureAwait(false);
+                if (etag2 is null) etag2 = await CurrentETagAsync(ct2.ContentKey, ct).ConfigureAwait(false);
+                RememberETag(ct2.ContentKey, etag2);
+                lock (_conflictCopies) _conflictCopies.Add(conflictName);
+                ConflictNotice?.Invoke($"\"{name}\" changed on the server; kept the server copy and saved yours as \"{conflictName}\".");
+                return (MakeFileNode(conflictName, parentDirId, ct2, cipherLength, etag2), true);
+            }
+            catch (PreconditionFailedException)
+            {
+                taken.Add(conflictName);
+            }
+        }
+    }
     private sealed record CipherTarget(string EncName, string Display, string ContentKey, string? NameKey);
 
     private CipherTarget CiphertextTarget(string parentDirId, string name)
