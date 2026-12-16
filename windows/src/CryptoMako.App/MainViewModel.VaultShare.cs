@@ -51,7 +51,11 @@ public sealed partial class MainViewModel
             throw new InvalidOperationException($"\"{p.Name}\" is a local-folder vault. Share vault works for S3 vaults only.");
         string? Stored(string baseAccount)
         {
-            var v = _secrets.GetSecret(VaultSecrets.Account(baseAccount, p));
+            // Stored secrets only (no environment overrides). Vault #1 not yet migrated still has its
+            // secrets under the unsuffixed legacy account, so fall back to it like VaultSecrets.Get does.
+            var v = _secrets.GetStoredSecret(VaultSecrets.Account(baseAccount, p));
+            if (string.IsNullOrEmpty(v) && p.UsesLegacyStorage)
+                v = _secrets.GetStoredSecret(VaultSecrets.LegacyAccount(baseAccount));
             return string.IsNullOrEmpty(v) ? null : v;
         }
         return new VaultShareDetails(
