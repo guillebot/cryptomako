@@ -20,6 +20,13 @@ public sealed class BackupSyncEngine
     public const long LargeFileBytes = 32L * 1024 * 1024;
     public const long MediumFileBytes = 256L * 1024;
 
+    /// <summary>
+    /// A put fails only when no bytes have moved (cleartext read, ciphertext written, or bytes sent
+    /// to the store) for this long. There is no fixed wall-clock cap: a large file that keeps
+    /// uploading is never cancelled, however long it takes. Default 120 s.
+    /// </summary>
+    public TimeSpan PutStallTimeout { get; set; } = TimeSpan.FromSeconds(120);
+
     public sealed class Result
     {
         public int FilesUploaded { get; init; }
@@ -188,20 +195,21 @@ public sealed class BackupSyncEngine
 
                 var parentId = await ResolveParentDirIdAsync(job.ParentRelativeDir);
 
-                // Per-file timeout: fail closed with a clear error instead of hanging forever.
-                const int putTimeoutSeconds = 120;
-                using var putCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                putCts.CancelAfter(TimeSpan.FromSeconds(putTimeoutSeconds));
+                // Stall timeout, not a wall-clock cap: fail closed if the put stops moving bytes,
+                // but never cancel a large file that is still uploading (a fixed 120 s cap failed
+                // multi-GB videos with "Backup Sync timed out after 120s").
+                using var stall = new StallWatch(ct, PutStallTimeout);
+                using var progressScope = TransferProgress.Begin(stall);
                 try
                 {
-                    await session.PutFileAsync(parentId, job.FileName, job.AbsolutePath, putCts.Token)
+                    await session.PutFileAsync(parentId, job.FileName, job.AbsolutePath, stall.Token)
                         .ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && stall.Stalled)
                 {
                     Interlocked.Increment(ref failedPuts);
                     throw new TimeoutException(
-                        $"Backup Sync timed out after {putTimeoutSeconds}s on: {job.RelativePath}");
+                        $"Backup Sync timed out: no progress for {stall.Stall.TotalSeconds:0}s on: {job.RelativePath}");
                 }
                 catch
                 {

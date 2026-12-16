@@ -117,7 +117,7 @@ public sealed class DirectoryObjectStore : IObjectStore
         var parent = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(parent))
             Directory.CreateDirectory(parent);
-        await using var src = new FileStream(sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, useAsync: true);
+        await using Stream src = TransferProgress.Track(new FileStream(sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, useAsync: true));
         await using var dst = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, useAsync: true);
         await src.CopyToAsync(dst, 128 * 1024, ct).ConfigureAwait(false);
     }

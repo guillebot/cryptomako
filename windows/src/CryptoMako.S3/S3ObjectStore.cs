@@ -171,8 +171,9 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
             extra["If-Match"] = "\"" + ConditionalPut.NormalizeETag(condition.IfMatchETag) + "\"";
 
         var info = new FileInfo(sourceFilePath);
-        await using var stream = File.OpenRead(sourceFilePath);
+        await using Stream stream = TransferProgress.Track(File.OpenRead(sourceFilePath));
         using var req = BuildSignedRequest(HttpMethod.Put, key, query: null, payloadHash: "UNSIGNED-PAYLOAD", extraHeaders: extra);
+        ProxyHttp.MarkStreamingUpload(req);
         req.Content = new StreamContent(stream);
         req.Content.Headers.ContentLength = info.Length;
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
@@ -271,8 +272,9 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
     {
         // UNSIGNED-PAYLOAD streaming put (no full-file SHA256).
         var info = new FileInfo(sourceFilePath);
-        await using var stream = File.OpenRead(sourceFilePath);
+        await using Stream stream = TransferProgress.Track(File.OpenRead(sourceFilePath));
         using var req = BuildSignedRequest(HttpMethod.Put, key, query: null, payloadHash: "UNSIGNED-PAYLOAD");
+        ProxyHttp.MarkStreamingUpload(req);
         req.Content = new StreamContent(stream);
         req.Content.Headers.ContentLength = info.Length;
         using var resp = await _http.SendAsync(req, ct);

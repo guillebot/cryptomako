@@ -91,14 +91,14 @@ public sealed partial class VaultSession
         try
         {
             long cipherLength;
-            await using (var fs = new FileStream(
+            await using (Stream fs = TransferProgress.Track(new FileStream(
                 cleartextFilePath,
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete,
                 bufferSize: 64 * 1024,
-                options: FileOptions.Asynchronous | FileOptions.SequentialScan))
-            await using (var tmp = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.Asynchronous))
+                options: FileOptions.Asynchronous | FileOptions.SequentialScan)))
+            await using (Stream tmp = TransferProgress.Track(new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.Asynchronous)))
             {
                 using var worker = MakeWorkerCryptor();
                 cipherLength = await worker.EncryptContentToStreamAsync(fs, tmp, ct).ConfigureAwait(false);
