@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,10 +28,14 @@ type Server struct {
 	// NoConditional makes PUT ignore If-Match / If-None-Match (providers
 	// without conditional writes).
 	NoConditional bool
-	PageSize      int // ListObjectsV2 page size (default 1000)
-	fail          func(r *http.Request) (int, string)
-	requests      map[string]int
-	lastAuth      string
+	// RejectConditional answers 501 NotImplemented to a conditional PUT.
+	RejectConditional bool
+	// NoCopy answers 501 to x-amz-copy-source (forces the get+put fallback).
+	NoCopy   bool
+	PageSize int // ListObjectsV2 page size (default 1000)
+	fail     func(r *http.Request) (int, string)
+	requests map[string]int
+	lastAuth string
 }
 
 // SetFail installs a hook that may answer a request instead of the fake
@@ -157,6 +162,35 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		if want := r.Header.Get("X-Amz-Content-Sha256"); want == "" {
 			writeErr(w, http.StatusBadRequest, "InvalidRequest", "missing x-amz-content-sha256")
+			return
+		}
+		if src := r.Header.Get("X-Amz-Copy-Source"); src != "" {
+			if s.NoCopy {
+				writeErr(w, http.StatusNotImplemented, "NotImplemented", "copy")
+				return
+			}
+			if !strings.Contains(auth, "x-amz-copy-source") {
+				writeErr(w, http.StatusForbidden, "AccessDenied", "x-amz-copy-source not signed")
+				return
+			}
+			raw, err := url.PathUnescape(strings.TrimPrefix(src, "/"+s.Bucket+"/"))
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "InvalidArgument", "copy source")
+				return
+			}
+			cur, ok := s.objects[raw]
+			if !ok {
+				writeErr(w, http.StatusNotFound, "NoSuchKey", "The specified key does not exist.")
+				return
+			}
+			s.objects[key] = append([]byte(nil), cur...)
+			s.mtimes[key] = time.Now().UTC()
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "<CopyObjectResult><ETag>"+etag(cur)+"</ETag></CopyObjectResult>")
+			return
+		}
+		if s.RejectConditional && (r.Header.Get("If-Match") != "" || r.Header.Get("If-None-Match") != "") {
+			writeErr(w, http.StatusNotImplemented, "NotImplemented", "A header you provided implies functionality that is not implemented")
 			return
 		}
 		if !s.NoConditional {

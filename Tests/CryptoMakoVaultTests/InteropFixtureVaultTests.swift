@@ -1,5 +1,5 @@
 import CryptoMakoS3
-import CryptoMakoVault
+@testable import CryptoMakoVault
 import Foundation
 import XCTest
 
@@ -49,6 +49,29 @@ final class InteropFixtureVaultTests: XCTestCase {
     /// Copied from cryptomako-ios fixtures/interop/ios (made by the iOS code path).
     func testIOSVaultOpensOnMac() async throws {
         try await checkGoldenTree("ios-vault")
+    }
+
+    /// iOS writes dirid.c9r like Cryptomator since cryptomako-ios PR #8: subfolders
+    /// 132 bytes (header + one chunk with the ID), the root header-only (68 bytes,
+    /// an encrypted empty file). Cross-check of the reader next to the stock vault.
+    func testIOSDirIdBackupsDecrypt() async throws {
+        let session = try await unlock("ios-vault")
+        let vault = interopFixture("ios-vault").appendingPathComponent("vault")
+        var ids = [""]
+        var i = 0
+        while i < ids.count {
+            for child in try await session.list(dirId: ids[i]) where child.kind == .directory {
+                ids.append(try XCTUnwrap(child.dirId))
+            }
+            i += 1
+        }
+        XCTAssertEqual(ids.count, 3)
+        for id in ids {
+            let prefix = try session.withCryptor { try DirLayout.ciphertextDirectoryPrefix(prefix: "", cryptor: session.cryptor, dirId: id) }
+            let data = try Data(contentsOf: vault.appendingPathComponent(prefix + "dirid.c9r"))
+            XCTAssertEqual(data.count, id.isEmpty ? 68 : 132, "id \(id)")
+            XCTAssertEqual(session.readDirIdBackup(data), id)
+        }
     }
 
     /// Windows before 1.2.7 wrote encrypted names without base64 "=" padding.

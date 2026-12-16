@@ -29,7 +29,7 @@ enum FinderPermissionScanner {
             return "could not find the Finder location: \(error.localizedDescription)"
         }
         let started = Date()
-        scanLog.notice("finder permissions: scanning \(root.path, privacy: .public)")
+        scanLog.notice("finder permissions: scanning \(root.path, privacy: .private(mask: .hash))")
         let found = await walk(root)
         var dirIds: [String: String] = [root.path: NSFileProviderItemIdentifier.rootContainer.rawValue]
         var entries: [AppMaterializedList.Entry] = []

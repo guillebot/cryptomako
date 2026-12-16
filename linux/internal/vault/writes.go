@@ -94,38 +94,74 @@ func (s *Session) createDirectory(parentDirID, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Match macOS CryptoMako: plaintext dir ID in dirid.c9r (recoverability aid).
-	if err := s.put(childPrefix+"dirid.c9r", idData); err != nil {
+	// dirid.c9r is the folder ID encrypted like file content, as Cryptomator
+	// writes it (recovery aid; listings ignore it). dir.c9r stays plaintext.
+	backup, err := s.cryptor.EncryptContent(idData)
+	if err != nil {
+		return "", err
+	}
+	if err := s.put(childPrefix+"dirid.c9r", backup); err != nil {
 		return "", err
 	}
 	return childDirID, nil
 }
 
 func (s *Session) putFileInDir(parentDirID, name string, clear []byte) error {
+	_, err := s.putFileInDirIf(parentDirID, name, clear, PutCondition{})
+	return err
+}
+
+func (s *Session) putFileInDirIf(parentDirID, name string, clear []byte, cond PutCondition) (string, error) {
 	ct, err := s.cryptor.EncryptContent(clear)
 	if err != nil {
-		return err
+		return "", err
 	}
 	// Overwrite the object that is actually stored (it may use an unpadded name
-	// written by an older Windows build) instead of creating a padded twin.
-	// Uses the cached listing only, so bulk uploads never re-list a folder per file.
+	// written by an older build) instead of creating a padded twin.
+	// Uses the cached listing when there is one, so bulk uploads never re-list a
+	// folder per file; otherwise one HEAD checks the other spelling.
 	if nodes, ok := s.cachedDir(parentDirID); ok {
 		for _, n := range nodes {
 			if n.clearName == name && n.kind == nodeFile {
-				return s.put(n.ciphertextKey, ct)
+				return s.putIf(n.ciphertextKey, ct, cond)
 			}
 		}
 	}
 	loc, err := s.locate(parentDirID, name)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if loc.shortened {
-		if err := s.put(loc.folder+"name.c9s", []byte(loc.encName)); err != nil {
-			return err
+	if other := otherSpelling(loc); other != "" {
+		if _, ok := s.statKey(other); ok {
+			return s.putIf(other, ct, cond)
 		}
 	}
-	return s.put(loc.fileKey(), ct)
+	key := loc.fileKey()
+	if loc.shortened {
+		// Content first (it carries the condition), then the name.
+		etag, err := s.putIf(key, ct, cond)
+		if err != nil {
+			return "", err
+		}
+		return etag, s.put(loc.folder+"name.c9s", []byte(loc.encName))
+	}
+	return s.putIf(key, ct, cond)
+}
+
+// otherSpelling is the stored-key spelling an older build may have used for loc
+// (unpadded .c9s folder, or the unpadded/padded twin of a .c9r name).
+func otherSpelling(loc cipherLoc) string {
+	if loc.shortened {
+		folder := strings.TrimSuffix(loc.folder, "/")
+		i := strings.LastIndexByte(folder, '/')
+		hash := strings.TrimSuffix(folder[i+1:], ".c9s")
+		bare := strings.TrimRight(hash, "=")
+		if bare == hash {
+			return ""
+		}
+		return folder[:i+1] + bare + ".c9s/contents.c9r"
+	}
+	return twinKey(loc.fileKey())
 }
 
 // Size tiers match macOS / Windows BackupSyncEngine (cleartext bytes).
@@ -527,20 +563,32 @@ func (s *Session) DeleteFile(cleartextPath string) error {
 }
 
 func (s *Session) deleteFileNode(n node) error {
-	if strings.HasSuffix(n.cipherName, ".c9s") {
-		folder := strings.TrimSuffix(n.ciphertextKey, "contents.c9r")
-		if err := s.del(n.ciphertextKey); err != nil {
-			return err
-		}
-		_ = s.del(folder + "name.c9s") // best-effort companion
-		return nil
+	if err := s.deleteEntryObjects(n); err != nil {
+		return err
 	}
+	// Other spellings of the same name would reappear after the delete.
+	for _, sh := range n.shadows {
+		if sh.kind != nodeDir {
+			_ = s.deleteEntryObjects(sh)
+		}
+	}
+	if len(n.shadows) == 0 {
+		if twin := twinKey(n.ciphertextKey); twin != "" {
+			_ = s.del(twin)
+		}
+	}
+	return nil
+}
+
+// deleteEntryObjects deletes an entry's own objects (file, symlink or dir.c9r
+// plus a .c9s folder's name.c9s), never a folder's contents.
+func (s *Session) deleteEntryObjects(n node) error {
 	if err := s.del(n.ciphertextKey); err != nil {
 		return err
 	}
-	// A padded/unpadded twin of the same file would reappear after the delete.
-	if twin := twinKey(n.ciphertextKey); twin != "" {
-		_ = s.del(twin)
+	if strings.HasSuffix(n.cipherName, ".c9s") {
+		folder := n.ciphertextKey[:strings.LastIndexByte(n.ciphertextKey, '/')+1]
+		_ = s.del(folder + "name.c9s") // best-effort companion
 	}
 	return nil
 }
@@ -622,6 +670,20 @@ func (s *Session) deleteDirectory(n node, recursive bool) error {
 		return err
 	}
 	_ = s.del(childPrefix + "dirid.c9r")
+	// Other spellings of the same folder name: the same folder ID loses only its
+	// marker; a different folder hidden under the name goes too when recursive.
+	for _, sh := range n.shadows {
+		switch {
+		case sh.kind != nodeDir:
+		case sh.dirID == n.dirID:
+			_ = s.deleteEntryObjects(sh)
+		case recursive:
+			sh.shadows = nil
+			if err := s.deleteDirectory(sh, true); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -740,10 +802,6 @@ func (s *Session) rename(oldPath, newPath string, noReplace bool) error {
 	}
 	switch src.kind {
 	case nodeFile:
-		ct, err := s.store.Get(src.ciphertextKey)
-		if err != nil {
-			return err
-		}
 		target := loc.fileKey()
 		if exists {
 			target = dst.ciphertextKey // the stored key (padded or not)
@@ -752,13 +810,21 @@ func (s *Session) rename(oldPath, newPath string, noReplace bool) error {
 				return err
 			}
 		}
-		// Overwrites an existing target file in one PUT (atomic on S3).
-		if err := s.put(target, ct); err != nil {
-			return err
-		}
 		if target == src.ciphertextKey {
 			return nil
 		}
+		// Server-side copy when the store can (one PUT, atomic on S3), else get+put.
+		if err := s.copyKey(src.ciphertextKey, target); err != nil {
+			return err
+		}
+		if exists {
+			for _, sh := range dst.shadows {
+				if sh.kind != nodeDir {
+					_ = s.deleteEntryObjects(sh)
+				}
+			}
+		}
+		src.shadows = filterShadows(src.shadows, func(sh node) bool { return sh.ciphertextKey != target })
 		return s.deleteFileNode(src)
 	case nodeDir:
 		if exists {
@@ -781,14 +847,28 @@ func (s *Session) rename(oldPath, newPath string, noReplace bool) error {
 		if loc.folder+"dir.c9r" == src.ciphertextKey {
 			return nil
 		}
-		if err := s.del(src.ciphertextKey); err != nil {
+		if err := s.deleteEntryObjects(src); err != nil {
 			return err
 		}
-		if strings.HasSuffix(src.cipherName, ".c9s") {
-			_ = s.del(strings.TrimSuffix(src.ciphertextKey, "dir.c9r") + "name.c9s")
+		// The same folder under its other spelling moves along; a different
+		// folder hidden under the same name stays where it was.
+		for _, sh := range src.shadows {
+			if sh.kind == nodeDir && sh.dirID == src.dirID && sh.ciphertextKey != loc.folder+"dir.c9r" {
+				_ = s.deleteEntryObjects(sh)
+			}
 		}
 		return nil
 	default:
 		return fmt.Errorf("%w: cannot rename %s", ErrInvalid, oldPath)
 	}
+}
+
+func filterShadows(in []node, keep func(node) bool) []node {
+	var out []node
+	for _, n := range in {
+		if keep(n) {
+			out = append(out, n)
+		}
+	}
+	return out
 }

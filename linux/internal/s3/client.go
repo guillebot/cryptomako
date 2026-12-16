@@ -122,7 +122,7 @@ var ErrStalled = errors.New("s3: server stopped responding")
 
 // GetObject downloads an object body.
 func (c *Client) GetObject(ctx context.Context, key string) ([]byte, error) {
-	resp, body, err := c.do(ctx, http.MethodGet, key, nil, nil)
+	resp, body, err := c.do(ctx, http.MethodGet, key, nil, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("s3 get %s: %w", key, err)
 	}
@@ -140,7 +140,7 @@ func (c *Client) HeadObject(ctx context.Context, key string) (bool, error) {
 
 // HeadObjectInfo returns size, ETag and Last-Modified. 404 → found=false, nil error.
 func (c *Client) HeadObjectInfo(ctx context.Context, key string) (ObjectMeta, bool, error) {
-	resp, body, err := c.do(ctx, http.MethodHead, key, nil, nil)
+	resp, body, err := c.do(ctx, http.MethodHead, key, nil, nil, nil)
 	if err != nil {
 		return ObjectMeta{}, false, fmt.Errorf("s3 head %s: %w", key, err)
 	}
@@ -165,16 +165,103 @@ func (c *Client) PutObject(ctx context.Context, key string, data []byte) error {
 	if data == nil {
 		data = []byte{}
 	}
-	resp, body, err := c.do(ctx, http.MethodPut, key, nil, data)
+	resp, body, err := c.do(ctx, http.MethodPut, key, nil, data, nil)
 	if err != nil {
 		return fmt.Errorf("s3 put %s: %w", key, err)
 	}
 	return checkStatus(resp, key, body)
 }
 
+// ErrPreconditionFailed: a conditional write found another version (HTTP 412, or
+// 409 ConditionalRequestConflict from AWS when two conditional writes race).
+var ErrPreconditionFailed = errors.New("s3: precondition failed (object changed on the server)")
+
+// ErrConditionalUnsupported: the provider rejected If-Match / If-None-Match on PUT.
+var ErrConditionalUnsupported = errors.New("s3: conditional writes not supported by this provider")
+
+// PutCondition makes a PUT conditional: IfMatch = only over that ETag,
+// IfNoneMatch = only when the key does not exist yet.
+type PutCondition struct {
+	IfMatch     string
+	IfNoneMatch bool
+}
+
+// PutObjectIf uploads data under a condition and returns the new ETag (unquoted,
+// may be empty when the server sends none).
+func (c *Client) PutObjectIf(ctx context.Context, key string, data []byte, cond PutCondition) (string, error) {
+	if data == nil {
+		data = []byte{}
+	}
+	hdr := map[string]string{}
+	if cond.IfNoneMatch {
+		hdr["If-None-Match"] = "*"
+	} else if cond.IfMatch != "" {
+		hdr["If-Match"] = "\"" + strings.Trim(cond.IfMatch, "\"") + "\""
+	}
+	resp, body, err := c.do(ctx, http.MethodPut, key, nil, data, hdr)
+	if err != nil {
+		return "", fmt.Errorf("s3 put %s: %w", key, err)
+	}
+	if len(hdr) > 0 {
+		code, msg := ParseErrorBody(body)
+		switch {
+		case resp.StatusCode == http.StatusPreconditionFailed,
+			resp.StatusCode == http.StatusConflict && code == "ConditionalRequestConflict":
+			return "", fmt.Errorf("s3 put %s: %w", key, ErrPreconditionFailed)
+		case resp.StatusCode == http.StatusNotImplemented,
+			resp.StatusCode == http.StatusBadRequest && (strings.Contains(msg, "If-Match") || strings.Contains(msg, "If-None-Match") || code == "NotImplemented"):
+			return "", fmt.Errorf("s3 put %s: %w", key, ErrConditionalUnsupported)
+		}
+	}
+	if err := checkStatus(resp, key, body); err != nil {
+		return "", err
+	}
+	return strings.Trim(resp.Header.Get("ETag"), "\""), nil
+}
+
+// CopyObject copies src to dst on the server (x-amz-copy-source), no download.
+func (c *Client) CopyObject(ctx context.Context, src, dst string) error {
+	source := "/" + c.settings.Bucket + "/" + EncodeCopySource(strings.TrimPrefix(src, "/"))
+	resp, body, err := c.do(ctx, http.MethodPut, dst, nil, []byte{}, map[string]string{"x-amz-copy-source": source})
+	if err != nil {
+		return fmt.Errorf("s3 copy %s: %w", dst, err)
+	}
+	if err := checkStatus(resp, dst, body); err != nil {
+		return err
+	}
+	// S3 can answer 200 and still fail the copy in the body.
+	if bytes.Contains(body, []byte("<Error>")) {
+		return newHTTPError(http.StatusInternalServerError, http.MethodPut, dst, body)
+	}
+	return nil
+}
+
+// EncodeCopySource percent-encodes a key for x-amz-copy-source, keeping "/".
+func EncodeCopySource(key string) string {
+	parts := strings.Split(key, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+		parts[i] = strings.ReplaceAll(parts[i], "=", "%3D")
+		parts[i] = strings.ReplaceAll(parts[i], "+", "%2B")
+	}
+	return strings.Join(parts, "/")
+}
+
+// GetObjectETag downloads an object body with its ETag (unquoted).
+func (c *Client) GetObjectETag(ctx context.Context, key string) ([]byte, string, error) {
+	resp, body, err := c.do(ctx, http.MethodGet, key, nil, nil, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("s3 get %s: %w", key, err)
+	}
+	if err := checkStatus(resp, key, body); err != nil {
+		return nil, "", err
+	}
+	return body, strings.Trim(resp.Header.Get("ETag"), "\""), nil
+}
+
 // DeleteObject removes an object. Fail-closed: only 2xx is success.
 func (c *Client) DeleteObject(ctx context.Context, key string) error {
-	resp, body, err := c.do(ctx, http.MethodDelete, key, nil, nil)
+	resp, body, err := c.do(ctx, http.MethodDelete, key, nil, nil, nil)
 	if err != nil {
 		return fmt.Errorf("s3 delete %s: %w", key, err)
 	}
@@ -195,7 +282,7 @@ func (c *Client) ListObjectsV2(ctx context.Context, prefix, delimiter, continuat
 	if continuationToken != "" {
 		q.Set("continuation-token", continuationToken)
 	}
-	resp, body, err := c.do(ctx, http.MethodGet, "", q, nil)
+	resp, body, err := c.do(ctx, http.MethodGet, "", q, nil, nil)
 	if err != nil {
 		return ListResult{}, fmt.Errorf("s3 list: %w", err)
 	}
@@ -231,7 +318,8 @@ func (c *Client) creds() Credentials {
 
 // do sends one request with stall timeout and retries. body nil = no payload.
 // The returned response body has already been read into the byte slice.
-func (c *Client) do(ctx context.Context, method, key string, query url.Values, body []byte) (*http.Response, []byte, error) {
+// hdr adds request headers; x-amz-* ones are signed.
+func (c *Client) do(ctx context.Context, method, key string, query url.Values, body []byte, hdr map[string]string) (*http.Response, []byte, error) {
 	p := c.policy
 	if p.Attempts <= 0 {
 		p = DefaultRetryPolicy
@@ -251,7 +339,7 @@ func (c *Client) do(ctx context.Context, method, key string, query url.Values, b
 			case <-time.After(delay):
 			}
 		}
-		resp, data, err := c.attempt(ctx, method, key, query, body, hash, p.Stall)
+		resp, data, err := c.attempt(ctx, method, key, query, body, hash, p.Stall, hdr)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, nil, ctx.Err()
@@ -259,7 +347,8 @@ func (c *Client) do(ctx context.Context, method, key string, query url.Values, b
 			lastErr = err
 			continue
 		}
-		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+		// 501 Not Implemented is an answer (e.g. conditional writes unsupported), not an outage.
+		if (resp.StatusCode >= 500 && resp.StatusCode != http.StatusNotImplemented) || resp.StatusCode == http.StatusTooManyRequests {
 			lastErr = checkStatus(resp, key, data)
 			if attempt == p.Attempts-1 {
 				return resp, data, nil
@@ -271,7 +360,7 @@ func (c *Client) do(ctx context.Context, method, key string, query url.Values, b
 	return nil, nil, fmt.Errorf("%w (gave up after %d tries)", lastErr, p.Attempts)
 }
 
-func (c *Client) attempt(ctx context.Context, method, key string, query url.Values, body []byte, hash string, stall time.Duration) (*http.Response, []byte, error) {
+func (c *Client) attempt(ctx context.Context, method, key string, query url.Values, body []byte, hash string, stall time.Duration, hdr map[string]string) (*http.Response, []byte, error) {
 	actx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	guard := newStallGuard(stall, cancel)
@@ -291,6 +380,9 @@ func (c *Client) attempt(ctx context.Context, method, key string, query url.Valu
 		req.GetBody = func() (io.ReadCloser, error) {
 			return io.NopCloser(&progressReader{r: bytes.NewReader(body), g: guard}), nil
 		}
+	}
+	for k, v := range hdr {
+		req.Header.Set(k, v)
 	}
 	if err := SignRequest(req, c.creds(), hash, time.Time{}); err != nil {
 		return nil, nil, err

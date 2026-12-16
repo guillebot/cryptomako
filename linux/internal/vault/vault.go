@@ -27,6 +27,8 @@ type Entry struct {
 	Size int64
 	// ModTime is the object's last-modified time (zero if unknown).
 	ModTime time.Time
+	// ETag of the ciphertext object ("" if unknown), for conditional uploads.
+	ETag string
 }
 
 type nodeKind int
@@ -46,6 +48,10 @@ type node struct {
 	ciphertextKey string
 	size          int64 // ciphertext bytes, -1 unknown
 	modTime       time.Time
+	etag          string
+	// shadows: other entries in the folder that decrypt to the same name and
+	// kind (padded and unpadded spellings), hidden from listings.
+	shadows []node
 }
 
 // Session is an unlocked vault handle (cleartext UX; ciphertext stays on store).
@@ -270,6 +276,7 @@ func (s *Session) listDir(dirID string) ([]node, error) {
 			if n, ok := s.nodeForFile(name, dirID, obj.Key); ok {
 				n.size = obj.Size
 				n.modTime = obj.ModTime
+				n.etag = obj.ETag
 				nodes = append(nodes, n)
 			}
 		}
@@ -380,6 +387,7 @@ func (s *Session) nodeForShortened(cipherName, parentDirID, folderPrefix string)
 			ciphertextKey: contentsKey,
 			size:          info.Size,
 			modTime:       info.ModTime,
+			etag:          info.ETag,
 		}, true
 	}
 	if s.store.Exists(folderPrefix + "symlink.c9r") {
