@@ -1211,7 +1211,7 @@ final class BackupSyncEngine: ObservableObject {
                     return false
                 }
                 return true
-            case .notFound:
+            case .notFound, .preconditionFailed:
                 return false
             }
         }

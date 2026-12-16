@@ -39,15 +39,25 @@ public enum CipherNamePadding {
         var out: [VaultNode] = []
         out.reserveCapacity(nodes.count)
         for node in nodes {
-            guard let i = index[node.cleartextName] else {
-                index[node.cleartextName] = out.count
+            let groupKey = node.kind.rawValue + "/" + node.cleartextName
+            guard let i = index[groupKey] else {
+                index[groupKey] = out.count
                 out.append(node)
                 continue
             }
             let kept = out[i]
             let keepNew = (node.modified ?? .distantPast) > (kept.modified ?? .distantPast)
             log.notice("Duplicate encrypted names for one file (padded and unpadded): showing \(keepNew ? node.ciphertextKey : kept.ciphertextKey, privacy: .public), hiding \(keepNew ? kept.ciphertextKey : node.ciphertextKey, privacy: .public)")
-            if keepNew { out[i] = node }
+            if keepNew {
+                var winner = node
+                var loser = kept
+                winner.shadows = loser.shadows
+                loser.shadows = []
+                winner.shadows.append(loser)
+                out[i] = winner
+            } else {
+                out[i].shadows.append(node)
+            }
         }
         return out
     }

@@ -13,12 +13,21 @@ enum DirLayout {
         return prefix + "d/" + head + "/" + tail + "/"
     }
 
+    /// "<base64url(SHA-1(name))>.c9s", padded with "=" like stock Cryptomator
+    /// (cryptofs LongFileNameProvider). CryptoMako before 1.2.8 wrote it unpadded;
+    /// readers accept both (see shortenedNameVariants).
     static func shortenedName(ciphertextFileName: String) -> String {
         let digest = Insecure.SHA1.hash(data: Data(ciphertextFileName.utf8))
         let b64 = Data(digest).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
         return b64 + ".c9s"
+    }
+
+    /// Padded (current) first, then the unpadded spelling older builds wrote.
+    static func shortenedNameVariants(ciphertextFileName: String) -> [String] {
+        let padded = shortenedName(ciphertextFileName: ciphertextFileName)
+        let unpadded = padded.replacingOccurrences(of: "=", with: "")
+        return padded == unpadded ? [padded] : [padded, unpadded]
     }
 }

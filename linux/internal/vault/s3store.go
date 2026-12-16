@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 
 	"github.com/guillebot/cryptomako/linux/internal/s3"
 )
@@ -14,6 +15,8 @@ type s3Store struct {
 	client *s3.Client
 	prefix string // e.g. "vault/" — slash-normalized or empty
 	ctx    context.Context
+	// noConditional: the provider rejected If-Match / If-None-Match once.
+	noConditional atomic.Bool
 }
 
 func newS3StoreFrom(client *s3.Client, prefix string) *s3Store {
@@ -120,7 +123,7 @@ func (s *s3Store) ListImmediateInfo(prefix string) ([]ObjectInfo, []string, erro
 			if rest == "" || strings.Contains(rest, "/") {
 				continue
 			}
-			objects = append(objects, ObjectInfo{Key: rel, Size: o.Size, ModTime: o.LastModified})
+			objects = append(objects, ObjectInfo{Key: rel, Size: o.Size, ModTime: o.LastModified, ETag: strings.Trim(o.ETag, "\"")})
 		}
 		for _, p := range page.CommonPrefixes {
 			rel := s.strip(p)
@@ -149,7 +152,7 @@ func (s *s3Store) Stat(key string) (ObjectInfo, error) {
 	if !ok {
 		return ObjectInfo{}, errNotFound
 	}
-	return ObjectInfo{Key: key, Size: meta.Size, ModTime: meta.LastModified}, nil
+	return ObjectInfo{Key: key, Size: meta.Size, ModTime: meta.LastModified, ETag: meta.ETag}, nil
 }
 
 func isNotFound(err error) bool {

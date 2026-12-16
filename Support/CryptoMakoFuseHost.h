@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)createDirectoryAtPath:(NSString *)path attributes:(NSDictionary *)attributes error:(NSError **)error;
 - (BOOL)removeDirectoryAtPath:(NSString *)path error:(NSError **)error;
 - (BOOL)removeItemAtPath:(NSString *)path error:(NSError **)error;
+- (BOOL)moveItemAtPath:(NSString *)source toPath:(NSString *)destination error:(NSError **)error;
 - (BOOL)createFileAtPath:(NSString *)path attributes:(NSDictionary *)attributes flags:(int)flags userData:(id _Nullable * _Nonnull)userData error:(NSError **)error;
 - (BOOL)openFileAtPath:(NSString *)path mode:(int)mode userData:(id _Nullable * _Nonnull)userData error:(NSError **)error;
 - (void)releaseFileAtPath:(NSString *)path userData:(nullable id)userData;

@@ -13,8 +13,8 @@ packages:
 
 settings:
   base:
-    MARKETING_VERSION: "1.2.7"
-    CURRENT_PROJECT_VERSION: "132"
+    MARKETING_VERSION: "1.2.10"
+    CURRENT_PROJECT_VERSION: "135"
     SWIFT_VERSION: "5.10"
     CODE_SIGN_STYLE: Automatic
     # Xcode 16 debug builds split a target into a stub plus a .debug.dylib for
