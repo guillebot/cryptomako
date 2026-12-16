@@ -47,6 +47,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             : new AppPreferences();
         Vaults = LoadVaultsSafe();
         _selectedId = Vaults.Default?.Id;
+        if (VaultsLoadError is not null) AppendLog(VaultsLoadError);
         RebuildControllers();
         BackupSources = File.Exists(AppPaths.BackupSourcesPath)
             ? BackupSourcesStore.LoadFromFile(AppPaths.BackupSourcesPath)
@@ -64,6 +65,9 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
 
     /// <summary>All configured vaults (vaults.json). Vault #1 is the migrated settings.json.</summary>
     public VaultProfilesStore Vaults { get; private set; }
+
+    /// <summary>Message when vaults.json could not be read (the file is left unchanged and saving is refused).</summary>
+    public static string? VaultsLoadError { get; private set; }
 
     public IReadOnlyList<VaultProfile> VaultProfiles => Vaults.Profiles;
 
@@ -93,8 +97,18 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
 
     private static VaultProfilesStore LoadVaultsSafe()
     {
-        try { return VaultProfilesStore.LoadOrMigrate(AppPaths.VaultsPath, AppPaths.SettingsPath); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return new VaultProfilesStore(); }
+        try
+        {
+            var store = VaultProfilesStore.LoadOrReport(AppPaths.VaultsPath, AppPaths.SettingsPath);
+            if (store.LoadError is not null) VaultsLoadError = store.LoadError;
+            return store;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Unreadable for now (locked/permissions): do not let a later save replace it.
+            VaultsLoadError = $"Cannot read the vault list {AppPaths.VaultsPath}: {ex.Message}. The file was left unchanged.";
+            return new VaultProfilesStore { LoadError = VaultsLoadError };
+        }
     }
 
     private VaultController MakeController(VaultProfile? profile, VaultSettings settings)

@@ -422,7 +422,7 @@ public sealed class BackupSyncEngine
                 {
                     case NodeKind.File:
                     case NodeKind.Symlink:
-                        if (!localFiles.Contains(childRel))
+                        if (!localFiles.Contains(childRel) && !VaultSession.IsConflictCopyName(child.CleartextName))
                         {
                             // Remote ObjectStore ciphertext delete only — never local source.
                             await session.DeleteFileAsync(child, ct).ConfigureAwait(false);
