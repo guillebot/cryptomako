@@ -110,6 +110,10 @@
               </StackPanel>
               <StackPanel Orientation="Horizontal" Spacing="8">
                 <TextBlock Text="" Width="102" />
+                <TextBlock x:Name="ExplorerNameHintText" FontSize="12" Opacity="0.7" VerticalAlignment="Center" TextWrapping="Wrap" />
+              </StackPanel>
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Text="" Width="102" />
                 <TextBlock x:Name="VaultStateText" VerticalAlignment="Center" Opacity="0.8" MinWidth="220" />
                 <Button Content="Back Up Vault Key…" Click="OnBackUpVaultKey"
                         ToolTipService.ToolTip="Save a copy of masterkey.cryptomator and vault.cryptomator (still protected by the vault password)" />
