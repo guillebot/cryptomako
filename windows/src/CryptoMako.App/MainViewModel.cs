@@ -13,7 +13,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public enum Tab { Vault, Backup, Settings }
 
     private readonly ISecretStore _secrets;
-    private string _log = "";
+    private readonly LogBuffer _log = new();
     private Tab _selectedTab = Tab.Vault;
     private string _password = "";
     private string _backupSource = "";
@@ -609,11 +609,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         private set { if (Selected.Status != value) { Selected.Status = value; } }
     }
 
-    public string Log
-    {
-        get => _log;
-        private set { if (_log != value) { _log = value; OnPropertyChanged(); } }
-    }
+    public string Log => _log.Text;
+
+    /// <summary>Changes whenever a log line is appended (UI skips work when unchanged).</summary>
+    public long LogVersion => _log.Version;
 
     public string Password
     {
@@ -934,8 +933,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             // One live limiter for the whole run (all sources); SaveSettings hot-reloads it.
             var bandwidthLimiter = UploadBandwidthLimiter.Live(Preferences);
             Volatile.Write(ref _liveBandwidthLimiter, bandwidthLimiter);
-            var progress = new Progress<string>(p => AppendLog(p));
-            var syncProgress = new Progress<BackupSyncProgressUpdate>(ApplyBackupProgress);
+            // Not Progress<T>: that posts every report to the UI thread's SynchronizationContext.
+            // These callbacks run on the engine's worker threads; the window polls for changes
+            // a few times a second (see MainWindow backup UI timer).
+            var progress = new InlineProgress<string>(AppendLog);
+            var syncProgress = new InlineProgress<BackupSyncProgressUpdate>(ApplyBackupProgress);
             var mode = AppPreferences.NormalizeBackupTransferMode(Preferences.BackupTransferMode);
             var modeVerb = mode == AppPreferences.BackupTransferModeSync ? "Sync" : "Backup";
             AppendLog($"{modeVerb.ToLowerInvariant()} mode ({mode}) starting for {plan.Count} source(s)");
@@ -955,7 +957,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 BackupCurrentSourceName = src.VaultFolderName + " → " + dest.Name;
                 BackupCurrentPath = src.Path;
                 BackupProgressLabel = "Counting local files...";
-                var result = await engine.SyncAsync(
+                // Run the engine from the thread pool so none of its synchronous parts
+                // (planning, state file IO, hashing) run on the UI thread.
+                var result = await Task.Run(() => engine.SyncAsync(
                     destSession,
                     src.Path,
                     src.VaultFolderName,
@@ -965,7 +969,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                     syncProgress: syncProgress,
                     isSMB: src.IsSMB,
                     ct: linked.Token,
-                    bandwidthLimiter: bandwidthLimiter);
+                    bandwidthLimiter: bandwidthLimiter)).ConfigureAwait(true);
                 uploaded += result.FilesUploaded;
                 skipped += result.FilesSkipped;
                 scanned += result.FilesScanned;
@@ -1389,13 +1393,40 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         return string.Format(CultureInfo.InvariantCulture, "ETA {0:0.0}h", remain / 3600);
     }
 
+    /// <summary>
+    /// "List root" / "List recursive" (macOS VaultController.refreshListing): lists the selected
+    /// unlocked vault with its open session, no passphrase prompt. Returns the listing text.
+    /// </summary>
+    public async Task<(string Text, string Summary)> ListSelectedVaultAsync(bool recursive, CancellationToken ct = default)
+    {
+        var c = Selected;
+        var session = c.Session ?? throw new InvalidOperationException("Unlock this vault first.");
+        List<string> entries;
+        var truncated = false;
+        if (recursive)
+        {
+            var all = await Task.Run(() => session.ListAsync("/", recursive: true, ct), ct).ConfigureAwait(true);
+            truncated = all.Count > VaultListingFormatter.MaxRecursiveEntries;
+            entries = all.Take(VaultListingFormatter.MaxRecursiveEntries).ToList();
+        }
+        else
+        {
+            entries = (await Task.Run(() => session.ListAsync("/", recursive: false, ct), ct).ConfigureAwait(true)).ToList();
+        }
+        var text = VaultListingFormatter.Format(session.Metadata, entries, recursive, truncated);
+        var summary = VaultListingFormatter.Summary(recursive, entries.Count);
+        AppendLog($"[{c.Name}] {summary}");
+        return (text, summary);
+    }
+
     /// <summary>Host/UI log sink (Explorer connect, soft CfAPI notes).</summary>
     public void LogLine(string line) => AppendLog(line);
 
     private void AppendLog(string line)
     {
         var stamp = DateTime.Now.ToString("HH:mm:ss");
-        Log = string.IsNullOrEmpty(Log) ? $"[{stamp}] {line}" : Log + "\n" + $"[{stamp}] {line}";
+        _log.Append($"[{stamp}] {line}");
+        OnPropertyChanged(nameof(Log));
     }
 
     private void OnPropertyChanged([CallerMemberName] string? name = null) =>
@@ -1423,3 +1454,11 @@ public sealed record AddVaultRequest(
     string? SecretKey,
     bool SavePassword,
     bool RemoveFromPcWhenLocked);
+
+/// <summary>IProgress that invokes the handler on the reporting thread (no UI marshaling).</summary>
+public sealed class InlineProgress<T> : IProgress<T>
+{
+    private readonly Action<T> _handler;
+    public InlineProgress(Action<T> handler) => _handler = handler;
+    public void Report(T value) => _handler(value);
+}
