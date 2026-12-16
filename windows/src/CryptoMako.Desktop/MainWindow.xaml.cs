@@ -201,6 +201,7 @@ public sealed partial class MainWindow : Window
             var activeId = _vm.ActiveVault?.Id;
             VaultPicker.SelectedIndex = _vm.VaultProfiles.ToList().FindIndex(p => p.Id == activeId);
             VaultPicker.PlaceholderText = _vm.VaultProfiles.Count == 0 ? "Save settings to add vault #1" : "";
+            ExplorerNameHintText.Text = ExplorerVaultNaming.Hint(ExplorerVaultNaming.LabelFor(_vm.ActiveVault));
         }
         finally
         {

@@ -47,9 +47,8 @@ public sealed class VaultController : INotifyPropertyChanged, IAsyncDisposable
     /// <summary>Cloud Files account / sync-root id suffix ("default" for vault #1 so its Explorer location is unchanged).</summary>
     public string SyncRootAccount => Profile?.SyncRootAccount ?? "default";
 
-    /// <summary>Explorer display name: "CryptoMako" for vault #1, "CryptoMako - Name" for others.</summary>
-    public string ExplorerDisplayName =>
-        Profile is null || Profile.UsesLegacyStorage ? "CryptoMako" : "CryptoMako - " + Profile.Name;
+    /// <summary>Explorer display name: "CryptoMako" for vault #1, "CryptoMako - Name" (finderName if set, prefix never doubled) for others.</summary>
+    public string ExplorerDisplayName => ExplorerVaultNaming.LabelFor(Profile);
 
     public bool RemoveWhenLocked => Profile?.RemoveFromMacWhenLocked == true;
 
