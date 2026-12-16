@@ -64,60 +64,12 @@ public sealed partial class VaultSession
         if (string.IsNullOrEmpty(name) || name.Contains('/'))
             throw new ArgumentException("invalid file name", nameof(cleartextName));
 
-        var prepared = WithCryptor(cryptor =>
-        {
-            var encName = cryptor.EncryptFileName(name, Encoding.UTF8.GetBytes(parentDirId)) + ".c9r";
-            var parentPrefix = DirLayout.CiphertextDirectoryPrefix(Prefix, cryptor, parentDirId);
-            return (encName, parentPrefix);
-        });
-
         byte[] ciphertext;
         using (var worker = MakeWorkerCryptor())
             ciphertext = worker.EncryptContent(cleartextContents);
 
-        // Existing entry (padded, or unpadded from older Windows builds): write to its own key.
-        var existingNode = await FindExistingAsync(parentDirId, name, ct).ConfigureAwait(false);
-        if (existingNode is { Kind: NodeKind.File })
-        {
-            await _store.PutObjectAsync(existingNode.CiphertextKey, ciphertext, ct).ConfigureAwait(false);
-            return new VaultNode
-            {
-                CleartextName = name,
-                Kind = NodeKind.File,
-                CipherName = existingNode.CipherName,
-                ParentDirId = parentDirId,
-                CiphertextKey = existingNode.CiphertextKey,
-                Size = ciphertext.Length,
-            };
-        }
-
-        string ciphertextKey;
-        string displayCipherName;
-        if (prepared.encName.Length > Metadata.ShorteningThreshold)
-        {
-            var shortName = DirLayout.ShortenedName(prepared.encName);
-            var folder = prepared.parentPrefix + shortName + "/";
-            ciphertextKey = folder + "contents.c9r";
-            displayCipherName = shortName;
-            await _store.PutObjectAsync(folder + "name.c9s", Encoding.UTF8.GetBytes(prepared.encName), ct);
-            await _store.PutObjectAsync(ciphertextKey, ciphertext, ct);
-        }
-        else
-        {
-            ciphertextKey = prepared.parentPrefix + prepared.encName;
-            displayCipherName = prepared.encName;
-            await _store.PutObjectAsync(ciphertextKey, ciphertext, ct);
-        }
-
-        return new VaultNode
-        {
-            CleartextName = name,
-            Kind = NodeKind.File,
-            CipherName = displayCipherName,
-            ParentDirId = parentDirId,
-            CiphertextKey = ciphertextKey,
-            Size = ciphertext.Length,
-        };
+        var (safeNode, _) = await PutCiphertextSafeAsync(parentDirId, name, ciphertext, ct).ConfigureAwait(false);
+        return safeNode;
     }
 
     public async Task<VaultNode> PutFileAsync(
@@ -314,7 +266,7 @@ public sealed partial class VaultSession
         if (node.Kind == NodeKind.File)
         {
             var cipherBytes = await _store.GetObjectAsync(node.CiphertextKey, ct);
-            var created = await PutCiphertextFileAsync(parentDirId, newName, cipherBytes, ct);
+            var created = await PutCiphertextFileAsync(parentDirId, newName, cipherBytes, ct, createOnly: true);
             await DeleteFileAsync(node, ct);
             return created;
         }
@@ -346,7 +298,8 @@ public sealed partial class VaultSession
         string parentDirId,
         string cleartextName,
         byte[] ciphertext,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool createOnly = false)
     {
         var name = cleartextName.Trim();
         var prepared = WithCryptor(cryptor =>
@@ -364,13 +317,19 @@ public sealed partial class VaultSession
             var folder = prepared.parentPrefix + display + "/";
             ciphertextKey = folder + "contents.c9r";
             await _store.PutObjectAsync(folder + "name.c9s", Encoding.UTF8.GetBytes(prepared.encName), ct);
-            await _store.PutObjectAsync(ciphertextKey, ciphertext, ct);
+            if (createOnly)
+                await ConditionalPutAsync(ciphertextKey, ciphertext, PutCondition.CreateOnly, ct);
+            else
+                await _store.PutObjectAsync(ciphertextKey, ciphertext, ct);
         }
         else
         {
             display = prepared.encName;
             ciphertextKey = prepared.parentPrefix + prepared.encName;
-            await _store.PutObjectAsync(ciphertextKey, ciphertext, ct);
+            if (createOnly)
+                await ConditionalPutAsync(ciphertextKey, ciphertext, PutCondition.CreateOnly, ct);
+            else
+                await _store.PutObjectAsync(ciphertextKey, ciphertext, ct);
         }
 
         return new VaultNode
