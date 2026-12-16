@@ -30,8 +30,14 @@ public sealed class VaultProfile
     [JsonPropertyName("usesLegacyStorage")]
     public bool UsesLegacyStorage { get; set; }
 
+    /// <summary>Whole-second UTC ("2026-12-15T21:10:00Z"), the form macOS writes.</summary>
     [JsonPropertyName("addedAt")]
-    public DateTimeOffset AddedAt { get; set; } = DateTimeOffset.UtcNow;
+    [JsonConverter(typeof(WholeSecondUtcConverter))]
+    public DateTimeOffset AddedAt { get; set; } = WholeSecondUtcConverter.Truncate(DateTimeOffset.UtcNow);
+
+    /// <summary>Keys written by other platforms that this version does not model (e.g. macOS "finderName"); kept on save.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraKeys { get; set; }
 
     /// <summary>
     /// "Remove from this PC when locked" (same key as macOS 1.2.3 "Remove from Mac when locked",
@@ -69,6 +75,17 @@ public sealed class VaultProfilesStore
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? DefaultVaultId { get; set; }
 
+    /// <summary>Top-level keys this version does not model; kept on save.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraKeys { get; set; }
+
+    /// <summary>
+    /// Set when vaults.json could not be read. This store is then read-only: Save refuses, so a
+    /// damaged file is never replaced by an empty or migrated one.
+    /// </summary>
+    [JsonIgnore]
+    public string? LoadError { get; set; }
+
     private static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true,
@@ -79,25 +96,35 @@ public sealed class VaultProfilesStore
     /// <summary>
     /// Loads vaults.json, or creates it with the single-vault settings.json as
     /// vault #1 ("CryptoMako"). Idempotent; never modifies settings.json. An
-    /// unreadable vaults.json is moved aside, never deleted.
+    /// unreadable vaults.json is left untouched and <see cref="VaultProfilesFormatException"/> is thrown.
     /// </summary>
     public static VaultProfilesStore LoadOrMigrate(string storePath, string? legacySettingsPath)
     {
         if (File.Exists(storePath))
         {
+            VaultProfilesStore? loaded = null;
+            string? problem = null;
             try
             {
-                var loaded = JsonSerializer.Deserialize<VaultProfilesStore>(File.ReadAllText(storePath), Json);
-                if (loaded is not null)
-                {
-                    loaded.Profiles ??= new();
-                    foreach (var p in loaded.Profiles) p.Settings ??= new();
-                    return loaded;
-                }
+                loaded = JsonSerializer.Deserialize<VaultProfilesStore>(File.ReadAllText(storePath), Json);
+                if (loaded is null) problem = "the file is empty or contains only null";
             }
-            catch (JsonException) { }
-            var aside = $"{storePath}.unreadable-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
-            File.Move(storePath, aside);
+            catch (JsonException ex) { problem = ex.Message; }
+            catch (NotSupportedException ex) { problem = ex.Message; }
+            if (problem is not null)
+            {
+                // Never move, rewrite or silently replace a vaults.json that cannot be read.
+                throw new VaultProfilesFormatException(storePath, problem);
+            }
+            loaded!.Profiles ??= new();
+            loaded.Profiles.RemoveAll(p => p is null);
+            foreach (var p in loaded.Profiles)
+            {
+                p.Settings ??= new();
+                if (string.IsNullOrWhiteSpace(p.Id)) p.Id = Guid.NewGuid().ToString().ToUpperInvariant();
+                p.Name ??= "";
+            }
+            return loaded;
         }
 
         var store = new VaultProfilesStore();
@@ -132,9 +159,24 @@ public sealed class VaultProfilesStore
         return profile.Settings;
     }
 
-    /// <summary>Atomic write (temp file + replace).</summary>
+    /// <summary>
+    /// Loads like <see cref="LoadOrMigrate"/>, but on a vaults.json parse failure returns an empty,
+    /// read-only store whose <see cref="LoadError"/> carries the message (for the UI).
+    /// </summary>
+    public static VaultProfilesStore LoadOrReport(string storePath, string? legacySettingsPath)
+    {
+        try { return LoadOrMigrate(storePath, legacySettingsPath); }
+        catch (VaultProfilesFormatException ex)
+        {
+            return new VaultProfilesStore { LoadError = ex.Message };
+        }
+    }
+
+    /// <summary>Atomic write (temp file + replace). Refuses when the file could not be read.</summary>
     public void Save(string path)
     {
+        if (LoadError is not null)
+            throw new VaultProfilesFormatException(path, "not saving over a vaults.json that could not be read. " + LoadError);
         var dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         foreach (var p in Profiles) p.Settings.NormalizeForSave();
@@ -335,4 +377,40 @@ public static class VaultSecrets
         foreach (var a in new[] { SecretAccounts.Password, SecretAccounts.SecretKey })
             store.DeleteSecret(Account(a, profile));
     }
+}
+
+/// <summary>vaults.json exists but cannot be parsed. The file is left as it is.</summary>
+public sealed class VaultProfilesFormatException : Exception
+{
+    public string Path { get; }
+    public VaultProfilesFormatException(string path, string problem)
+        : base($"Cannot read the vault list {path}: {problem}. The file was left unchanged; fix it or restore a backup, then restart CryptoMako.")
+        => Path = path;
+}
+
+/// <summary>Reads any ISO-8601 date; writes whole-second UTC, e.g. "2026-12-15T21:10:00Z".</summary>
+public sealed class WholeSecondUtcConverter : JsonConverter<DateTimeOffset>
+{
+    public static DateTimeOffset Truncate(DateTimeOffset v)
+    {
+        var u = v.ToUniversalTime();
+        return new DateTimeOffset(u.Year, u.Month, u.Day, u.Hour, u.Minute, u.Second, TimeSpan.Zero);
+    }
+
+    public override DateTimeOffset Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null) return Truncate(DateTimeOffset.UtcNow);
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            var text = reader.GetString();
+            if (DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AssumeUniversal, out var v))
+                return v.ToUniversalTime();
+            if (DateTimeOffset.TryParse(text, out v)) return v.ToUniversalTime();
+        }
+        throw new JsonException("addedAt is not a date");
+    }
+
+    public override void Write(Utf8JsonWriter writer, DateTimeOffset value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(Truncate(value).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture));
 }

@@ -6,6 +6,10 @@ namespace CryptoMako.Vault;
 /// <summary>Non-secret connection settings (Platforms-locked key names). Never store secrets here.</summary>
 public sealed class VaultSettings
 {
+    /// <summary>Settings keys this version does not model; kept on save.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, System.Text.Json.JsonElement>? ExtraKeys { get; set; }
+
     [JsonPropertyName("storageMode")]
     public string StorageMode { get; set; } = "s3"; // local | s3
 
@@ -99,6 +103,7 @@ public sealed class VaultSettings
         LocalVaultPath = LocalVaultPath,
         AutoReconnect = AutoReconnect,
         PathStyle = PathStyle,
+        ExtraKeys = ExtraKeys,
     };
 
     public static readonly JsonSerializerOptions JsonOptions = new()

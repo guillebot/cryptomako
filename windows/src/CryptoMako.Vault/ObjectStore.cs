@@ -13,6 +13,88 @@ public interface IObjectStore
     Task PutObjectAsync(string key, byte[] data, CancellationToken ct = default);
     Task PutObjectAsync(string key, string sourceFilePath, CancellationToken ct = default);
     Task DeleteObjectAsync(string key, CancellationToken ct = default);
+
+    /// <summary>GET that also returns the object's ETag, so overwrites can send If-Match with it.</summary>
+    async Task<DownloadedObject> GetObjectWithETagAsync(string key, CancellationToken ct = default)
+    {
+        var data = await GetObjectAsync(key, ct).ConfigureAwait(false);
+        string? etag = null;
+        try { etag = (await HeadObjectAsync(key, ct).ConfigureAwait(false)).ETag; }
+        catch (ObjectNotFoundException) { /* deleted meanwhile */ }
+        return new DownloadedObject(data, etag);
+    }
+
+    /// <summary>
+    /// Conditional PUT. The default implementation (stores without conditional headers, e.g. test
+    /// wrappers) emulates it with a HEAD right before the PUT and an ETag comparison.
+    /// Throws <see cref="PreconditionFailedException"/> when the condition does not hold.
+    /// </summary>
+    Task<string?> PutObjectConditionalAsync(string key, byte[] data, PutCondition condition, CancellationToken ct = default)
+        => ConditionalPut.HeadCompareThenPutAsync(this, key, data, condition, ct);
+}
+
+/// <summary>Precondition for a conditional PUT: If-Match &lt;etag&gt; (overwrite) or If-None-Match: * (create).</summary>
+public readonly record struct PutCondition(string? IfMatchETag, bool IfNoneMatchAny)
+{
+    public static PutCondition IfMatch(string etag) => new(etag, false);
+    public static PutCondition CreateOnly => new(null, true);
+    /// <summary>No precondition (an existing file whose ETag cannot be learned).</summary>
+    public static PutCondition Unconditional => new(null, false);
+    public bool IsConditional => IfNoneMatchAny || IfMatchETag is not null;
+}
+
+public sealed record DownloadedObject(byte[] Data, string? ETag);
+
+/// <summary>The server refused a conditional write (HTTP 412): the object changed or already exists.</summary>
+public sealed class PreconditionFailedException : ObjectStoreException
+{
+    public string Key { get; }
+    public PreconditionFailedException(string key) : base($"precondition failed (HTTP 412): {key}") => Key = key;
+}
+
+/// <summary>The provider rejected the conditional header itself (e.g. 501 NotImplemented, 400).</summary>
+public sealed class ConditionalRequestsUnsupportedException : ObjectStoreException
+{
+    public int Status { get; }
+    public ConditionalRequestsUnsupportedException(int status, string key)
+        : base($"conditional requests not supported (HTTP {status}): {key}") => Status = status;
+}
+
+public static class ConditionalPut
+{
+    /// <summary>Normalizes an ETag for comparison: trims quotes and a weak prefix.</summary>
+    public static string? NormalizeETag(string? etag)
+    {
+        if (string.IsNullOrWhiteSpace(etag)) return null;
+        var e = etag.Trim();
+        if (e.StartsWith("W/", StringComparison.Ordinal)) e = e[2..];
+        return e.Trim('"');
+    }
+
+    public static bool SameETag(string? a, string? b)
+    {
+        var na = NormalizeETag(a);
+        var nb = NormalizeETag(b);
+        return na is not null && nb is not null && string.Equals(na, nb, StringComparison.Ordinal);
+    }
+
+    /// <summary>Fallback for providers without conditional headers: HEAD, compare, then unconditional PUT.</summary>
+    public static async Task<string?> HeadCompareThenPutAsync(
+        IObjectStore store, string key, byte[] data, PutCondition condition, CancellationToken ct = default)
+    {
+        ListedObject? head = null;
+        try { head = await store.HeadObjectAsync(key, ct).ConfigureAwait(false); }
+        catch (ObjectNotFoundException) { }
+
+        if (condition.IfNoneMatchAny && head is not null)
+            throw new PreconditionFailedException(key);
+        if (condition.IfMatchETag is not null && (head is null || !SameETag(head.ETag, condition.IfMatchETag)))
+            throw new PreconditionFailedException(key);
+
+        await store.PutObjectAsync(key, data, ct).ConfigureAwait(false);
+        try { return (await store.HeadObjectAsync(key, ct).ConfigureAwait(false)).ETag; }
+        catch (ObjectNotFoundException) { return null; }
+    }
 }
 
 public sealed class PrefixListing

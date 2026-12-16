@@ -40,7 +40,7 @@ public sealed class DirectoryObjectStore : IObjectStore
             throw new ObjectNotFoundException(key);
         var info = new FileInfo(path);
         // Include mtime so remote-change probes can detect local vault.cryptomator edits.
-        var etag = $"local-{info.Length}-{info.LastWriteTimeUtc.Ticks}";
+        var etag = LocalETag(info);
         return Task.FromResult(new ListedObject { Key = key, Size = info.Length, ETag = etag });
     }
 
@@ -68,7 +68,7 @@ public sealed class DirectoryObjectStore : IObjectStore
                 {
                     Key = keyPrefix + name,
                     Size = info.Length,
-                    ETag = "local",
+                    ETag = LocalETag(info),
                 });
             }
         }
@@ -84,6 +84,32 @@ public sealed class DirectoryObjectStore : IObjectStore
         await File.WriteAllBytesAsync(path, data, ct);
     }
 
+    private static string LocalETag(FileInfo info) => $"local-{info.Length}-{info.LastWriteTimeUtc.Ticks}";
+
+    private readonly object _conditionalLock = new();
+
+    /// <summary>
+    /// Local emulation of S3 conditional writes (If-Match / If-None-Match: *), atomic per store.
+    /// The ETag is the same size-mtime value HEAD returns.
+    /// </summary>
+    public Task<string?> PutObjectConditionalAsync(string key, byte[] data, PutCondition condition, CancellationToken ct = default)
+    {
+        var path = Resolve(key);
+        lock (_conditionalLock)
+        {
+            var exists = File.Exists(path);
+            if (condition.IfNoneMatchAny && exists)
+                throw new PreconditionFailedException(key);
+            if (condition.IfMatchETag is not null
+                && (!exists || !ConditionalPut.SameETag(LocalETag(new FileInfo(path)), condition.IfMatchETag)))
+                throw new PreconditionFailedException(key);
+            var parent = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(parent))
+                Directory.CreateDirectory(parent);
+            File.WriteAllBytes(path, data);
+            return Task.FromResult<string?>(LocalETag(new FileInfo(path)));
+        }
+    }
     public async Task PutObjectAsync(string key, string sourceFilePath, CancellationToken ct = default)
     {
         var data = await File.ReadAllBytesAsync(sourceFilePath, ct);

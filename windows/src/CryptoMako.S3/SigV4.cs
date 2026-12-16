@@ -24,7 +24,8 @@ public static class SigV4
         Uri url,
         Credentials credentials,
         string payloadHash = EmptyPayloadSha256,
-        DateTimeOffset? now = null)
+        DateTimeOffset? now = null,
+        IReadOnlyDictionary<string, string>? extraHeaders = null)
     {
         var instant = now ?? DateTimeOffset.UtcNow;
         var amzDate = instant.UtcDateTime.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
@@ -40,6 +41,9 @@ public static class SigV4
             ["x-amz-date"] = amzDate,
             ["x-amz-content-sha256"] = payloadHash,
         };
+        if (extraHeaders is not null)
+            foreach (var (name, value) in extraHeaders)
+                headers[name.ToLowerInvariant()] = value;
 
         var canonicalUri = CanonicalPath(url);
         var canonicalQuery = CanonicalQueryString(url);

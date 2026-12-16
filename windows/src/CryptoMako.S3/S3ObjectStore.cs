@@ -91,6 +91,80 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
         return data;
     }
 
+    public async Task<DownloadedObject> GetObjectWithETagAsync(string key, CancellationToken ct = default)
+    {
+        using var req = BuildSignedRequest(HttpMethod.Get, key, query: null);
+        using var resp = await _http.SendAsync(req, ct);
+        await EnsureSuccessAsync(resp, key, "GET", ct);
+        var data = await resp.Content.ReadAsByteArrayAsync(ct);
+        ThrowIfWebPage(resp, data);
+        return new DownloadedObject(data, ReadETag(resp));
+    }
+
+    private static string? ReadETag(HttpResponseMessage resp) =>
+        resp.Headers.ETag?.Tag?.Trim('"')
+        ?? (resp.Headers.TryGetValues("ETag", out var vals) ? vals.FirstOrDefault()?.Trim('"') : null);
+
+    private bool _conditionalUnsupported;
+
+    /// <summary>
+    /// Conditional PUT: If-Match &lt;etag&gt; when overwriting, If-None-Match: * when creating.
+    /// HTTP 412 becomes <see cref="PreconditionFailedException"/>. 501, or 400/405 that names a
+    /// precondition header, becomes <see cref="ConditionalRequestsUnsupportedException"/> so the
+    /// vault layer can fall back to HEAD + ETag comparison. Returns the new ETag when sent.
+    /// Once a provider rejects conditional headers, later puts on this store skip them.
+    /// </summary>
+    public async Task<string?> PutObjectConditionalAsync(string key, byte[] data, PutCondition condition, CancellationToken ct = default)
+    {
+        if (!condition.IsConditional)
+        {
+            await PutObjectAsync(key, data, ct);
+            return null;
+        }
+        if (_conditionalUnsupported)
+            return await ConditionalPut.HeadCompareThenPutAsync(this, key, data, condition, ct);
+
+        var extra = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (condition.IfNoneMatchAny)
+            extra["If-None-Match"] = "*";
+        else
+            extra["If-Match"] = "\"" + ConditionalPut.NormalizeETag(condition.IfMatchETag) + "\"";
+
+        var hash = SigV4.Hex(SHA256.HashData(data));
+        using var req = BuildSignedRequest(HttpMethod.Put, key, query: null, payloadHash: hash, extraHeaders: extra);
+        req.Content = new ByteArrayContent(data);
+        req.Content.Headers.ContentLength = data.Length;
+        using var resp = await _http.SendAsync(req, ct);
+        var status = (int)resp.StatusCode;
+        if (status == 412)
+            throw new PreconditionFailedException(key);
+        if (status == 501 || ((status == 400 || status == 405) && await MentionsPreconditionHeaderAsync(resp, ct)))
+        {
+            _conditionalUnsupported = true;
+            throw new ConditionalRequestsUnsupportedException(status, key);
+        }
+        // Some providers answer If-None-Match: * on an existing object with 409 Conflict.
+        if (status == 409 && condition.IfNoneMatchAny)
+            throw new PreconditionFailedException(key);
+        await EnsureSuccessAsync(resp, key, "PUT", ct);
+        return ReadETag(resp);
+    }
+
+    private static async Task<bool> MentionsPreconditionHeaderAsync(HttpResponseMessage resp, CancellationToken ct)
+    {
+        string body;
+        try { body = await resp.Content.ReadAsStringAsync(ct); }
+        catch { return true; }
+        if (string.IsNullOrWhiteSpace(body)) return true;
+        return body.Contains("If-Match", StringComparison.OrdinalIgnoreCase)
+            || body.Contains("If-None-Match", StringComparison.OrdinalIgnoreCase)
+            || body.Contains("NotImplemented", StringComparison.OrdinalIgnoreCase)
+            || body.Contains("conditional", StringComparison.OrdinalIgnoreCase)
+            || body.Contains("not implemented", StringComparison.OrdinalIgnoreCase)
+            || body.Contains("not supported", StringComparison.OrdinalIgnoreCase)
+            || body.Contains("unsupported", StringComparison.OrdinalIgnoreCase);
+    }
+
     public async Task GetObjectAsync(string key, string destinationPath, CancellationToken ct = default)
     {
         var data = await GetObjectAsync(key, ct);
@@ -179,7 +253,8 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
         string key,
         List<KeyValuePair<string, string>>? query,
         string payloadHash = SigV4.EmptyPayloadSha256,
-        DateTimeOffset? now = null)
+        DateTimeOffset? now = null,
+        IReadOnlyDictionary<string, string>? extraHeaders = null)
     {
         var uri = BuildUri(key, query);
         var headers = SigV4.Sign(
@@ -192,7 +267,8 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
                 Region = _settings.Region,
             },
             payloadHash,
-            now);
+            now,
+            extraHeaders);
 
         var req = new HttpRequestMessage(method, uri);
         foreach (var (name, value) in headers)
