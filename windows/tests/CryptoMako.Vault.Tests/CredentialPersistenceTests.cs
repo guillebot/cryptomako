@@ -12,7 +12,7 @@ namespace CryptoMako.Vault.Tests;
 [Collection("appdata")]
 public sealed class CredentialPersistenceTests : IDisposable
 {
-    private const string DummyAccessKey = "AKIA-DUMMY-TEST-0001";
+    private const string DummyAccessKey = "example-access-id-0001";
     private const string DummySecret = "dummy-secret-not-real";
     private const string VaultId = "13D1EA01-8F2B-4D46-99A9-A6A650BCA6C0";
 
@@ -256,12 +256,12 @@ public sealed class CredentialPersistenceTests : IDisposable
         var secrets = new MemoryStore();
         await using (var vm = new MainViewModel(secrets))
         {
-            vm.Settings.AccessKey = "AKIA-DUMMY-TEST-0002";
+            vm.Settings.AccessKey = "example-access-id-0002";
             vm.SaveSettings();
         }
         await using (var vm = new MainViewModel(secrets))
-            Assert.Equal("AKIA-DUMMY-TEST-0002", vm.Settings.AccessKey);
-        Assert.Equal("AKIA-DUMMY-TEST-0002", AccessKeyOnDisk(AppPaths.VaultsPath));
+            Assert.Equal("example-access-id-0002", vm.Settings.AccessKey);
+        Assert.Equal("example-access-id-0002", AccessKeyOnDisk(AppPaths.VaultsPath));
         ResetIsolatedConfig();
     }
 }
