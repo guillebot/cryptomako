@@ -1,4 +1,4 @@
-﻿using System.Linq;
+using System.Linq;
 using System.Threading.Channels;
 
 namespace CryptoMako.Vault;
@@ -26,6 +26,9 @@ public sealed class BackupSyncEngine
     /// uploading is never cancelled, however long it takes. Default 120 s.
     /// </summary>
     public TimeSpan PutStallTimeout { get; set; } = TimeSpan.FromSeconds(120);
+
+    /// <summary>How often byte-level progress inside a file is reported. Default 500 ms (about twice a second).</summary>
+    public TimeSpan LiveProgressInterval { get; set; } = TimeSpan.FromMilliseconds(500);
 
     public sealed class Result
     {
@@ -118,8 +121,6 @@ public sealed class BackupSyncEngine
         var stateLock = new object();
         var dirCache = new Dictionary<string, string>(StringComparer.Ordinal) { [""] = leafDirId };
         var dirCacheLock = new object();
-        var rateWindowStart = DateTime.UtcNow;
-        long rateWindowBytes = 0;
         double emaRate = 0;
         var filesTotal = 0;
         long bytesTotal = 0;
@@ -136,6 +137,81 @@ public sealed class BackupSyncEngine
         // Serialize EnsureDirectoryPathAsync — parallel workers otherwise race-create
         // duplicate Cryptomator dirs for the same cleartext name (and can stall).
         var dirEnsureGate = new SemaphoreSlim(1, 1);
+        // In-flight puts and their byte counters, so progress moves within a large file.
+        var inFlight = new System.Collections.Concurrent.ConcurrentDictionary<FileByteProgress, byte>();
+        var progressThrottle = new ProgressThrottle(LiveProgressInterval);
+        string? lastCurrentPath = null;
+        // Network speed: only ciphertext bytes read by the store for upload (bytes handed to S3).
+        var networkMeter = new SlidingByteRateMeter(TimeSpan.FromSeconds(8));
+        long completedNetworkBytes = 0;
+
+        long NetworkBytes()
+        {
+            long sum;
+            lock (stateLock) sum = completedNetworkBytes;
+            foreach (var f in inFlight.Keys)
+                sum += f.CipherRead;
+            return sum;
+        }
+
+        bool AnyUploading()
+        {
+            foreach (var f in inFlight.Keys)
+                if (f.UploadStarted) return true;
+            return false;
+        }
+
+        bool AnyEncrypting()
+        {
+            foreach (var f in inFlight.Keys)
+                if (!f.UploadStarted) return true; // encrypting, or encrypted and waiting for the store to start reading
+            return false;
+        }
+
+        long ShownBytes()
+        {
+            long sum;
+            lock (stateLock) sum = bytes;
+            foreach (var f in inFlight.Keys)
+                sum += f.DisplayBytes;
+            return Math.Min(sum, Math.Max(bytesTotal, sum));
+        }
+
+        // Called from a timer thread about twice a second, never from the transfer hot path.
+        void ReportLiveProgress()
+        {
+            if (syncProgress is null || Volatile.Read(ref filesTotal) == 0)
+                return;
+            var now = Environment.TickCount64;
+            if (!progressThrottle.ShouldEmit(now))
+                return;
+            var shown = ShownBytes();
+            var netRate = networkMeter.Sample(now, NetworkBytes());
+            var encryptingOnly = !AnyUploading() && AnyEncrypting();
+            lock (stateLock)
+                emaRate = encryptingOnly ? 0 : netRate;
+            BackupSyncProgressUpdate u;
+            lock (stateLock)
+            {
+                u = new BackupSyncProgressUpdate
+                {
+                    Phase = "uploading",
+                    WalkFinished = true,
+                    FilesDone = uploaded,
+                    FilesTotal = filesTotal,
+                    FilesSkipped = skippedBaseline,
+                    FilesFailed = Volatile.Read(ref failedPuts),
+                    FilesScanned = filesScannedTotal,
+                    BytesDone = Math.Max(bytes, shown),
+                    BytesTotal = bytesTotal,
+                    BytesScanned = bytesScannedTotal,
+                    BytesPerSecond = emaRate,
+                    CurrentPath = lastCurrentPath,
+                    Encrypting = encryptingOnly,
+                };
+            }
+            syncProgress.Report(u);
+        }
 
         async Task<string> ResolveParentDirIdAsync(string parentRelativeDir)
         {
@@ -192,6 +268,7 @@ public sealed class BackupSyncEngine
                     CurrentPath = job.RelativePath,
                 });
                 progress?.Report(job.RelativePath);
+                Volatile.Write(ref lastCurrentPath, job.RelativePath);
 
                 var parentId = await ResolveParentDirIdAsync(job.ParentRelativeDir);
 
@@ -199,7 +276,10 @@ public sealed class BackupSyncEngine
                 // but never cancel a large file that is still uploading (a fixed 120 s cap failed
                 // multi-GB videos with "Backup Sync timed out after 120s").
                 using var stall = new StallWatch(ct, PutStallTimeout);
-                using var progressScope = TransferProgress.Begin(stall);
+                stall.SetObjectSize(job.Size);
+                var fileProgress = new FileByteProgress(job.Size);
+                inFlight[fileProgress] = 0;
+                using var progressScope = TransferProgress.Begin(stall, fileProgress);
                 try
                 {
                     await session.PutFileAsync(parentId, job.FileName, job.AbsolutePath, stall.Token)
@@ -207,12 +287,16 @@ public sealed class BackupSyncEngine
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested && stall.Stalled)
                 {
+                    inFlight.TryRemove(fileProgress, out _);
                     Interlocked.Increment(ref failedPuts);
                     throw new TimeoutException(
-                        $"Backup Sync timed out: no progress for {stall.Stall.TotalSeconds:0}s on: {job.RelativePath}");
+                        stall.InServerWait
+                            ? $"Backup Sync timed out: no response from the server for {stall.ServerWaitLimit.TotalSeconds:0}s on: {job.RelativePath}"
+                            : $"Backup Sync timed out: no progress for {stall.Stall.TotalSeconds:0}s on: {job.RelativePath}");
                 }
                 catch
                 {
+                    inFlight.TryRemove(fileProgress, out _);
                     if (!ct.IsCancellationRequested)
                         Interlocked.Increment(ref failedPuts);
                     throw;
@@ -235,15 +319,10 @@ public sealed class BackupSyncEngine
                     uploaded++;
                     putsSinceSave++;
                     bytes += job.Size;
-                    rateWindowBytes += job.Size;
-                    var elapsed = (DateTime.UtcNow - rateWindowStart).TotalSeconds;
-                    if (elapsed >= 0.5)
-                    {
-                        var instant = rateWindowBytes / Math.Max(elapsed, 0.001);
-                        emaRate = emaRate <= 0 ? instant : (emaRate * 0.7 + instant * 0.3);
-                        rateWindowStart = DateTime.UtcNow;
-                        rateWindowBytes = 0;
-                    }
+                    // Speed is not computed from completed file sizes: a big file finishing inside a
+                    // short window invented multi-Gbps readings. The live sampler measures network bytes.
+                    completedNetworkBytes += fileProgress.CipherRead;
+                    inFlight.TryRemove(fileProgress, out _);
                     update = new BackupSyncProgressUpdate
                     {
                         Phase = "uploading",
@@ -258,6 +337,7 @@ public sealed class BackupSyncEngine
                         BytesScanned = bytesScannedTotal,
                         BytesPerSecond = emaRate,
                         CurrentPath = job.RelativePath,
+                        Encrypting = emaRate <= 0 && AnyEncrypting(),
                     };
                 }
                 if (update is not null)
@@ -347,6 +427,11 @@ public sealed class BackupSyncEngine
             CurrentPath = startMsg,
         });
 
+        using var liveTimer = new Timer(_ =>
+        {
+            try { ReportLiveProgress(); } catch { /* progress is best effort */ }
+        }, null, LiveProgressInterval, LiveProgressInterval);
+
         var workers = new List<Task>();
         for (var i = 0; i < preferences.ClampedSmallPutConcurrency; i++)
             workers.Add(Task.Run(() => WorkerAsync(smallCh.Reader), ct));
@@ -381,11 +466,13 @@ public sealed class BackupSyncEngine
         }
         catch
         {
+            await liveTimer.DisposeAsync().ConfigureAwait(false);
             // Cancelled or failed mid-run: keep what was uploaded in the index so the next run resumes.
             if (!string.IsNullOrEmpty(syncStatePath))
                 syncState.SaveSnapshotToFile(syncStatePath, stateLock);
             throw;
         }
+        await liveTimer.DisposeAsync().ConfigureAwait(false);
 
         var filesDeleted = 0;
         if (isSyncMode)

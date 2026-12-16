@@ -1331,7 +1331,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         BackupProgressPercent = u.Phase == "scanning" ? 0 : DisplayProgressPercent(u);
         BackupProgressLabel = BuildBackupProgressLabel(u);
         BackupCountersLabel = BuildBackupCountersLabel(u);
-        BackupSpeedLabel = u.BytesPerSecond > 0 ? FormatRate(u.BytesPerSecond) : "";
+        // Encrypting is local disk/CPU work; showing it as a network speed read like several Gbps.
+        BackupSpeedLabel = u.Encrypting ? "Encrypting…" : u.BytesPerSecond > 0 ? FormatRate(u.BytesPerSecond) : "";
         BackupEtaLabel = u.Phase == "scanning"
             ? ""
             : FormatEta(u.BytesDone, u.BytesTotal, u.BytesPerSecond);
