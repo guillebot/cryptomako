@@ -41,8 +41,12 @@ public sealed class VaultProfilesTests : IDisposable
         Assert.Equal(p.Id, Assert.Single(again.Profiles).Id);
         Assert.Equal(before, File.ReadAllText(P("settings.json"))); // never modified
 
-        // Vault #1 follows settings.json live.
+        // Vault #1 keeps its settings in vaults.json like every other vault (older builds followed
+        // settings.json live, which lost the access key when settings.json went missing).
         new VaultSettings { Endpoint = "https://s3.example", Bucket = "photos2", AccessKey = "AK" }.SaveToFile(P("settings.json"));
+        Assert.Equal("photos", VaultProfilesStore.SettingsFor(again.Profiles[0], P("settings.json")).Bucket);
+        // ...unless its vaults.json entry has no connection values yet.
+        again.Profiles[0].Settings = new VaultSettings();
         Assert.Equal("photos2", VaultProfilesStore.SettingsFor(again.Profiles[0], P("settings.json")).Bucket);
     }
 
@@ -53,7 +57,8 @@ public sealed class VaultProfilesTests : IDisposable
         var store = new MemoryStore();
         store.SetSecret(SecretAccounts.Password, "existing-pass");
         var v = VaultProfilesStore.LoadOrMigrate(P("vaults.json"), P("settings.json"));
-        Assert.Equal(SecretAccounts.Password, VaultSecrets.Account(SecretAccounts.Password, v.Default));
+        // Vault #1 now has its own per-vault account; the old unsuffixed entry is still read.
+        Assert.Equal($"{SecretAccounts.Password}.{v.Default!.Id}", VaultSecrets.Account(SecretAccounts.Password, v.Default));
         Assert.Equal("existing-pass", VaultSecrets.Get(store, SecretAccounts.Password, v.Default));
     }
 
