@@ -1,13 +1,11 @@
 # Feature matrix
 
-Status for v1.2.12. "Coming" means the feature is in an open PR that is not
-merged on that platform's `main` yet. Only features merged on each platform's
-`main` are marked yes.
+Status for v1.2.13. Only features merged on each platform's `main` are marked yes.
 
-| Feature | macOS 1.2.12 | Linux | Windows (main) | iOS 1.0 (112) | Android (main, active) |
+| Feature | macOS 1.2.13 | Linux | Windows 1.2.13 (main) | iOS 1.0 (112) | Android (main, active) |
 |---|---|---|---|---|---|
-| Share vault (text + QR) | yes | no (planned) | coming (1.2.13, #129) | yes | yes |
-| Scan QR / paste share string | paste only | no (planned) | coming (1.2.13, #129) | yes | yes |
+| Share vault (text + QR) | yes | no (planned) | yes (#129) | yes | yes |
+| Scan QR / paste share string | paste only | no (planned) | yes, paste (#129) | yes | yes |
 | Encrypted .cryptomako-vault export/import | yes | no | no | no | no |
 | Hide from Spotlight | yes (.noindex) | n/a | n/a | no | no |
 | Trash | yes | no | no | yes | yes |
