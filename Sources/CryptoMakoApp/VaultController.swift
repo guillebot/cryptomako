@@ -156,6 +156,10 @@ final class VaultController: ObservableObject, Identifiable {
     private var lastReachable: Bool?
     private var unlockInFlight = false
     private var capabilityRefreshWatch: Task<Void, Never>?
+    /// Wakes the File Provider every RemotePollPolicy.appKeepAlive while unlocked and
+    /// mounted, so other devices' changes reach Finder even when fileproviderd has
+    /// suspended the extension (the extension throttles and diffs; see RemoteChangeLedger).
+    private var remoteChangePing: Task<Void, Never>?
     /// A "Remove from Mac when locked" lock is waiting for uploads or removing the domain.
     private(set) var lockRemovalInFlight = false
 
@@ -534,6 +538,8 @@ final class VaultController: ObservableObject, Identifiable {
         finderURL = nil
         capabilityRefreshWatch?.cancel()
         capabilityRefreshWatch = nil
+        remoteChangePing?.cancel()
+        remoteChangePing = nil
     }
 
     private func revealPreservedChanges(_ url: URL) {
@@ -1024,6 +1030,9 @@ final class VaultController: ObservableObject, Identifiable {
                 do {
                     try await NSFileProviderManager.remove(d)
                     removed = true
+                    // The system forgot everything this domain listed: so does the
+                    // remote-change ledger (a re-added domain starts from scratch).
+                    if let url = files.remoteChanges { try? FileManager.default.removeItem(at: url) }
                 } catch {
                     errors.append(error.localizedDescription)
                 }
@@ -1445,7 +1454,23 @@ final class VaultController: ObservableObject, Identifiable {
 
     /// After mount: scan once if needed and nudge the working set every 5 minutes
     /// (up to 2 hours) until the extension records completion. Metadata-only.
+    func startRemoteChangePing() {
+        remoteChangePing?.cancel()
+        remoteChangePing = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(RemotePollPolicy.appKeepAlive * 1_000_000_000))
+                if Task.isCancelled { return }
+                guard let self else { return }
+                guard let domain = await MainActor.run(body: { self.isUnlocked && self.isMounted ? self.domain() : nil }),
+                      let manager = NSFileProviderManager(for: domain)
+                else { continue }
+                try? await manager.signalEnumerator(for: .workingSet)
+            }
+        }
+    }
+
     func startCapabilityRefreshWatch() {
+        startRemoteChangePing()
         capabilityRefreshWatch?.cancel()
         let files = self.files
         capabilityRefreshWatch = Task { [weak self] in
@@ -1494,6 +1519,8 @@ final class VaultController: ObservableObject, Identifiable {
         connectivityTask = nil
         capabilityRefreshWatch?.cancel()
         capabilityRefreshWatch = nil
+        remoteChangePing?.cancel()
+        remoteChangePing = nil
     }
 
     private func probeEndpointOnce() async {
