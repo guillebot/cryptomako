@@ -94,3 +94,7 @@ Written by **Export Vault…**. UTF-8 JSON with no plaintext secrets:
   localVaultPath, autoReconnect, plus unknown keys), removeFromMacWhenLocked,
   s3SecretKey, vaultPassword, exportedAt, exportedBy. The profile id and File
   Provider domain are not included.
+
+## Platform notes
+
+- iOS: Share Vault… and import by Scan Vault QR or paste are supported. iOS accepts HTTPS endpoints only and always uses path-style addresses, can't add the same vault twice on one phone, and has no encrypted .cryptomako-vault export or import file.
