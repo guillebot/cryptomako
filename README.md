@@ -120,6 +120,15 @@ flowchart LR
 - Secrets live in the Keychain / Credential Manager / env vars — **never** in `settings.json` / `poc.json` / `config.json`.
 - Writes **fail closed** unless the remote object put/delete succeeds.
 
+## Share, export and import a vault
+
+- **macOS (1.2.11+):** **Share Vault…** shows the vault details, the `cryptomako-vault:1:` share string and a QR code, after Touch ID or the login password. **Import Vault…** accepts a pasted share string or an encrypted `.cryptomako-vault` file with its export passphrase. **Export Vault…** writes that encrypted file. See [docs/platforms/macos.md](docs/platforms/macos.md).
+- **Android:** share vault (text and QR), and import by scanning a QR code or pasting the share string. See [docs/platforms/android.md](docs/platforms/android.md).
+- **iOS:** **Share Vault…**, and **Add Vault** with **Scan Vault QR** or paste. See [docs/platforms/ios.md](docs/platforms/ios.md).
+- **Windows:** coming. **Linux:** not yet.
+
+The format is described in [docs/vault-share-format.md](docs/vault-share-format.md), with test vectors in [fixtures/vault-share/v1.json](fixtures/vault-share/v1.json). The feature comparison is in [FEATURE-MATRIX.md](FEATURE-MATRIX.md), and the changes are in [CHANGELOG.md](CHANGELOG.md).
+
 ## Sibling apps (mobile)
 
 - **iOS:** [github.com/guillebot/cryptomako-ios](https://github.com/guillebot/cryptomako-ios)
