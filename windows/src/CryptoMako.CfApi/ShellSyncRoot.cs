@@ -201,9 +201,8 @@ internal static class ShellSyncRoot
         const string fallback = @"%SystemRoot%\system32\shell32.dll,50";
         try
         {
-            var localAssets = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CryptoMako", "Assets");
+            // AppPaths honors the test isolation override: tests never write the real app folder.
+            var localAssets = Path.Combine(CryptoMako.App.AppPaths.LocalDataDir, "Assets");
             Directory.CreateDirectory(localAssets);
             var dest = Path.Combine(localAssets, "AppIcon.ico");
 

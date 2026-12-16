@@ -15,7 +15,7 @@ namespace CryptoMako.CfApi;
 /// WinRT StorageProviderSyncRootManager on CFAPI_WINRT builds (Explorer cloud glyph).
 /// Fail-closed: write/delete/rename notify ACK SUCCESS only after vault mutation (remote 2xx).
 /// </summary>
-public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
+public sealed partial class CloudFilesProvider : IDisposable, IExplorerViewer
 {
     public const string ProviderName = "CryptoMako";
     public const string ProviderVersion = "0.1.0";
@@ -39,8 +39,34 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
     /// <summary>Write-backs in flight right now.</summary>
     public int InFlightWriteBacks => Volatile.Read(ref _inFlightWriteBacks);
 
-    /// <summary>Local files whose upload failed and that still exist (absolute paths).</summary>
-    public IReadOnlyList<string> DirtyFiles => _dirtyFiles.Keys.Where(File.Exists).ToList();
+    /// <summary>
+    /// Local files not in the vault yet (absolute paths): failed write-backs that still exist, plus
+    /// new local files queued for upload (including files inside new local folders).
+    /// </summary>
+    public IReadOnlyList<string> DirtyFiles
+    {
+        get
+        {
+            var set = new HashSet<string>(_dirtyFiles.Keys.Where(File.Exists), StringComparer.OrdinalIgnoreCase);
+            foreach (var p in _localQueue.Keys)
+            {
+                try
+                {
+                    if (File.Exists(p))
+                    {
+                        if (IsPlaceholder(p) == false) set.Add(p);
+                    }
+                    else if (Directory.Exists(p) && IsPlaceholder(p) == false)
+                    {
+                        foreach (var f in Directory.EnumerateFiles(p, "*", SearchOption.AllDirectories))
+                            set.Add(f);
+                    }
+                }
+                catch { /* best-effort */ }
+            }
+            return set.ToList();
+        }
+    }
 
     /// <summary>Changes not yet in the vault: in-flight write-backs + failed ones still on disk.</summary>
     public int PendingUploads => InFlightWriteBacks + DirtyFiles.Count;
@@ -287,6 +313,8 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
                 CF_SYNC_PROVIDER_STATUS.CF_PROVIDER_STATUS_IDLE).ThrowIfFailed();
         }
         catch { /* best-effort; status is advisory */ }
+
+        StartLocalChangeTracking();
     }
 
     /// <inheritdoc />
@@ -295,6 +323,7 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
     public void Disconnect()
     {
         if (!_connected) return;
+        StopLocalChangeTracking();
         try { CfDisconnectSyncRoot(_connectionKey).ThrowIfFailed(); }
         catch { /* best-effort */ }
         _connected = false;
@@ -322,6 +351,16 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         EnsureWindows();
         if (!_registered)
             throw new InvalidOperationException("RegisterSyncRoot first.");
+        if (placeholders.Count == 0) return 0;
+
+        // Skip names already on disk (placeholders or local items). A CfCreatePlaceholders batch
+        // that contains an existing name fails as a whole, the one-by-one fallback then reports
+        // "already exists" for the new entries too, and the new entries the failed batch did create
+        // were left unreadable ("The cloud file metadata is corrupt and unreadable"): files added
+        // in the vault after a folder was listed could not be opened.
+        placeholders = placeholders
+            .Where(p => !LocalEntryExists(p.CleartextRelativePath))
+            .ToList();
         if (placeholders.Count == 0) return 0;
 
         // Create by depth so parent dir placeholders exist before children.
@@ -361,6 +400,52 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
             }
         }
         return total;
+    }
+
+    /// <summary>True when the placeholder's data is not (fully) local: offline / recall-on-data-access.</summary>
+    internal static bool IsDehydrated(string fsPath)
+    {
+        try
+        {
+            var a = File.GetAttributes(fsPath);
+            return (a & (FileAttributes.Offline | (FileAttributes)0x00400000 /* RECALL_ON_DATA_ACCESS */)) != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Reads a file without blocking other processes' writes, renames or deletes.</summary>
+    internal static byte[] ReadAllBytesShared(string fsPath)
+    {
+        using var fs = new FileStream(fsPath, FileMode.Open, System.IO.FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var buf = new byte[fs.Length];
+        var read = 0;
+        while (read < buf.Length)
+        {
+            var n = fs.Read(buf, read, buf.Length - read);
+            if (n == 0) break;
+            read += n;
+        }
+        if (read != buf.Length) Array.Resize(ref buf, read);
+        return buf;
+    }
+
+    private bool LocalEntryExists(string cleartextRelativePath)
+    {
+        try
+        {
+            var rel = cleartextRelativePath.Replace('\\', '/').Trim('/');
+            if (rel.Length == 0) return true;
+            var fs = Path.Combine(SyncRootPath, rel.Replace('/', Path.DirectorySeparatorChar));
+            // Attribute query only: never opens file data, so it does not hydrate or fetch.
+            return File.Exists(fs) || Directory.Exists(fs);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static string ParentRelativeOf(CloudFilesPlaceholder p)
@@ -626,7 +711,15 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         var session = Session;
         if (session is null) return 0;
         var ok = 0;
-        foreach (var fsPath in DirtyFiles)
+        // New local items first (they upload and become placeholders).
+        try
+        {
+            var before = _localQueue.Count;
+            var left = FlushLocalChangesAsync().GetAwaiter().GetResult();
+            ok += Math.Max(0, before - left);
+        }
+        catch { /* stays pending */ }
+        foreach (var fsPath in _dirtyFiles.Keys.Where(File.Exists).ToList())
         {
             var vaultPath = TryMapFsPathToVaultCleartext(SyncRootPath, fsPath);
             if (vaultPath is null) continue;
@@ -654,7 +747,12 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
     }
 
     /// <summary>Forget the failed-upload list (after its files were preserved elsewhere).</summary>
-    public void ForgetDirtyFiles() => _dirtyFiles.Clear();
+    public void ForgetDirtyFiles()
+    {
+        _dirtyFiles.Clear();
+        _localQueue.Clear();
+        _localFailures.Clear();
+    }
 
     private static CloudFilesProvider? FromContext(in CF_CALLBACK_INFO info)
     {
@@ -677,7 +775,10 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         var provider = FromContext(info);
         try
         {
-            var path = ReadFileIdentityPath(info)
+            // The placeholder's current location is authoritative: FileIdentity goes stale after a
+            // rename/move (and for every child of a renamed folder).
+            var path = provider?.ResolveVaultPathFromCallback(info)
+                ?? ReadFileIdentityPath(info)
                 ?? throw new InvalidOperationException("missing FileIdentity");
             path = path.TrimEnd('\0').Trim();
             if (string.IsNullOrEmpty(path))
@@ -706,6 +807,9 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
                         fetchCts.Token)
                     .GetAwaiter().GetResult();
                 TryPutHydrateCache(cacheKey, clear);
+                // What is on disk after hydration matches the vault: a later close without changes
+                // must not upload it again (that raced real edits into spurious conflict copies).
+                provider.RememberSynced(path, clear);
             }
 
             var offset = parameters.FetchData.RequiredFileOffset;
@@ -861,9 +965,9 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
     {
         try
         {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CryptoMako");
+            Diag(line);
+            // AppPaths honors the test isolation override, so tests never write the real log.
+            var dir = AppPaths.LocalDataDir;
             Directory.CreateDirectory(dir);
             var path = Path.Combine(dir, "fetch-diag.log");
             File.AppendAllText(path, DateTime.Now.ToString("s") + " " + line + Environment.NewLine);
@@ -1255,21 +1359,42 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
             return;
         if (!File.Exists(fsPath) || Directory.Exists(fsPath))
             return;
+        // Not (fully) on disk: nothing local can have changed (a write hydrates or truncates first).
+        // Reading it here would download the whole file inside the callback and hold it open, so a
+        // quick follow-up move/rename in Explorer failed with "file is being used by another process".
+        if (IsDehydrated(fsPath))
+        {
+            Diag("close dehydrated " + vaultPath);
+            return;
+        }
 
         byte[]? clear = null;
         Interlocked.Increment(ref provider._inFlightWriteBacks);
         var uploaded = false;
+        // One write-back per file at a time: one save can produce several closes (e.g. a read
+        // open, then the write), and parallel If-Match uploads of the same file turned a single
+        // save into a spurious "(Conflict from …)" copy.
+        var gate = provider.WriteBackLockFor(vaultPath);
+        gate.Wait();
         try
         {
-            clear = File.ReadAllBytes(fsPath);
-            var ok = TryWriteBackCleartext(provider.Session, vaultPath, clear);
-            if (ok)
+            clear = ReadAllBytesShared(fsPath);
+            if (provider.MatchesSynced(vaultPath, clear))
+            {
+                // Unchanged since the last hydrate/upload (read-only open, or a duplicate close).
+                uploaded = true;
+                TryMarkPlaceholderInSync(fsPath);
+                Diag("close unchanged " + vaultPath);
+            }
+            else if (TryWriteBackCleartext(provider.Session, vaultPath, clear))
             {
                 uploaded = true;
+                provider.RememberSynced(vaultPath, clear);
                 InvalidateHydrateCache(provider, vaultPath);
                 TryMarkPlaceholderInSync(fsPath);
+                Diag("close uploaded " + vaultPath);
             }
-            // No CfExecute ACK for CLOSE completion â€” fail-closed means do not mark durable/in-sync.
+            // No CfExecute ACK for CLOSE completion: fail-closed means do not mark durable/in-sync.
         }
         catch
         {
@@ -1277,6 +1402,7 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         }
         finally
         {
+            gate.Release();
             if (clear is not null)
                 CryptographicOperations.ZeroMemory(clear);
             if (uploaded) provider._dirtyFiles.TryRemove(fsPath, out _);
@@ -1376,6 +1502,14 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
 
     private string? ResolveVaultPathFromCallback(in CF_CALLBACK_INFO info)
     {
+        // The sync root mirrors the vault 1:1, so the item's current path is authoritative.
+        // FileIdentity is stamped at creation and goes stale after a rename or move (and for every
+        // child of a renamed folder), so it is only the fallback (e.g. a short-name path that does
+        // not map, or the sync root itself).
+        var mapped = TryMapFsPathToVaultCleartext(SyncRootPath, info.NormalizedPath, info.VolumeDosName);
+        if (mapped is not null)
+            return NormalizeVaultCleartextPath(mapped);
+
         var identity = ReadFileIdentityPath(info);
         if (!string.IsNullOrWhiteSpace(identity) && LooksLikeVaultCleartextIdentity(identity))
         {
@@ -1385,10 +1519,8 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
             return NormalizeVaultCleartextPath(norm);
         }
 
-        // Fallback: map NormalizedPath under sync root (REQUIRE_FULL_FILE_PATH → absolute).
-        // Sync root itself maps to null here — callers use ?? "/" for FETCH_PLACEHOLDERS.
-        var normalized = info.NormalizedPath;
-        return TryMapFsPathToVaultCleartext(SyncRootPath, normalized, info.VolumeDosName);
+        // Sync root itself maps to null here; callers use ?? "/" for FETCH_PLACEHOLDERS.
+        return null;
     }
 
     /// <summary>
@@ -1438,7 +1570,13 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         var provider = FromContext(info);
         var path = provider?.ResolveVaultPathFromCallback(info);
         var ok = TryDeleteFromVault(provider?.Session, path);
-        if (ok && provider is not null) InvalidateHydrateCache(provider, path);
+        if (ok && provider is not null)
+        {
+            InvalidateHydrateCache(provider, path);
+            provider.ForgetSynced(path);
+            if (path is not null) provider.InvalidateListCache(ParentVaultPath(path));
+        }
+        Diag("delete " + (path ?? "?") + " ok=" + ok);
         AckDelete(info, ok);
     }
 
@@ -1457,13 +1595,18 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
             to = TryMapFsPathToVaultCleartext(provider.SyncRootPath, target, info.VolumeDosName);
         }
         var ok = TryRenameInVault(provider?.Session, from, to);
-        if (ok && to is not null && provider is not null)
+        if (ok && provider is not null)
         {
-            // File still at pre-rename FS path during this callback â€” stamp new vault identity now.
-            var fsPath = provider.TryResolveAbsoluteFsPath(info);
-            if (fsPath is not null)
-                TryUpdatePlaceholderFileIdentity(fsPath, to);
+            InvalidateHydrateCache(provider, from);
+            provider.MoveSynced(from, to);
+            if (from is not null) provider.InvalidateListCache(ParentVaultPath(from));
+            if (to is not null) provider.InvalidateListCache(ParentVaultPath(to));
         }
+        // Do NOT open the item here to restamp its FileIdentity: it is mid-rename, and an oplocked
+        // open from inside the rename callback blocked until the CfAPI timeout ("The cloud operation
+        // was not completed before the time-out period expired"). Callbacks resolve the vault path
+        // from the item's current location instead (ResolveVaultPathFromCallback).
+        Diag("rename " + (from ?? "?") + " -> " + (to ?? "?") + " ok=" + ok);
         AckRename(info, ok);
     }
 
