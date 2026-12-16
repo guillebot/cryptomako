@@ -17,6 +17,8 @@ public sealed partial class MainWindow : Window
     private readonly MainViewModel _vm;
     private readonly AppWindow _appWindow;
     private bool _forceClose;
+    private bool _disconnectingExplorer;
+    private IntPtr _hwnd;
     private bool _syncingUi;
 
     public MainWindow(MainViewModel vm)
@@ -30,6 +32,7 @@ public sealed partial class MainWindow : Window
         SetTitleBar(AppTitleBar);
 
         var hwnd = WindowNative.GetWindowHandle(this);
+        _hwnd = hwnd;
         var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
         _appWindow = AppWindow.GetFromWindowId(windowId);
         _appWindow.Title = "CryptoMako";
@@ -53,8 +56,8 @@ public sealed partial class MainWindow : Window
         }
         catch { /* older builds / non-AppWindow title bar */ }
 
-        // 1.2.2 parity: the window is listed in the taskbar and Alt-Tab while it is open (hidden to tray otherwise).
-        _appWindow.IsShownInSwitchers = true;
+        // Always listed in the taskbar and Alt+Tab: the window is never hidden (X minimizes it).
+        _appWindow.IsShownInSwitchers = MainWindowVisibilityPolicy.ShownInSwitchers;
         BackupSourcesList.SelectionChanged += (_, _) => { if (!_syncingUi) RefreshBackupDestinationPicker(); };
         _appWindow.Closing += OnAppWindowClosing;
         _appWindow.Changed += OnAppWindowChanged;
@@ -221,7 +224,7 @@ public sealed partial class MainWindow : Window
 
         // Connect needs an unlocked vault and an idle (disconnected) viewer.
         ConnectExplorerButton.IsEnabled = unlocked && !explorer;
-        DisconnectExplorerButton.IsEnabled = explorer;
+        DisconnectExplorerButton.IsEnabled = explorer && !_disconnectingExplorer;
 
         LockAllButton.IsEnabled = _vm.UnlockedCount > 0;
         // Backup sources go to their own destination vault: Sync needs at least one unlocked vault.
@@ -501,36 +504,74 @@ public sealed partial class MainWindow : Window
 
     private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        if (_forceClose) return;
-        if (Application.Current is App { IsQuitting: true }) return;
+        var quitting = Application.Current is App { IsQuitting: true };
+        if (MainWindowVisibilityPolicy.OnCloseRequested(quitting, _forceClose) == MainWindowCloseAction.Close) return;
+        // X keeps the app running but never hides the window: minimize it to the taskbar instead.
         args.Cancel = true;
-        HideToTray();
+        MinimizeToTaskbar();
     }
 
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
     {
-        if (!args.DidPresenterChange) return;
-        if (_appWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized })
-            HideToTray();
+        // Minimized stays minimized on the taskbar (never hidden).
     }
 
-    private void HideToTray()
-    {
-        try { _appWindow.Hide(); }
-        catch { /* ignore */ }
-    }
-
-    internal void RestoreFromTray()
+    private void MinimizeToTaskbar()
     {
         try
         {
             if (_appWindow.Presenter is OverlappedPresenter op)
-                op.Restore();
+                op.Minimize();
+            else
+                ShowWindow(_hwnd, SwMinimize);
+        }
+        catch { /* ignore */ }
+    }
+
+    /// <summary>Tray click, "Open CryptoMako", or a second launch: show, un-minimize and foreground the window.</summary>
+    internal void RestoreFromTray()
+    {
+        try
+        {
             _appWindow.Show();
+            if (_appWindow.Presenter is OverlappedPresenter op && op.State == OverlappedPresenterState.Minimized)
+                op.Restore();
+            if (_hwnd != IntPtr.Zero)
+            {
+                if (IsIconic(_hwnd)) ShowWindow(_hwnd, SwRestore);
+                else if (!IsWindowVisible(_hwnd)) ShowWindow(_hwnd, SwShow);
+            }
             Activate();
+            if (_hwnd != IntPtr.Zero)
+            {
+                SetForegroundWindow(_hwnd);
+                // Foreground lock fallback: briefly mark topmost so the window comes to the front.
+                if (GetForegroundWindow() != _hwnd)
+                {
+                    SetWindowPos(_hwnd, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpShowWindow);
+                    SetWindowPos(_hwnd, HwndNoTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpShowWindow);
+                    SetForegroundWindow(_hwnd);
+                }
+            }
         }
         catch { Activate(); }
     }
+
+    private const int SwShow = 5;
+    private const int SwMinimize = 6;
+    private const int SwRestore = 9;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpShowWindow = 0x0040;
+    private static readonly IntPtr HwndTopmost = new(-1);
+    private static readonly IntPtr HwndNoTopmost = new(-2);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
 
     internal void CloseForQuit()
     {
@@ -1128,16 +1169,26 @@ public sealed partial class MainWindow : Window
 
     private async void OnDisconnectExplorer(object sender, RoutedEventArgs e)
     {
+        if (_disconnectingExplorer) return;
+        _disconnectingExplorer = true;
+        DisconnectExplorerButton.IsEnabled = false;
         try
         {
             if (Application.Current is not App app)
                 throw new InvalidOperationException("Desktop App host not ready");
-            UiNote("Disconnecting Explorer viewer…");
-            await app.DisconnectExplorerManualAsync();
-            UiNote("Explorer viewer disconnected");
+            UiNote("Disconnecting CfAPI Explorer viewer…");
+            var result = await app.DisconnectExplorerManualAsync();
+            UiNote(result == ExplorerDisconnectResult.TimedOut
+                ? "Explorer disconnect is taking long — finishing in the background"
+                : "Explorer viewer disconnected");
             RefreshStatusStrip();
         }
         catch (Exception ex) { VmLog(ex); }
+        finally
+        {
+            _disconnectingExplorer = false;
+            RefreshCommandEnablement();
+        }
     }
 
 

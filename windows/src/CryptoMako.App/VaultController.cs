@@ -209,10 +209,54 @@ public sealed class VaultController : INotifyPropertyChanged, IAsyncDisposable
         }
     }
 
-    /// <summary>Lock High for this vault: disconnect the Explorer viewer, drop the session. Never wipes saved secrets.</summary>
-    public Task LockSessionAsync(bool clearWantUnlocked = true)
+    /// <summary>How long Lock / Disconnect Explorer waits for CfDisconnectSyncRoot before carrying on.</summary>
+    public TimeSpan ExplorerDisconnectTimeout { get; set; } = ExplorerDisconnect.DefaultTimeout;
+
+    /// <summary>Disconnects the bound viewer (called on a thread-pool thread).</summary>
+    private void DisconnectBoundViewer(IExplorerViewer viewer)
     {
-        DisconnectExplorerViewer();
+        try
+        {
+            if (viewer.IsConnected)
+            {
+                viewer.Disconnect();
+                Log("CfAPI viewer disconnected");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("CfAPI disconnect: " + ex.Message.Replace('\n', ' '));
+        }
+    }
+
+    /// <summary>
+    /// Disconnect the soft CfAPI viewer off the caller's thread, waiting at most
+    /// <see cref="ExplorerDisconnectTimeout"/>. A stalled CfDisconnectSyncRoot no longer freezes the UI;
+    /// the binding is cleared either way and a late disconnect finishes in the background.
+    /// </summary>
+    public async Task<ExplorerDisconnectResult> DisconnectExplorerViewerAsync(TimeSpan? timeout = null)
+    {
+        var viewer = _explorerViewer;
+        if (viewer is null) return ExplorerDisconnectResult.NotConnected;
+        ExplorerDisconnectResult result;
+        if (!viewer.IsConnected)
+            result = ExplorerDisconnectResult.NotConnected;
+        else
+        {
+            result = await ExplorerDisconnect.RunAsync(() => DisconnectBoundViewer(viewer), timeout ?? ExplorerDisconnectTimeout)
+                .ConfigureAwait(false);
+            if (result == ExplorerDisconnectResult.TimedOut)
+                Log($"CfAPI disconnect still running after {(timeout ?? ExplorerDisconnectTimeout).TotalSeconds:0} s; continuing without waiting");
+        }
+        if (ReferenceEquals(_explorerViewer, viewer))
+            ExplorerViewer = null;
+        return result;
+    }
+
+    /// <summary>Lock High for this vault: disconnect the Explorer viewer, drop the session. Never wipes saved secrets.</summary>
+    public async Task LockSessionAsync(bool clearWantUnlocked = true)
+    {
+        await DisconnectExplorerViewerAsync().ConfigureAwait(false);
         var had = _session is not null;
         _session?.Dispose();
         _session = null;
@@ -224,7 +268,6 @@ public sealed class VaultController : INotifyPropertyChanged, IAsyncDisposable
         OnPropertyChanged(nameof(IsUnlocked));
         OnPropertyChanged(nameof(StateLabel));
         if (had) Log("locked");
-        return Task.CompletedTask;
     }
 
     // ---- connectivity / automatic connect --------------------------------

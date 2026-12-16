@@ -9,6 +9,8 @@ namespace CryptoMako.Desktop;
 
 public partial class App : Application
 {
+    private const int SmCxSmallIcon = 49;
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
     private MainViewModel? _vm;
     /// <summary>One soft CfAPI Explorer location per vault (multi-vault, 1.2.4).</summary>
     private readonly Dictionary<VaultController, ExplorerViewerController> _explorers = new();
@@ -19,6 +21,10 @@ public partial class App : Application
     private TaskbarIcon? _tray;
     private MenuFlyout? _trayMenu;
     private bool _isQuitting;
+    private System.Drawing.Icon? _trayIcon;
+
+    /// <summary>Single-instance guard owned by <see cref="Program"/> (null if the guard failed).</summary>
+    internal static SingleInstanceGuard? SingleInstance { get; set; }
 
     public App()
     {
@@ -40,10 +46,25 @@ public partial class App : Application
         _vm.VaultStateChanged += OnVaultStateChanged;
         RefreshTray();
         _mainWindow.Activate();
+        StartSingleInstanceListener();
         // Launch cleanup unregisters + deletes leftover local copies (slow for a big mirrored tree):
         // run it off the UI thread, and only then start auto-connect so the two never race.
         _ = Task.Run(CleanUpRemovedVaultsAtLaunch).ContinueWith(
             _ => _vm!.InitializeConnectivityAsync(), TaskScheduler.Default).Unwrap();
+    }
+
+    /// <summary>Another launch happened: bring this instance's main window back (from minimized or behind).</summary>
+    private void StartSingleInstanceListener()
+    {
+        var guard = SingleInstance;
+        var window = _mainWindow;
+        if (guard is null || window is null || !guard.IsPrimary) return;
+        guard.StartActivationListener(() =>
+            window.DispatcherQueue.TryEnqueue(() =>
+            {
+                try { window.RestoreFromTray(); }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine("single-instance activate: " + ex); }
+            }));
     }
 
     internal MainViewModel? ViewModel => _vm;
@@ -96,34 +117,60 @@ public partial class App : Application
         {
             ToolTipText = "CryptoMako",
             ContextFlyout = _trayMenu,
-            MenuActivation = H.NotifyIcon.Core.PopupActivationMode.LeftOrRightClick,
+            // Right-click opens the menu; left-click / double-click bring the main window back.
+            MenuActivation = H.NotifyIcon.Core.PopupActivationMode.RightClick,
         };
 
         // Unpackaged host: never use ms-appx:/// — missing packaged resource maps to
         // COM 0x80070002 (FILE_NOT_FOUND) and can tear down the process after Activate.
+        // Unpackaged: load the .ico synchronously as a native icon. IconSource (BitmapImage) decodes
+        // asynchronously, so ForceCreate() could register the tray icon before any image existed.
         try
         {
-            var assets = Path.Combine(AppContext.BaseDirectory, "Assets");
-            var ico = Path.Combine(assets, "tray.ico");
-            var png = Path.Combine(assets, "tray-windows.png");
-            if (File.Exists(ico))
-                _tray.IconSource = new BitmapImage(new Uri(ico));
-            else if (File.Exists(png))
-                _tray.IconSource = new BitmapImage(new Uri(png));
+            var iconPath = TrayIconAssets.ResolveIconPath(AppContext.BaseDirectory);
+            if (iconPath is not null)
+            {
+                var side = GetSystemMetrics(SmCxSmallIcon);
+                var size = side > 0 ? new System.Drawing.Size(side, side) : new System.Drawing.Size(16, 16);
+                _trayIcon = new System.Drawing.Icon(iconPath, size);
+                _tray.Icon = _trayIcon;
+            }
+            else
+            {
+                var exe = Environment.ProcessPath;
+                if (!string.IsNullOrEmpty(exe))
+                {
+                    _trayIcon = System.Drawing.Icon.ExtractAssociatedIcon(exe);
+                    if (_trayIcon is not null) _tray.Icon = _trayIcon;
+                }
+            }
         }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine("tray icon: " + ex);
+            _vm?.LogLine("tray icon: " + ex.Message.Replace('\n', ' '));
         }
 
         _tray.LeftClickCommand = new RelayCommand(ShowMainWindow);
+        _tray.DoubleClickCommand = new RelayCommand(ShowMainWindow);
         try
         {
             _tray.ForceCreate();
+            try
+            {
+                if (_tray.TrayIcon is { } core)
+                {
+                    if (core.Icon == IntPtr.Zero && _trayIcon is not null) core.UpdateIcon(_trayIcon.Handle);
+                    core.Visibility = H.NotifyIcon.Core.IconVisibility.Visible;
+                }
+            }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine("tray visibility: " + ex); }
+            _vm?.LogLine($"tray icon created={_tray.IsCreated} icon={(_tray.TrayIcon?.Icon ?? IntPtr.Zero) != IntPtr.Zero}");
         }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine("tray ForceCreate: " + ex);
+            _vm?.LogLine("tray icon failed: " + ex.Message.Replace('\n', ' '));
             try { _tray.Dispose(); } catch { /* ignore */ }
             _tray = null;
         }
@@ -324,35 +371,30 @@ public partial class App : Application
         _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
     }
 
-    /// <summary>Disconnect Explorer button: shell disconnect/unregister runs on the thread pool (it hung the UI).</summary>
-    internal Task DisconnectExplorerManualAsync()
+    /// <summary>Disconnect Explorer button: CfAPI disconnect + unregister off the UI thread with an 8 s timeout (never freezes the window).</summary>
+    internal async Task<ExplorerDisconnectResult> DisconnectExplorerManualAsync()
     {
-        if (_vm is null) return Task.CompletedTask;
+        if (_vm is null) return ExplorerDisconnectResult.NotConnected;
         var vault = _vm.Selected;
-        if (!TryGetExplorer(vault, out var explorer))
+        var result = ExplorerDisconnectResult.NotConnected;
+        if (TryGetExplorer(vault, out var explorer))
         {
-            RefreshTray();
-            _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
-            return Task.CompletedTask;
-        }
-        return Task.Run(() =>
-        {
-            try { explorer.Disconnect(); } catch { /* ignore */ }
             try
             {
-                explorer.Shutdown();
-                _vm?.LogLine($"[{vault.Name}] CfAPI Explorer disconnected + unregistered (no dead Explorer pin)");
+                result = await explorer.ShutdownAsync();
+                _vm.LogLine(result == ExplorerDisconnectResult.TimedOut
+                    ? $"[{vault.Name}] CfAPI disconnect is taking long (still finishing in the background); sync root unregistered"
+                    : $"[{vault.Name}] CfAPI Explorer disconnected + unregistered (no dead Explorer pin)");
             }
             catch (Exception ex)
             {
-                _vm?.LogLine("CfAPI disconnect scrub: " + ex.Message.Replace('\n', ' '));
+                _vm.LogLine("CfAPI disconnect scrub: " + ex.Message.Replace('\n', ' '));
+                result = ExplorerDisconnectResult.Failed;
             }
-            _mainWindow?.DispatcherQueue.TryEnqueue(() =>
-            {
-                RefreshTray();
-                _mainWindow?.RefreshStatusStrip();
-            });
-        });
+        }
+        RefreshTray();
+        _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
+        return result;
     }
 
     internal string SyncRootPathFor(VaultController vault) => ExplorerFor(vault).SyncRootPath;
@@ -395,7 +437,8 @@ public partial class App : Application
                 ? Task.FromResult(LockRemovalChoice.LockKeepingOnPc)
                 : _mainWindow.AskLockRemovalPendingAsync(vault.Name, pending, purpose),
             LockSession = () => vault.LockSessionAsync(),
-            RemoveLocation = () => Task.FromResult(explorer.RemoveLocation(session)),
+            // Off the UI thread: removal disconnects CfAPI first, which can stall on pending callbacks.
+            RemoveLocation = () => Task.Run(() => explorer.RemoveLocation(session)),
             // Keep the controller (provider already released by RemoveLocation) so its gate keeps
             // serializing the next connect against any shell work still finishing.
             ClearCaches = () => Task.CompletedTask,

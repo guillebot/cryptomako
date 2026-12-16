@@ -528,13 +528,27 @@ internal sealed class ExplorerViewerController : IDisposable
         }
     }
 
+    /// <summary>
+    /// Same as <see cref="Disconnect"/>, but CfDisconnectSyncRoot runs on the thread pool with a timeout,
+    /// so a stalled CfAPI callback never freezes the WinUI thread. Serialized with connect / unregister
+    /// by the per-vault shell gate.
+    /// </summary>
+    public async Task<ExplorerDisconnectResult> DisconnectAsync(TimeSpan? timeout = null)
+    {
+        if (_vault.ExplorerViewer is null && (_provider is null || !_provider.IsConnected))
+            return ExplorerDisconnectResult.NotConnected;
+        return await ExplorerDisconnect.RunAsync(Disconnect, timeout).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Off-UI-thread <see cref="Shutdown"/>: disconnect + unregister + dispose on the thread pool, bounded by
+    /// the timeout (a stalled CfDisconnectSyncRoot keeps finishing in the background). Serialized with
+    /// connect / unregister by the per-vault shell gate.
+    /// </summary>
+    public Task<ExplorerDisconnectResult> ShutdownAsync(TimeSpan? timeout = null) =>
+        ExplorerDisconnect.RunAsync(Shutdown, timeout);
+
     /// <summary>Disconnect, unregister, dispose provider (process exit / explicit tear-down).</summary>
-    /// <summary>Disconnect + unregister on the thread pool; completes when the shell work is done.</summary>
-    public Task ShutdownAsync() => ShellWork.RunOffCallerAsync(Shutdown);
-
-    /// <summary>Disconnect + clear VM binding on the thread pool (CfDisconnectSyncRoot can block on a stuck callback).</summary>
-    public Task DisconnectAsync() => ShellWork.RunOffCallerAsync(Disconnect);
-
     public void Shutdown()
     {
         _shellGate.Wait();
