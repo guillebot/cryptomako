@@ -141,6 +141,6 @@ final class LockRemovalTests: XCTestCase {
     func testFinderCacheFilesExcludeLockAndBackupState() {
         let files = VaultStateFiles(suffix: "v1", directory: URL(fileURLWithPath: "/tmp/group"))
         let names = files.finderCacheFiles.map(\.lastPathComponent)
-        XCTAssertEqual(Set(names), ["capability-refresh-v2-v1.json", "capability-refresh-items-v1.json"])
+        XCTAssertEqual(Set(names), ["capability-refresh-v2-v1.json", "capability-refresh-items-v1.json", "fileprovider-remote-changes-v1.json"])
     }
 }

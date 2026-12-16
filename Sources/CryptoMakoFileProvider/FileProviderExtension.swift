@@ -19,12 +19,20 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     private let domain: NSFileProviderDomain
     private let index: VaultIndex
     private let refresher: CapabilityRefresher
+    private let tracker: RemoteChangeTracker
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         self.index = VaultIndex(domainIdentifier: domain.identifier.rawValue)
         self.refresher = CapabilityRefresher(domain: domain)
+        self.tracker = RemoteChangeTracker(
+            domain: domain,
+            url: VaultProfilesStore.stateFiles(forDomainIdentifier: domain.identifier.rawValue).remoteChanges
+        )
         super.init()
+        // Remote changes (other devices) reach Finder only through the working set:
+        // poll while this process lives (see RemotePollPolicy).
+        Task { [tracker] in await tracker.startPolling() }
         // Ask fileproviderd for working-set changes once per launch. A no-op when
         // the anchor is current; after an upgrade it starts the capability refresh
         // for items the system already stores (see WorkingSetRefresh).
@@ -43,6 +51,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     }
 
     func invalidate() {
+        Task { [tracker] in await tracker.stopPolling() }
         Task { await index.invalidate() }
     }
 
@@ -53,7 +62,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         request: NSFileProviderRequest,
         completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void
     ) -> Progress {
-        run { [domain, index] in
+        run { [domain, index, tracker] in
             // System containers are not vault nodes; returning noSuchItem here
             // breaks trash / working-set bookkeeping and contributes to Finder -36.
             if identifier == .trashContainer {
@@ -71,6 +80,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             case .root:
                 completionHandler(VaultItem.root(displayName: domain.displayName), nil)
             case .directory(let dirId, let knownParent):
+                await tracker.touch(dirId: dirId)
                 let info = try await index.directoryInfo(dirId: dirId, hintParent: knownParent)
                 guard let info else {
                     throw NSFileProviderError(.noSuchItem)
@@ -91,6 +101,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     nil
                 )
             case .file(let parentDirId, let cipherName):
+                await tracker.touch(dirId: parentDirId)
                 guard let node = try await index.file(parentDirId: parentDirId, cipherName: cipherName) else {
                     throw NSFileProviderError(.noSuchItem)
                 }
@@ -156,20 +167,22 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             return EmptyVaultEnumerator()
         }
         if containerItemIdentifier == .workingSet {
-            return WorkingSetEnumerator(refresher: refresher, index: index, domainDisplayName: domain.displayName)
+            return WorkingSetEnumerator(refresher: refresher, index: index, domainDisplayName: domain.displayName, tracker: tracker)
         }
         switch ItemID.parse(containerItemIdentifier) {
         case .root:
             return VaultEnumerator(
                 dirId: "",
                 containerIdentifier: .rootContainer,
-                index: index
+                index: index,
+                tracker: tracker
             )
         case .directory(let dirId, _):
             return VaultEnumerator(
                 dirId: dirId,
                 containerIdentifier: containerItemIdentifier,
-                index: index
+                index: index,
+                tracker: tracker
             )
         default:
             throw NSFileProviderError(.noSuchItem)

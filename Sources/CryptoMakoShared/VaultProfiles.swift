@@ -49,6 +49,8 @@ public struct VaultStateFiles: Sendable, Equatable {
     public var capabilityRefresh: URL? { url(base: "capability-refresh-v2") }
     public var capabilityItems: URL? { url(base: "capability-refresh-items") }
     public var backupSyncState: URL? { url(base: "backup-sync-state") }
+    /// What the File Provider last reported per folder (remote change polling).
+    public var remoteChanges: URL? { url(base: "fileprovider-remote-changes") }
 
     public var secretKeyAccount: String {
         suffix.map { "\(AppIdentifiers.secretKeyAccount).\($0)" } ?? AppIdentifiers.secretKeyAccount
@@ -60,14 +62,14 @@ public struct VaultStateFiles: Sendable, Equatable {
 
     /// Every app-group file this vault owns (for removal of a vault).
     public var allFiles: [URL] {
-        [lockState, capabilityRefresh, capabilityItems, backupSyncState].compactMap { $0 }
+        [lockState, capabilityRefresh, capabilityItems, backupSyncState, remoteChanges].compactMap { $0 }
     }
 
     /// Per-domain caches that describe what Finder had (cleartext names of materialized
     /// items, capability-refresh progress). Cleared when "Remove from Mac when locked"
     /// removes the domain; lock state and Backup bookkeeping are kept.
     public var finderCacheFiles: [URL] {
-        [capabilityRefresh, capabilityItems].compactMap { $0 }
+        [capabilityRefresh, capabilityItems, remoteChanges].compactMap { $0 }
     }
 }
 
