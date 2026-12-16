@@ -46,12 +46,23 @@ public struct DirectoryDiff: Equatable, Sendable {
 
 public enum RemoteChangeDiff {
     /// Version string of a folder child. Anything Finder shows must be in it.
+    /// Names are stored hashed: the ledger never holds cleartext file names (1.2.10).
     public static func fileVersion(name: String, eTag: String?, size: Int64?) -> String {
-        "f|\(eTag ?? "-")|\(size.map(String.init) ?? "-")|\(name)"
+        "f|\(eTag ?? "-")|\(size.map(String.init) ?? "-")|\(nameHash(name))"
     }
 
     public static func directoryVersion(name: String) -> String {
-        "d|\(name)"
+        "d|\(nameHash(name))"
+    }
+
+    /// 64-bit FNV-1a of the UTF-8 name, hex. Change detection only, not a security hash.
+    public static func nameHash(_ name: String) -> String {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for b in name.utf8 {
+            h ^= UInt64(b)
+            h = h &* 0x0000_0100_0000_01b3
+        }
+        return String(h, radix: 16)
     }
 
     /// Pure diff of one folder: what the system knows vs. a fresh remote listing.

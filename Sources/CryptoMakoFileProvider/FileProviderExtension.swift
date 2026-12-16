@@ -33,6 +33,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         // Remote changes (other devices) reach Finder only through the working set:
         // poll while this process lives (see RemotePollPolicy).
         Task { [tracker] in await tracker.startPolling() }
+        // Leftover cleartext/ciphertext temp files from an interrupted transfer (age-gated
+        // so a transfer of another domain in this process is never touched).
+        Task.detached { NoTracesTempFiles.sweep(othersBusy: true) }
         // Ask fileproviderd for working-set changes once per launch. A no-op when
         // the anchor is current; after an upgrade it starts the capability refresh
         // for items the system already stores (see WorkingSetRefresh).
@@ -133,7 +136,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             let session = try await index.session()
             let destination = FileManager.default.temporaryDirectory
                 .appendingPathComponent("cryptomako-\(UUID().uuidString)")
-            try await session.fetch(node: node, to: destination)
+            do {
+                try await session.fetch(node: node, to: destination)
+            } catch {
+                // Never leave a partial cleartext download behind.
+                try? FileManager.default.removeItem(at: destination)
+                throw error
+            }
             // Cleartext size on disk — not ciphertext `node.size`.
             let size = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? (node.size ?? 0)
             TransferMetrics.recordDownload(bytes: size, vaultID: session.metricsVaultID)

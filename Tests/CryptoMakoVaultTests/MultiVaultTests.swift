@@ -55,7 +55,12 @@ final class MultiVaultTests: XCTestCase {
 
     private func assertLegacyFilesUnchanged(_ before: [String: Data], file: StaticString = #filePath, line: UInt = #line) throws {
         for (name, data) in before {
-            let now = try Data(contentsOf: dir.appendingPathComponent(name))
+            // 1.2.10 moves Finder caches into finder-cache/ (Time Machine excluded), unchanged.
+            var url = dir.appendingPathComponent(name)
+            if !FileManager.default.fileExists(atPath: url.path) {
+                url = dir.appendingPathComponent(VaultStateFiles.cacheDirectoryName).appendingPathComponent(name)
+            }
+            let now = try Data(contentsOf: url)
             XCTAssertEqual(now, data, "\(name) must not be rewritten by migration", file: file, line: line)
         }
     }
