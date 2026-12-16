@@ -74,7 +74,7 @@
     <!-- Spacer row kept for layout stability (status lives in top bar now). -->
     <Border Grid.Row="1" Height="0" Margin="0" />
 
-    <Pivot Grid.Row="2">
+    <Pivot x:Name="MainPivot" Grid.Row="2">
       <PivotItem Header="Vault">
         <Grid Margin="0,8,0,0">
           <Grid.RowDefinitions>
@@ -212,6 +212,18 @@
               </StackPanel>
 
               <TextBlock x:Name="RemoteHintText" Foreground="OrangeRed" FontWeight="SemiBold" />
+
+              <!-- macOS parity: "List root" / "List recursive" on the vault (ContentView). -->
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button x:Name="ListRootButton" Content="List root" Click="OnListRoot" IsEnabled="False"
+                        ToolTipService.ToolTip="Show the files and folders in the top level of the unlocked vault" />
+                <Button x:Name="ListRecursiveButton" Content="List recursive" Click="OnListRecursive" IsEnabled="False"
+                        ToolTipService.ToolTip="Show every file and folder in the unlocked vault (up to 2000 entries)" />
+                <TextBlock x:Name="ListingCountText" VerticalAlignment="Center" Opacity="0.7" FontSize="12" />
+              </StackPanel>
+              <TextBox x:Name="ListingBox" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                       FontFamily="Consolas" Height="160" Visibility="Collapsed"
+                       ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.HorizontalScrollBarVisibility="Auto" />
             </StackPanel>
           </ScrollViewer>
 
