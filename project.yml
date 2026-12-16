@@ -118,6 +118,25 @@ targets:
         # it. Resolves to nothing until DEVELOPMENT_TEAM is set.
         NSExtensionFileProviderDocumentGroup: $(AppIdentifierPrefix)group.net.gschimmel.cryptomako
 
+  # Opt-in Finder end-to-end tests (scripts/finder-e2e.sh). Skipped unless CRYPTOMAKO_E2E=1.
+  CryptoMakoFinderE2ETests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/CryptoMakoFinderE2E
+    dependencies:
+      - package: CryptoMako
+        product: CryptoMakoVault
+      - package: CryptoMako
+        product: CryptoMakoS3
+      - package: CryptoMako
+        product: CryptoMakoShared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.gschimmel.cryptomako.FinderE2ETests
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+
 schemes:
   CryptoMako:
     build:
@@ -126,3 +145,11 @@ schemes:
         CryptoMakoFileProvider: all
     run:
       config: Debug
+
+  CryptoMakoFinderE2ETests:
+    build:
+      targets:
+        CryptoMakoFinderE2ETests: [test]
+    test:
+      targets:
+        - CryptoMakoFinderE2ETests
