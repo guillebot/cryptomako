@@ -16,7 +16,13 @@ public sealed class Cryptor : IDisposable
     public const int FileHeaderSize = NonceLen + FileHeaderPayloadSize + TagLen;
 
     private readonly Masterkey _masterkey;
-    private readonly AesSiv _siv;
+    // AesSiv (and the AesCmac inside it) keeps per-operation state, so one instance must not be
+    // used by two threads at once. Backup Sync uploads and CfAPI callbacks run in parallel on the
+    // same session. Each thread gets its own AesSiv, created on first use.
+    private readonly ThreadLocal<AesSiv> _siv;
+    private readonly List<AesSiv> _sivInstances = new();
+    private readonly object _sivInstancesLock = new();
+    private volatile bool _disposed;
     private readonly bool _ownsMasterkey;
 
     public Cryptor(Masterkey masterkey, bool ownsMasterkey = false)
@@ -24,9 +30,21 @@ public sealed class Cryptor : IDisposable
         _masterkey = masterkey;
         _ownsMasterkey = ownsMasterkey;
         // SivKey allocates aes||mac copy ? zero after AesSiv takes its own key material.
-        var sivKey = masterkey.SivKey;
-        try { _siv = new AesSiv(sivKey); }
-        finally { CryptographicOperations.ZeroMemory(sivKey); }
+        _siv = new ThreadLocal<AesSiv>(() =>
+        {
+            var sivKey = _masterkey.SivKey;
+            try
+            {
+                var siv = new AesSiv(sivKey);
+                lock (_sivInstancesLock)
+                {
+                    if (_disposed) { siv.Dispose(); throw new ObjectDisposedException(nameof(Cryptor)); }
+                    _sivInstances.Add(siv);
+                }
+                return siv;
+            }
+            finally { CryptographicOperations.ZeroMemory(sivKey); }
+        });
     }
 
     public static Cryptor CreateWorker(Masterkey shared) =>
@@ -35,7 +53,7 @@ public sealed class Cryptor : IDisposable
     public string EncryptDirId(ReadOnlySpan<byte> dirId)
     {
         var ciphertext = new byte[dirId.Length + 16];
-        _siv.Encrypt(dirId.ToArray(), ciphertext);
+        Siv.Encrypt(dirId.ToArray(), ciphertext);
         return Base32Rfc4648.Encode(SHA1.HashData(ciphertext));
     }
 
@@ -46,8 +64,8 @@ public sealed class Cryptor : IDisposable
         VaultName.Validate(normalized);
         var clear = Encoding.UTF8.GetBytes(normalized);
         var ciphertext = new byte[clear.Length + 16];
-        _siv.Encrypt(clear, ciphertext, dirId.ToArray());
-        return EncodingUtil.ToBase64Url(ciphertext);
+        Siv.Encrypt(clear, ciphertext, dirId.ToArray());
+        return EncodingUtil.ToBase64UrlPadded(ciphertext);
     }
 
     public string DecryptFileName(string ciphertextName, ReadOnlySpan<byte> dirId)
@@ -56,7 +74,7 @@ public sealed class Cryptor : IDisposable
         if (ciphertext.Length < 16)
             throw new CryptographicException("ciphertext name too short");
         var plaintext = new byte[ciphertext.Length - 16];
-        _siv.Decrypt(ciphertext, plaintext, dirId.ToArray());
+        Siv.Decrypt(ciphertext, plaintext, dirId.ToArray());
         var name = Encoding.UTF8.GetString(plaintext);
         // Authentic is not safe: refuse "..", separators and control characters.
         VaultName.Validate(name);
@@ -209,8 +227,24 @@ public sealed class Cryptor : IDisposable
         }
     }
 
+    private AesSiv Siv
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _siv.Value!;
+        }
+    }
+
     public void Dispose()
     {
+        lock (_sivInstancesLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            foreach (var siv in _sivInstances) siv.Dispose();
+            _sivInstances.Clear();
+        }
         _siv.Dispose();
         if (_ownsMasterkey)
             _masterkey.Dispose();

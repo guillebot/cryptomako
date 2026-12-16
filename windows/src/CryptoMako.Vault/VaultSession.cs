@@ -305,6 +305,7 @@ public sealed partial class VaultSession : IAsyncDisposable, IDisposable
             }
         }
 
+        nodes = DedupePaddingForms(nodes);
         nodes.Sort((a, b) => string.Compare(a.CleartextName, b.CleartextName, StringComparison.Ordinal));
         return nodes;
     }

@@ -23,6 +23,19 @@ internal static class EncodingUtil
             .Replace('/', '_');
     }
 
+    /// <summary>
+    /// base64url WITH '=' padding, as the Cryptomator format and macOS/Linux use for encrypted
+    /// file names. (ToBase64Url strips padding and stays in use for JWTs.)
+    /// </summary>
+    public static string ToBase64UrlPadded(ReadOnlySpan<byte> data)
+    {
+        return Convert.ToBase64String(data)
+            .Replace('+', '-')
+            .Replace('/', '_');
+    }
+
+    /// <summary>True when a base64url ciphertext name carries no '=' padding (written by older Windows builds).</summary>
+    public static bool IsUnpaddedBase64Url(string s) => !s.EndsWith('=');
     public static byte[] Concat(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
     {
         var result = new byte[a.Length + b.Length];

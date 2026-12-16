@@ -75,6 +75,22 @@ public sealed partial class VaultSession
         using (var worker = MakeWorkerCryptor())
             ciphertext = worker.EncryptContent(cleartextContents);
 
+        // Existing entry (padded, or unpadded from older Windows builds): write to its own key.
+        var existingNode = await FindExistingAsync(parentDirId, name, ct).ConfigureAwait(false);
+        if (existingNode is { Kind: NodeKind.File })
+        {
+            await _store.PutObjectAsync(existingNode.CiphertextKey, ciphertext, ct).ConfigureAwait(false);
+            return new VaultNode
+            {
+                CleartextName = name,
+                Kind = NodeKind.File,
+                CipherName = existingNode.CipherName,
+                ParentDirId = parentDirId,
+                CiphertextKey = existingNode.CiphertextKey,
+                Size = ciphertext.Length,
+            };
+        }
+
         string ciphertextKey;
         string displayCipherName;
         if (prepared.encName.Length > Metadata.ShorteningThreshold)
