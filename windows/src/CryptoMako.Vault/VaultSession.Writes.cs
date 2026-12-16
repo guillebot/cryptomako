@@ -40,7 +40,8 @@ public sealed partial class VaultSession
         if (prepared.shortened)
             await _store.PutObjectAsync(prepared.folderPrefix + "name.c9s", Encoding.UTF8.GetBytes(prepared.encName), ct);
         await _store.PutObjectAsync(prepared.dirMarkerKey, idData, ct);
-        await _store.PutObjectAsync(prepared.dirIdKey, idData, ct);
+        // dirid.c9r backup: encrypted dir id, same call as the root backup (encrypted empty).
+        await _store.PutObjectAsync(prepared.dirIdKey, EncryptDirIdBackup(childDirId), ct);
 
         return new VaultNode
         {
