@@ -151,12 +151,50 @@ public sealed class VaultProfilesStore
             || !string.IsNullOrWhiteSpace(settings.AccessKey) || !string.IsNullOrWhiteSpace(settings.LocalVaultPath);
     }
 
-    /// <summary>Settings to connect with; vault #1 follows settings.json live.</summary>
+    /// <summary>
+    /// Settings to connect with. vaults.json is the source of truth for every vault, vault #1
+    /// (usesLegacyStorage) included. settings.json is only a fallback for a vault #1 whose
+    /// vaults.json entry has no connection values yet (written by an older build, which saved
+    /// vault #1 to settings.json only).
+    /// </summary>
     public static VaultSettings SettingsFor(VaultProfile profile, string? legacySettingsPath)
     {
-        if (profile.UsesLegacyStorage && !string.IsNullOrEmpty(legacySettingsPath) && TryLegacy(legacySettingsPath, out var live))
+        if (profile.UsesLegacyStorage && !HasConnectionValues(profile.Settings)
+            && !string.IsNullOrEmpty(legacySettingsPath) && TryLegacy(legacySettingsPath, out var live))
             return live;
         return profile.Settings;
+    }
+
+    private static bool HasConnectionValues(VaultSettings s) =>
+        !string.IsNullOrWhiteSpace(s.Endpoint) || !string.IsNullOrWhiteSpace(s.Bucket)
+        || !string.IsNullOrWhiteSpace(s.AccessKey) || !string.IsNullOrWhiteSpace(s.LocalVaultPath);
+
+    /// <summary>
+    /// Vault #1 saved by older builds lives in settings.json, and its copy inside vaults.json can be
+    /// stale (monster: vaults.json accessKey "" while settings.json had the key). Copies the live
+    /// settings.json values into that vault's vaults.json entry, in memory. Returns true when
+    /// something changed, so the caller can save vaults.json. Never modifies settings.json.
+    /// </summary>
+    public static bool AdoptLegacySettings(VaultProfilesStore store, string? legacySettingsPath)
+    {
+        if (store.LoadError is not null) return false;
+        if (string.IsNullOrEmpty(legacySettingsPath) || !TryLegacy(legacySettingsPath, out var live)) return false;
+        var changed = false;
+        foreach (var p in store.Profiles.Where(p => p.UsesLegacyStorage))
+        {
+            // settings.json without an access key never blanks one already in vaults.json.
+            if (string.IsNullOrWhiteSpace(live.AccessKey) && !string.IsNullOrWhiteSpace(p.Settings.AccessKey)) continue;
+            var adopted = live.Clone();
+            adopted.NormalizeForSave();
+            var current = p.Settings.Clone();
+            current.NormalizeForSave();
+            if (adopted.Serialize() == current.Serialize()) continue;
+            // Keep keys of other platforms that vaults.json already carries.
+            adopted.ExtraKeys ??= p.Settings.ExtraKeys;
+            p.Settings = adopted;
+            changed = true;
+        }
+        return changed;
     }
 
     /// <summary>
@@ -324,9 +362,17 @@ public sealed class VaultProfilesStore
 /// <summary>Per-vault secret accounts and lookup.</summary>
 public static class VaultSecrets
 {
-    /// <summary>Persistent account: unsuffixed for vault #1 (legacy), else <c>ACCOUNT.&lt;id&gt;</c> like the macOS Keychain.</summary>
+    /// <summary>
+    /// Persistent account: <c>ACCOUNT.&lt;id&gt;</c> for every vault, like the macOS Keychain.
+    /// Vault #1 (usesLegacyStorage) used the unsuffixed account; that stays as a read fallback
+    /// and is copied to the per-vault account by <see cref="MigrateLegacySecrets"/>.
+    /// Before any vault exists (profile null) the unsuffixed account is used.
+    /// </summary>
     public static string Account(string baseAccount, VaultProfile? profile) =>
-        profile is null || profile.UsesLegacyStorage ? baseAccount : $"{baseAccount}.{profile.Id}";
+        profile is null ? baseAccount : $"{baseAccount}.{profile.Id}";
+
+    /// <summary>The unsuffixed account vault #1 used before per-vault accounts.</summary>
+    public static string LegacyAccount(string baseAccount) => baseAccount;
 
     /// <summary>Per-vault env override, e.g. CRYPTOMAKO_PASSWORD_WORK_PHOTOS.</summary>
     public static string EnvName(string baseAccount, VaultProfile profile)
@@ -363,17 +409,84 @@ public static class VaultSecrets
         }
         var stored = store.GetSecret(Account(baseAccount, profile));
         if (!string.IsNullOrEmpty(stored)) return stored;
+        if (profile is { UsesLegacyStorage: true })
+        {
+            // Not migrated yet: vault #1's secret is still under the unsuffixed account.
+            var legacy = store.GetSecret(LegacyAccount(baseAccount));
+            if (!string.IsNullOrEmpty(legacy)) return legacy;
+        }
         var env = Environment.GetEnvironmentVariable(baseAccount);
         return string.IsNullOrEmpty(env) ? null : env;
     }
 
-    public static void Set(ISecretStore store, string baseAccount, VaultProfile? profile, string value) =>
+    /// <summary>
+    /// Saves to the vault's own account. For vault #1 the unsuffixed account is kept in sync, so an
+    /// older build (which reads only that one) still sees the current secret.
+    /// </summary>
+    public static void Set(ISecretStore store, string baseAccount, VaultProfile? profile, string value)
+    {
         store.SetSecret(Account(baseAccount, profile), value);
+        if (profile is { UsesLegacyStorage: true })
+            store.SetSecret(LegacyAccount(baseAccount), value);
+    }
 
-    /// <summary>Forget a removed vault's secrets (never touches vault #1's legacy accounts).</summary>
+    /// <summary>
+    /// One-time migration: copies vault #1's secrets from the unsuffixed accounts
+    /// (CRYPTOMAKO_SECRET_KEY, CRYPTOMAKO_PASSWORD) to its per-vault accounts
+    /// (CRYPTOMAKO_SECRET_KEY.&lt;id&gt;, CRYPTOMAKO_PASSWORD.&lt;id&gt;) when the per-vault one is empty.
+    /// The old entry is never deleted: it is read first, the copy is written, and the copy is read
+    /// back before the migration counts as done. Also moves a draft's secrets (saved before vault #1
+    /// existed) into vault #1. Returns the accounts copied. Never throws on store errors.
+    /// </summary>
+    public static List<string> MigrateLegacySecrets(ISecretStore store, VaultProfilesStore vaults)
+    {
+        var copied = new List<string>();
+        if (!store.IsPersistent || vaults.LoadError is not null) return copied;
+        foreach (var p in vaults.Profiles.Where(p => p.UsesLegacyStorage))
+        {
+            foreach (var a in new[] { SecretAccounts.SecretKey, SecretAccounts.Password })
+            {
+                try
+                {
+                    var target = Account(a, p);
+                    if (!string.IsNullOrEmpty(store.GetStoredSecret(target))) continue;
+                    var old = store.GetStoredSecret(LegacyAccount(a));
+                    if (string.IsNullOrEmpty(old)) continue;
+                    store.SetSecret(target, old);
+                    if (store.GetStoredSecret(target) == old) copied.Add(target);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+                {
+                    // Keep using the old entry through the read fallback; retry next launch.
+                }
+            }
+        }
+        return copied;
+    }
+
+    /// <summary>Copies secrets saved under the unsuffixed accounts (draft, before vault #1 existed) to vault #1.</summary>
+    public static void AdoptDraftSecrets(ISecretStore store, VaultProfile created)
+    {
+        if (!store.IsPersistent) return;
+        foreach (var a in new[] { SecretAccounts.SecretKey, SecretAccounts.Password })
+        {
+            try
+            {
+                var target = Account(a, created);
+                if (!string.IsNullOrEmpty(store.GetStoredSecret(target))) continue;
+                var old = store.GetStoredSecret(LegacyAccount(a));
+                if (!string.IsNullOrEmpty(old)) store.SetSecret(target, old);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or PlatformNotSupportedException) { }
+        }
+    }
+
+    /// <summary>
+    /// Forget a removed vault's per-vault secrets. Vault #1's unsuffixed legacy accounts are left
+    /// untouched, as before.
+    /// </summary>
     public static void DeleteAll(ISecretStore store, VaultProfile profile)
     {
-        if (profile.UsesLegacyStorage) return;
         foreach (var a in new[] { SecretAccounts.Password, SecretAccounts.SecretKey })
             store.DeleteSecret(Account(a, profile));
     }

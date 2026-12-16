@@ -17,6 +17,12 @@ public interface ISecretStore
     void SetSecret(string account, string value);
     void DeleteSecret(string account);
     bool IsPersistent { get; }
+
+    /// <summary>
+    /// Reads only the persistent backend, ignoring environment overrides. Used when copying a
+    /// stored secret to a new account, so an env var is never written into Credential Manager.
+    /// </summary>
+    string? GetStoredSecret(string account) => GetSecret(account);
 }
 
 public static class SecretAccounts
@@ -284,6 +290,8 @@ public sealed class CompositeSecretStore : ISecretStore
             return fromEnv;
         return _persistent.GetSecret(account);
     }
+
+    public string? GetStoredSecret(string account) => _persistent.GetSecret(account);
 
     public void SetSecret(string account, string value) => _persistent.SetSecret(account, value);
 

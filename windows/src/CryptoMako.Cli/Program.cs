@@ -227,7 +227,19 @@ static string VaultsPath() =>
         ? custom
         : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CryptoMako", "vaults.json");
 
-static VaultProfilesStore LoadVaults() => VaultProfilesStore.LoadOrMigrate(VaultsPath(), LegacySettingsPath());
+static VaultProfilesStore LoadVaults()
+{
+    var vaults = VaultProfilesStore.LoadOrMigrate(VaultsPath(), LegacySettingsPath());
+    // Same migration as the app: vault #1 settings into vaults.json, secrets to per-vault accounts.
+    try
+    {
+        if (VaultProfilesStore.AdoptLegacySettings(vaults, LegacySettingsPath()))
+            vaults.Save(VaultsPath());
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or VaultProfilesFormatException) { }
+    VaultSecrets.MigrateLegacySecrets(CompositeSecretStore.Default, vaults);
+    return vaults;
+}
 
 /// <summary>
 /// The vault profile to use: --vault NAME, else the default vault. Explicit
