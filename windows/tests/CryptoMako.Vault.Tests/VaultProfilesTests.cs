@@ -67,11 +67,12 @@ public sealed class VaultProfilesTests : IDisposable
     }
 
     [Fact]
-    public void Unreadable_vaults_json_is_moved_aside_not_deleted()
+    public void Unreadable_vaults_json_is_left_unchanged_and_reported()
     {
         File.WriteAllText(P("vaults.json"), "{truncated");
-        VaultProfilesStore.LoadOrMigrate(P("vaults.json"), P("missing.json"));
-        Assert.Single(Directory.GetFiles(_dir, "vaults.json.unreadable-*"));
+        Assert.Throws<VaultProfilesFormatException>(() => VaultProfilesStore.LoadOrMigrate(P("vaults.json"), P("missing.json")));
+        Assert.Equal("{truncated", File.ReadAllText(P("vaults.json")));
+        Assert.Empty(Directory.GetFiles(_dir, "vaults.json.unreadable-*"));
     }
 
     [Theory]
