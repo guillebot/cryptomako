@@ -211,6 +211,36 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         return detail;
     }
 
+    /// <summary>
+    /// Fast reconnect: when this account's sync root is still registered at <see cref="SyncRootPath"/>
+    /// and the folder exists, adopt that registration instead of unregister + delete + register.
+    /// Unregister (WinRT) walks every placeholder under the root, and with "Remove from this PC when
+    /// locked" the connect path then deleted the whole tree: minutes on a large mirrored backup.
+    /// The Explorer display name is refreshed in place. Returns false when a fresh register is needed.
+    /// </summary>
+    public bool TryAdoptExistingRegistration(string accountName)
+    {
+        EnsureWindows();
+        if (string.IsNullOrWhiteSpace(accountName)) return false;
+        if (_registered) return true;
+        if (!Directory.Exists(SyncRootPath)) return false;
+        var account = accountName.Trim();
+        if (!ShellSyncRoot.IsRegisteredAt(account, SyncRootPath)) return false;
+        _accountName = account;
+        var id = ShellSyncRoot.BuildSyncRootId(account);
+        ShellSyncRoot.DisplayNames[id] = DisplayName;
+        ShellSyncRoot.TryUpdateDisplayNameInPlace(account, DisplayName);
+        _shellSyncRootId = id;
+        _shellDetail = "adopted existing registration";
+        _registered = true;
+        _registeredViaWinRt = ShellSyncRoot.SupportsWinRt;
+        ShellSyncRoot.Live[id] = SyncRootPath;
+        return true;
+    }
+
+    /// <summary>Removes stale CryptoMako namespace CLSIDs that exist only in the 32-bit registry view.</summary>
+    public int RemoveStale32BitNamespaceEntries() => ShellSyncRoot.TryRemoveStale32BitNamespaceClsids();
+
     public void Connect()
     {
         EnsureWindows();

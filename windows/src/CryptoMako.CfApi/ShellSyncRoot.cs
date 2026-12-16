@@ -358,6 +358,17 @@ internal static class ShellSyncRoot
             notes.Add("registry-all:" + ex.Message);
         }
 
+        // 4b) Stale 32-bit-view namespace CLSIDs ("CryptoMako (32-bit)" in Explorer).
+        try
+        {
+            var n32 = TryRemoveStale32BitNamespaceClsids();
+            if (n32 > 0) notes.Add("wow64-clsid:" + n32);
+        }
+        catch (Exception ex)
+        {
+            notes.Add("wow64-clsid:" + ex.Message);
+        }
+
         // 5) Desktop NameSpace CLSID pins (duplicate Explorer sidebar entries).
         try
         {
@@ -547,6 +558,205 @@ internal static class ShellSyncRoot
             }
             catch { /* ignore */ }
         }
+        return removed;
+    }
+
+    /// <summary>
+    /// Path this account's sync root is registered at according to the shell (HKLM SyncRootManager
+    /// UserSyncRoots, written by WinRT Register) or our HKCU stub (UserSyncRootPath). Null when the
+    /// account is not registered. Read-only.
+    /// </summary>
+    internal static string? TryGetRegisteredPath(string accountName)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        var id = BuildSyncRootId(accountName);
+        try
+        {
+            using var hklm = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\" + id + @"\UserSyncRoots");
+            if (hklm is not null)
+            {
+                foreach (var v in hklm.GetValueNames())
+                {
+                    if (hklm.GetValue(v) is string s && !string.IsNullOrWhiteSpace(s))
+                        return s;
+                }
+            }
+        }
+        catch { /* ignore */ }
+        try
+        {
+            using var hkcu = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\" + id);
+            if (hkcu?.GetValue("UserSyncRootPath") is string s && !string.IsNullOrWhiteSpace(s))
+                return s;
+        }
+        catch { /* ignore */ }
+        return null;
+    }
+
+    /// <summary>True when the account is registered and its registered folder is <paramref name="syncRootPath"/>.</summary>
+    internal static bool IsRegisteredAt(string accountName, string syncRootPath)
+    {
+        var registered = TryGetRegisteredPath(accountName);
+        if (string.IsNullOrWhiteSpace(registered)) return false;
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(registered).TrimEnd(Path.DirectorySeparatorChar),
+                Path.GetFullPath(syncRootPath).TrimEnd(Path.DirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>NamespaceCLSID of a registered sync root id (HKLM SyncRootManager), if any.</summary>
+    private static string? NamespaceClsidOf(string syncRootId)
+    {
+        try
+        {
+            using var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\" + syncRootId);
+            return k?.GetValue("NamespaceCLSID") as string;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// Updates the Explorer display name of an already registered sync root in place (HKLM
+    /// DisplayNameResource + the namespace CLSID default name), without Unregister/Register.
+    /// Unregister walks every placeholder under the root and takes minutes on a large mirrored tree.
+    /// Returns true when the shell registration was found and updated.
+    /// </summary>
+    internal static bool TryUpdateDisplayNameInPlace(string accountName, string displayName)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(displayName)) return false;
+        var id = BuildSyncRootId(accountName);
+        var found = false;
+        try
+        {
+            using var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\" + id, writable: true);
+            if (k is not null)
+            {
+                if (!string.Equals(k.GetValue("DisplayNameResource") as string, displayName, StringComparison.Ordinal))
+                    k.SetValue("DisplayNameResource", displayName, Microsoft.Win32.RegistryValueKind.String);
+                found = true;
+            }
+        }
+        catch { /* HKLM needs elevation on some systems: fall through */ }
+        var clsid = NamespaceClsidOf(id);
+        if (!string.IsNullOrWhiteSpace(clsid))
+        {
+            try
+            {
+                using var c = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes\CLSID\" + clsid, writable: true);
+                if (c is not null && !string.Equals(c.GetValue(null) as string, displayName, StringComparison.Ordinal))
+                    c.SetValue(null, displayName, Microsoft.Win32.RegistryValueKind.String);
+            }
+            catch { /* ignore */ }
+        }
+        try
+        {
+            using var stub = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\" + id, writable: true);
+            if (stub is not null)
+            {
+                stub.SetValue("DisplayNameResource", displayName, Microsoft.Win32.RegistryValueKind.String);
+                found = true;
+            }
+        }
+        catch { /* ignore */ }
+        return found;
+    }
+
+    /// <summary>
+    /// Removes stale CryptoMako Explorer namespace CLSIDs that exist ONLY in the 32-bit registry view
+    /// (HKCU\Software\Classes\WOW6432Node\CLSID). Explorer labels a navigation-pane entry whose CLSID
+    /// lives only in the 32-bit view "CryptoMako (32-bit)". They were left by 32-bit processes (older
+    /// test hosts / probes) and by WinRT registrations that were never cleaned, because the normal
+    /// cleanup only reads the 64-bit view (Software\Classes\CLSID).
+    /// Never touches: the 64-bit view, any CLSID that is also in the 64-bit view, any CLSID that is the
+    /// NamespaceCLSID of a registered CryptoMako sync root, and any CLSID pinned in Desktop\NameSpace
+    /// unless <paramref name="removeUnpinnedOnly"/> is false. Returns the number removed.
+    /// </summary>
+    internal static int TryRemoveStale32BitNamespaceClsids(bool removeUnpinnedOnly = true)
+    {
+        if (!OperatingSystem.IsWindows() || !Environment.Is64BitOperatingSystem) return 0;
+        var removed = 0;
+        try
+        {
+            var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // CLSIDs of registered sync roots (HKLM).
+            try
+            {
+                using var mgr = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager");
+                if (mgr is not null)
+                {
+                    foreach (var name in mgr.GetSubKeyNames())
+                    {
+                        if (!name.StartsWith(CloudFilesProvider.SyncRootIdPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                        using var sub = mgr.OpenSubKey(name);
+                        if (sub?.GetValue("NamespaceCLSID") is string c && !string.IsNullOrWhiteSpace(c)) keep.Add(c.Trim());
+                    }
+                }
+            }
+            catch { /* ignore */ }
+            // CLSIDs pinned in the Explorer navigation pane.
+            var pinned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using var ns = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace");
+                if (ns is not null)
+                    foreach (var g in ns.GetSubKeyNames()) pinned.Add(g);
+            }
+            catch { /* ignore */ }
+
+            using var cu32 = Microsoft.Win32.RegistryKey.OpenBaseKey(
+                Microsoft.Win32.RegistryHive.CurrentUser, Microsoft.Win32.RegistryView.Registry32);
+            using var wow = cu32.OpenSubKey(@"Software\Classes\CLSID", writable: true);
+            if (wow is null) return 0;
+            using var cu64 = Microsoft.Win32.RegistryKey.OpenBaseKey(
+                Microsoft.Win32.RegistryHive.CurrentUser, Microsoft.Win32.RegistryView.Registry64);
+            using var cls64 = cu64.OpenSubKey(@"Software\Classes\CLSID");
+
+            foreach (var guid in wow.GetSubKeyNames())
+            {
+                string? name = null;
+                string? target = null;
+                try
+                {
+                    using var k = wow.OpenSubKey(guid);
+                    name = k?.GetValue(null) as string;
+                    using var init = k?.OpenSubKey(@"Instance\InitPropertyBag");
+                    target = init?.GetValue("TargetFolderPath") as string;
+                }
+                catch { continue; }
+                var isCryptoMako = !string.IsNullOrEmpty(name)
+                    && name.StartsWith("CryptoMako", StringComparison.OrdinalIgnoreCase);
+                if (!isCryptoMako) continue;
+                // Only folder-shortcut namespace entries that point into a CryptoMako folder.
+                if (string.IsNullOrEmpty(target)
+                    || target.IndexOf("CryptoMako", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                if (keep.Contains(guid)) continue;
+                if (removeUnpinnedOnly && pinned.Contains(guid)) continue;
+                try
+                {
+                    using var in64 = cls64?.OpenSubKey(guid);
+                    if (in64 is not null) continue; // also a 64-bit CLSID: not a 32-bit leftover
+                }
+                catch { continue; }
+                try
+                {
+                    wow.DeleteSubKeyTree(guid, throwOnMissingSubKey: false);
+                    removed++;
+                }
+                catch { /* ignore */ }
+            }
+        }
+        catch { /* best effort */ }
         return removed;
     }
 
