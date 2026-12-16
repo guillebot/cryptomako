@@ -43,7 +43,8 @@ final class VaultsJSONInteropTests: XCTestCase {
         XCTAssertEqual(store.profiles.count, 1)
         let p = store.profiles[0]
         XCTAssertEqual(p.name, "Home")
-        XCTAssertEqual(p.finderName, "CryptoMako - Home")
+        // 1.2.12: a stored "CryptoMako - " prefix is dropped; Finder adds the app name itself.
+        XCTAssertEqual(p.finderName, "Home")
         XCTAssertEqual(p.settings.storageMode, .s3)
         XCTAssertEqual(p.settings.bucket, "vault")
         XCTAssertTrue(p.settings.autoReconnect)

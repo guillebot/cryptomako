@@ -518,10 +518,10 @@ struct RenameVaultPopover: View {
 
     private var renameFinderNote: String {
         if let custom = vault.finderName {
-            return "Finder keeps showing “\(custom)” (set in Edit Connection)."
+            return "Finder keeps showing “\(VaultFinderName.sidebarName(forDisplayName: custom))” (set in Edit Connection)."
         }
         let shown = VaultFinderName.defaultFinderName(forVaultName: text)
-        return "Finder shows “\(shown)” (~/Library/CloudStorage/\(VaultFinderName.cloudStorageFolderName(shown)))."
+        return VaultFieldLabels.finderSidebarNote(shown) + " (~/Library/CloudStorage/\(VaultFinderName.cloudStorageFolderName(shown)))."
     }
 
     var body: some View {
@@ -607,6 +607,21 @@ struct VaultDetailsView: View {
             .help(LeaveNoTraces.settingHelp)
             if vault.removeFromMacWhenLocked {
                 Text(LeaveNoTraces.limitsNote)
+                    .appFont(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Toggle(
+                SpotlightHiding.settingTitle,
+                isOn: Binding(
+                    get: { vault.hideFromSpotlight },
+                    set: { vault.hideFromSpotlight = $0; vault.onHideFromSpotlightChanged() }
+                )
+            )
+            .toggleStyle(.checkbox)
+            .help(SpotlightHiding.settingHelp)
+            if vault.hideFromSpotlight {
+                Text(SpotlightHiding.limitsNote)
                     .appFont(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -726,7 +741,7 @@ struct VaultEditorSheet: View {
     @State private var password = ""
     @State private var name = ""
     @State private var nameEdited = false
-    /// "Name in Finder" (empty = "CryptoMako - <vault name>").
+    /// "Name in Finder" (empty = the vault name; Finder shows "CryptoMako - <name>").
     @State private var finderName = ""
     @State private var unlockNow = true
     @State private var error: String?

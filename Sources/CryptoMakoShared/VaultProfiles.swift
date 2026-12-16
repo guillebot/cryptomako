@@ -114,7 +114,7 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     /// Vault name (CryptoMako window, menu bar, CLI). Unique; see `VaultFinderName`.
     public var name: String
     /// Optional "Name in Finder" (File Provider domain displayName). nil = the
-    /// default "CryptoMako - <name>" (`VaultFinderName.defaultFinderName`). vaults.json
+    /// default, the vault name (1.2.12; before, "CryptoMako - <name>") (`VaultFinderName.defaultFinderName`). vaults.json
     /// key `finderName` (1.2.6); other platforms may ignore it.
     public var finderName: String?
     public var settings: VaultSettings
@@ -130,6 +130,10 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     /// Finder location, so macOS deletes the downloaded copies and the listing, instead of
     /// only disconnecting it. Unlock adds it back and it enumerates fresh.
     public var removeFromMacWhenLocked: Bool
+    /// "Hide from Spotlight" (off by default): the domain is registered as
+    /// "<Name in Finder>.noindex", so Spotlight skips its CloudStorage folder.
+    /// See SpotlightHiding.
+    public var hideFromSpotlight: Bool
     /// Keys written by other platforms that this version doesn't know; kept on save.
     public var unknownKeys: [String: JSONValue] = [:]
 
@@ -141,7 +145,8 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         usesLegacyStorage: Bool = false,
         addedAt: Date = Date(),
         removeFromMacWhenLocked: Bool = false,
-        finderName: String? = nil
+        finderName: String? = nil,
+        hideFromSpotlight: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -152,10 +157,11 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         // Whole seconds: vaults.json stores ISO 8601, so in-memory == on-disk.
         self.addedAt = Date(timeIntervalSince1970: addedAt.timeIntervalSince1970.rounded(.down))
         self.removeFromMacWhenLocked = removeFromMacWhenLocked
+        self.hideFromSpotlight = hideFromSpotlight
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, finderName, settings, domainIdentifier, usesLegacyStorage, addedAt, removeFromMacWhenLocked
+        case id, name, finderName, settings, domainIdentifier, usesLegacyStorage, addedAt, removeFromMacWhenLocked, hideFromSpotlight
     }
 
     /// vaults.json written before 1.2.3 has no removeFromMacWhenLocked: it stays off.
@@ -169,11 +175,13 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         usesLegacyStorage = try c.decodeIfPresent(Bool.self, forKey: .usesLegacyStorage) ?? false
         addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date(timeIntervalSince1970: 0)
         removeFromMacWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .removeFromMacWhenLocked) ?? false
+        // Before this setting existed there is no hideFromSpotlight: it stays off.
+        hideFromSpotlight = try c.decodeIfPresent(Bool.self, forKey: .hideFromSpotlight) ?? false
         // Before 1.2.6 there is no finderName: the default applies.
         finderName = VaultFinderName.storedFinderName(try c.decodeIfPresent(String.self, forKey: .finderName))
         unknownKeys = try UnknownJSONKeys.decode(
             from: decoder,
-            known: ["id", "name", "finderName", "settings", "domainIdentifier", "usesLegacyStorage", "addedAt", "removeFromMacWhenLocked"]
+            known: ["id", "name", "finderName", "settings", "domainIdentifier", "usesLegacyStorage", "addedAt", "removeFromMacWhenLocked", "hideFromSpotlight"]
         )
     }
 
@@ -187,12 +195,22 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         try c.encode(usesLegacyStorage, forKey: .usesLegacyStorage)
         try c.encode(addedAt, forKey: .addedAt)
         try c.encode(removeFromMacWhenLocked, forKey: .removeFromMacWhenLocked)
+        // Written only when on, so vaults.json of vaults that don't use it is unchanged.
+        if hideFromSpotlight {
+            try c.encode(true, forKey: .hideFromSpotlight)
+        }
         try UnknownJSONKeys.encode(unknownKeys, to: encoder)
     }
 
     /// What Finder shows: the custom "Name in Finder", or "CryptoMako - <name>".
     public var effectiveFinderName: String {
         finderName ?? VaultFinderName.defaultFinderName(forVaultName: name)
+    }
+
+    /// The File Provider domain displayName to register: the Finder name, plus
+    /// ".noindex" while "Hide from Spotlight" is on.
+    public var domainDisplayName: String {
+        SpotlightHiding.domainDisplayName(finderName: effectiveFinderName, hidden: hideFromSpotlight)
     }
 
     public func stateFiles(directory: URL? = VaultStateFiles.appGroupDirectory) -> VaultStateFiles {
@@ -516,22 +534,42 @@ public enum VaultFinderName {
     /// "CryptoMako - " plus a 40-character vault name, with room to spare.
     public static let finderNameMaxLength = 60
 
-    /// Default "Name in Finder": "CryptoMako - <vault name>". The vault migrated from
-    /// the single-vault app is named "CryptoMako"; it gets "CryptoMako - Vault"
-    /// instead of "CryptoMako - CryptoMako".
-    public static func defaultFinderName(forVaultName vaultName: String) -> String {
-        let n = normalize(vaultName)
-        if n.isEmpty || folderKey(n) == folderKey(VaultProfilesStore.legacyDomainDisplayName) {
-            return finderNamePrefix + "Vault"
+    /// Removes leading "CryptoMako - " (or "CryptoMako-", any case, repeated).
+    /// Since 1.2.12 the domain displayName is registered WITHOUT this prefix,
+    /// because macOS puts the app name in front of it in the Finder sidebar
+    /// ("CryptoMako - CryptoMako - vault" was shown before).
+    public static func strippingAppPrefix(_ raw: String) -> String {
+        var n = normalize(raw)
+        while true {
+            let lower = n.lowercased()
+            if lower.hasPrefix("cryptomako - ") {
+                n = normalize(String(n.dropFirst("cryptomako - ".count)))
+            } else if lower.hasPrefix("cryptomako-") {
+                n = normalize(String(n.dropFirst("cryptomako-".count)))
+            } else {
+                return n
+            }
         }
-        return finderNamePrefix + n
+    }
+
+    /// Default domain displayName (1.2.12): the vault name without a leading
+    /// "CryptoMako - ". A vault named "CryptoMako" (the migrated single vault) or
+    /// an empty name gives "Vault", so Finder shows "CryptoMako - Vault" and never
+    /// a bare "CryptoMako".
+    public static func defaultFinderName(forVaultName vaultName: String) -> String {
+        let n = strippingAppPrefix(vaultName)
+        if n.isEmpty || isBareAppName(n) {
+            return "Vault"
+        }
+        return n
     }
 
     /// Stored form of a custom Finder name: nil when empty or a bare "CryptoMako"
-    /// (= use the default, "CryptoMako - <vault name>").
+    /// (= use the default, the vault name). A leading "CryptoMako - " is dropped
+    /// (1.2.12), so older custom names stop doubling the prefix in Finder.
     public static func storedFinderName(_ raw: String?) -> String? {
         guard let raw else { return nil }
-        let n = normalize(raw)
+        let n = strippingAppPrefix(raw)
         if n.isEmpty || isBareAppName(n) { return nil }
         return n
     }
@@ -541,9 +579,16 @@ public enum VaultFinderName {
         folderKey(normalize(name)) == folderKey(VaultProfilesStore.legacyDomainDisplayName)
     }
 
-    /// The name Finder shows: the custom one unless empty or bare, else the default.
+    /// The domain displayName: the custom one unless empty or bare, else the default.
+    /// Never empty and never a bare "CryptoMako".
     public static func effectiveFinderName(custom: String?, vaultName: String) -> String {
         storedFinderName(custom) ?? defaultFinderName(forVaultName: vaultName)
+    }
+
+    /// What the Finder sidebar shows for a domain displayName: macOS puts the
+    /// app name in front of it.
+    public static func sidebarName(forDisplayName displayName: String) -> String {
+        finderNamePrefix + displayName
     }
 
     /// nil = valid. Empty is valid (= the default). `others` are the effective
