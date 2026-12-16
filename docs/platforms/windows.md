@@ -11,8 +11,9 @@ Windows PR #129, which is not merged on `main`. It is planned for 1.2.13, not 1.
 
 ## Explorer names
 
-**Coming.** Explorer names that match the macOS 1.2.12 Finder naming are in
-Windows PR #130, which is not merged on `main`. It is planned for 1.2.13, not 1.2.12.
+Every vault, vault #1 (the migrated single vault) included, shows `CryptoMako - <vault>`
+in Windows Explorer, matching the macOS 1.2.12 Finder naming (#130, with vault #1 in this follow-up). The name part is `finderName` when set, otherwise the vault name.
+Sync root ids are unchanged, so existing Explorer entries are renamed on the next connect.
 
 The share string format is described in
 [docs/vault-share-format.md](../vault-share-format.md), with test vectors in
