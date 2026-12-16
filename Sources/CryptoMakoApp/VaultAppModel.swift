@@ -217,7 +217,7 @@ final class VaultAppModel: ObservableObject {
         }
     }
 
-    private func observeVaults() {
+    func observeVaults() {
         vaultObservers = [:]
         for vault in vaults {
             // Forward each vault's changes so the menu bar and window lists refresh.
@@ -966,3 +966,98 @@ final class VaultAppModel: ObservableObject {
 final class MainTabSelection: ObservableObject {
     @Published var selection: VaultAppModel.MainTab = .vault
 }
+
+extension VaultAppModel {
+    /// "Import Vault…": pick a .cryptomako-vault file, enter the passphrase, add a new vault.
+    /// Returns true when a vault was imported.
+    @MainActor
+    @discardableResult
+    func importVaultFromFile() -> Bool {
+        let panel = NSOpenPanel()
+        panel.title = "Import Vault"
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.cryptomakoVault, .data]
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        guard let data = try? Data(contentsOf: url) else {
+            Self.showImportError("Can't read \(url.lastPathComponent).")
+            return false
+        }
+        // Retry on a wrong passphrase; stop on a damaged file.
+        while true {
+            guard let passphrase = PassphrasePrompt.askExisting(fileName: url.lastPathComponent) else { return false }
+            let payload: VaultExportPayload
+            do {
+                payload = try VaultExportFile.open(data, passphrase: passphrase)
+            } catch VaultExportFile.ExportError.wrongPassphraseOrDamaged {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Wrong passphrase, or the file is damaged"
+                alert.informativeText = "Nothing was imported."
+                alert.addButton(withTitle: "Try Again")
+                alert.addButton(withTitle: "Cancel")
+                if alert.runModal() == .alertFirstButtonReturn { continue }
+                return false
+            } catch {
+                Self.showImportError(error.localizedDescription)
+                return false
+            }
+            do {
+                let (vault, notes) = try addImportedVault(payload)
+                Self.showImportSuccess(vault: vault, notes: notes)
+                return true
+            } catch {
+                Self.showImportError(error.localizedDescription)
+                return false
+            }
+        }
+    }
+
+    static func showImportSuccess(vault: VaultController, notes: [String]) {
+        let alert = NSAlert()
+        alert.messageText = "Imported \(vault.name)"
+        alert.informativeText = (["The vault was added with its saved passwords. Unlock it to use it."] + notes).joined(separator: "\n")
+        alert.runModal()
+    }
+
+    static func showImportError(_ message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Could not import the vault"
+        alert.informativeText = message + "\n\nNothing was imported."
+        alert.runModal()
+    }
+
+    /// Adds the imported vault as a NEW non-legacy profile (fresh id, per-vault
+    /// Keychain items), even when this Mac has no vaults yet.
+    @discardableResult
+    func addImportedVault(_ payload: VaultExportPayload) throws -> (VaultController, [String]) {
+        let plan = VaultImportPlanner.plan(payload, existing: vaults.map(\.profile))
+        let vault = VaultController(profile: plan.profile, app: self)
+        vaults.append(vault)
+        do {
+            try persistProfiles()
+        } catch {
+            vaults.removeAll { $0.id == vault.id }
+            throw error
+        }
+        do {
+            if !plan.s3SecretKey.isEmpty {
+                try CredentialStore.saveSharedOrLocal(plan.s3SecretKey, account: vault.files.secretKeyAccount)
+            }
+            if !plan.vaultPassword.isEmpty {
+                try CredentialStore.saveSharedOrLocal(plan.vaultPassword, account: vault.files.passwordAccount)
+            }
+        } catch {
+            vaults.removeAll { $0.id == vault.id }
+            try? persistProfiles()
+            CredentialStore.delete(account: vault.files.secretKeyAccount)
+            CredentialStore.delete(account: vault.files.passwordAccount)
+            throw error
+        }
+        observeVaults()
+        vault.bootstrap(autoUnlock: false)
+        return (vault, plan.notes)
+    }
+}
+
