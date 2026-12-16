@@ -64,4 +64,33 @@ public sealed class BackupSyncState
         foreach (var k in victims)
             Files.Remove(k);
     }
+
+    /// <summary>
+    /// Saves a consistent copy of the index. The copy is taken under <paramref name="gate"/>
+    /// (the engine's state lock), so worker threads may keep adding fingerprints while the JSON
+    /// is written. Best-effort like <see cref="SaveToFile"/>.
+    /// </summary>
+    public void SaveSnapshotToFile(string path, object gate)
+    {
+        BackupSyncState copy;
+        lock (gate)
+        {
+            copy = new BackupSyncState { Files = new Dictionary<string, BackupFileFingerprint>(Files, StringComparer.Ordinal) };
+        }
+        copy.SaveToFile(path);
+    }
+}
+
+/// <summary>
+/// When the backup index is written during a run (macOS BackupStatePersistPolicy: every 512
+/// committed puts or every 30 s, whichever comes first), so a restart or kill resumes instead of
+/// re-uploading everything since the last completed run.
+/// </summary>
+public static class BackupStatePersistPolicy
+{
+    public const int PutThreshold = 512;
+    public static readonly TimeSpan TimeThreshold = TimeSpan.FromSeconds(30);
+
+    public static bool ShouldPersist(int putsSinceSave, TimeSpan elapsed) =>
+        putsSinceSave > 0 && (putsSinceSave >= PutThreshold || elapsed >= TimeThreshold);
 }

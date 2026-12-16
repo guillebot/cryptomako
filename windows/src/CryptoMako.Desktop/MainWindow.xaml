@@ -290,6 +290,7 @@
           </StackPanel>
           <StackPanel x:Name="BackupProgressPanel" Spacing="4" Visibility="Collapsed">
             <TextBlock x:Name="BackupProgressLabelText" FontWeight="SemiBold" />
+            <TextBlock x:Name="BackupCountersText" Opacity="0.85" TextWrapping="Wrap" />
             <ProgressBar x:Name="BackupProgressBar" Minimum="0" Maximum="100" Height="8" />
             <StackPanel Orientation="Horizontal" Spacing="16">
               <TextBlock x:Name="BackupSpeedText" Opacity="0.8" />
