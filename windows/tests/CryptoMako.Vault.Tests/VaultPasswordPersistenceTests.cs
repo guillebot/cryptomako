@@ -142,4 +142,27 @@ public sealed class VaultPasswordPersistenceTests : IDisposable
         Assert.False(secrets.Map.ContainsKey($"{SecretAccounts.Password}.{p.Id}"));
         ResetConfig();
     }
+
+    [Fact]
+    public async Task Saved_password_is_reported_as_saved_and_empty_unlock_uses_it_after_restart()
+    {
+        var (vm, secrets, p) = await NewLocalVaultAsync(autoReconnect: false);
+        await using (vm)
+        {
+            Assert.False(vm.HasSavedPassword(vm.Selected));
+            vm.Password = FixturePassword;
+            await vm.UnlockAsync();
+            Assert.True(vm.HasSavedPassword(vm.Selected));
+        }
+        // "Restart" with auto-connect off: the vault stays locked, but Unlock with an empty box uses the saved password.
+        await using (var again = new MainViewModel(secrets))
+        {
+            Assert.True(again.HasSavedPassword(again.Selected));
+            again.Password = "";
+            await again.UnlockAsync();
+            Assert.True(again.Selected.IsUnlocked);
+        }
+        Assert.Equal("Leave empty to keep the saved one", MainViewModel.SavedPasswordPlaceholder);
+        ResetConfig();
+    }
 }

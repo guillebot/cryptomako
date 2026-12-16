@@ -14,7 +14,21 @@ public interface IObjectStore
     Task PutObjectAsync(string key, string sourceFilePath, CancellationToken ct = default);
     Task DeleteObjectAsync(string key, CancellationToken ct = default);
 
-    /// <summary>GET that also returns the object's ETag, so overwrites can send If-Match with it.</summary>
+
+    /// <summary>
+    /// Conditional PUT of the contents of a local file, streamed (bounded memory, files over 2 GiB).
+    /// The default reads the file into memory; S3 and directory stores override it with a streaming copy.
+    /// </summary>
+    async Task<string?> PutObjectConditionalFromFileAsync(string key, string sourceFilePath, PutCondition condition, CancellationToken ct = default)
+    {
+        var data = await File.ReadAllBytesAsync(sourceFilePath, ct).ConfigureAwait(false);
+        if (!condition.IsConditional)
+        {
+            await PutObjectAsync(key, data, ct).ConfigureAwait(false);
+            return null;
+        }
+        return await PutObjectConditionalAsync(key, data, condition, ct).ConfigureAwait(false);
+    }    /// <summary>GET that also returns the object's ETag, so overwrites can send If-Match with it.</summary>
     async Task<DownloadedObject> GetObjectWithETagAsync(string key, CancellationToken ct = default)
     {
         var data = await GetObjectAsync(key, ct).ConfigureAwait(false);
@@ -92,6 +106,23 @@ public static class ConditionalPut
             throw new PreconditionFailedException(key);
 
         await store.PutObjectAsync(key, data, ct).ConfigureAwait(false);
+        try { return (await store.HeadObjectAsync(key, ct).ConfigureAwait(false)).ETag; }
+        catch (ObjectNotFoundException) { return null; }
+    }
+    /// <summary>File-streamed form of <see cref="HeadCompareThenPutAsync"/>.</summary>
+    public static async Task<string?> HeadCompareThenPutFromFileAsync(
+        IObjectStore store, string key, string sourceFilePath, PutCondition condition, CancellationToken ct = default)
+    {
+        ListedObject? head = null;
+        try { head = await store.HeadObjectAsync(key, ct).ConfigureAwait(false); }
+        catch (ObjectNotFoundException) { }
+
+        if (condition.IfNoneMatchAny && head is not null)
+            throw new PreconditionFailedException(key);
+        if (condition.IfMatchETag is not null && (head is null || !SameETag(head.ETag, condition.IfMatchETag)))
+            throw new PreconditionFailedException(key);
+
+        await store.PutObjectAsync(key, sourceFilePath, ct).ConfigureAwait(false);
         try { return (await store.HeadObjectAsync(key, ct).ConfigureAwait(false)).ETag; }
         catch (ObjectNotFoundException) { return null; }
     }

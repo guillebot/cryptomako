@@ -110,10 +110,36 @@ public sealed class DirectoryObjectStore : IObjectStore
             return Task.FromResult<string?>(LocalETag(new FileInfo(path)));
         }
     }
+
+    public async Task PutObjectFromFileStreamingAsync(string key, string sourceFilePath, CancellationToken ct)
+    {
+        var path = Resolve(key);
+        var parent = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(parent))
+            Directory.CreateDirectory(parent);
+        await using var src = new FileStream(sourceFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, useAsync: true);
+        await using var dst = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, useAsync: true);
+        await src.CopyToAsync(dst, 128 * 1024, ct).ConfigureAwait(false);
+    }
+
+    public async Task<string?> PutObjectConditionalFromFileAsync(string key, string sourceFilePath, PutCondition condition, CancellationToken ct = default)
+    {
+        var path = Resolve(key);
+        lock (_conditionalLock)
+        {
+            var exists = File.Exists(path);
+            if (condition.IfNoneMatchAny && exists)
+                throw new PreconditionFailedException(key);
+            if (condition.IfMatchETag is not null
+                && (!exists || !ConditionalPut.SameETag(LocalETag(new FileInfo(path)), condition.IfMatchETag)))
+                throw new PreconditionFailedException(key);
+        }
+        await PutObjectFromFileStreamingAsync(key, sourceFilePath, ct).ConfigureAwait(false);
+        return LocalETag(new FileInfo(path));
+    }
     public async Task PutObjectAsync(string key, string sourceFilePath, CancellationToken ct = default)
     {
-        var data = await File.ReadAllBytesAsync(sourceFilePath, ct);
-        await PutObjectAsync(key, data, ct);
+        await PutObjectFromFileStreamingAsync(key, sourceFilePath, ct).ConfigureAwait(false);
     }
 
     public Task DeleteObjectAsync(string key, CancellationToken ct = default)

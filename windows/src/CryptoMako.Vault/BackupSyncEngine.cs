@@ -29,7 +29,17 @@ public sealed class BackupSyncEngine
         public long BytesScanned { get; init; }
         /// <summary>Vault ciphertext items removed in Sync mode. Always 0 in Backup mode.</summary>
         public int FilesDeleted { get; init; }
+        /// <summary>Files skipped because they were already in the vault (same cleartext size) with no local index entry.</summary>
+        public int FilesSkippedAlreadyInVault { get; init; }
+        /// <summary>Puts that failed during the run.</summary>
+        public int FilesFailed { get; init; }
     }
+
+    /// <summary>
+    /// Skip files that are already in the vault even when the local index has no entry for them
+    /// (lost, stale, or written for another vault folder). Default on.
+    /// </summary>
+    public bool SkipIfAlreadyInVault { get; set; } = true;
 
     private readonly record struct PendingUpload(
         string AbsolutePath,
@@ -109,6 +119,10 @@ public sealed class BackupSyncEngine
         // Filled after CollectJobs; WorkerAsync captures these for honest scanned totals.
         var skippedBaseline = 0;
         long skippedBytesBaseline = 0;
+        var skippedAlreadyInVault = 0;
+        var failedPuts = 0;
+        var putsSinceSave = 0;
+        var lastSaveUtc = DateTime.UtcNow;
         var filesScannedTotal = 0;
         long bytesScannedTotal = 0;
 
@@ -162,6 +176,7 @@ public sealed class BackupSyncEngine
                     FilesDone = uploaded,
                     FilesTotal = filesTotal,
                     FilesSkipped = skippedBaseline,
+                        FilesFailed = Volatile.Read(ref failedPuts),
                     FilesScanned = filesScannedTotal,
                     BytesDone = bytes,
                     BytesTotal = bytesTotal,
@@ -184,8 +199,15 @@ public sealed class BackupSyncEngine
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
+                    Interlocked.Increment(ref failedPuts);
                     throw new TimeoutException(
                         $"Backup Sync timed out after {putTimeoutSeconds}s on: {job.RelativePath}");
+                }
+                catch
+                {
+                    if (!ct.IsCancellationRequested)
+                        Interlocked.Increment(ref failedPuts);
+                    throw;
                 }
 
                 // Pace after bytes are sent so large files are not blocked waiting
@@ -203,6 +225,7 @@ public sealed class BackupSyncEngine
                         ContentModificationUtcTicks = job.MtimeUtc.UtcTicks,
                     };
                     uploaded++;
+                    putsSinceSave++;
                     bytes += job.Size;
                     rateWindowBytes += job.Size;
                     var elapsed = (DateTime.UtcNow - rateWindowStart).TotalSeconds;
@@ -220,6 +243,7 @@ public sealed class BackupSyncEngine
                         FilesDone = uploaded,
                         FilesTotal = filesTotal,
                         FilesSkipped = skippedBaseline,
+                        FilesFailed = Volatile.Read(ref failedPuts),
                         FilesScanned = filesScannedTotal,
                         BytesDone = bytes,
                         BytesTotal = bytesTotal,
@@ -230,6 +254,26 @@ public sealed class BackupSyncEngine
                 }
                 if (update is not null)
                     syncProgress?.Report(update);
+
+                // Incremental index save (macOS: every 512 puts or 30 s), so a restart or kill
+                // resumes from what was uploaded instead of starting from scratch.
+                if (!string.IsNullOrEmpty(syncStatePath))
+                {
+                    var save = false;
+                    lock (stateLock)
+                    {
+                        if (BackupStatePersistPolicy.ShouldPersist(putsSinceSave, DateTime.UtcNow - lastSaveUtc))
+                        {
+                            save = true;
+                            putsSinceSave = 0;
+                            lastSaveUtc = DateTime.UtcNow;
+                        }
+                    }
+                    if (save)
+                    {
+                        syncState.SaveSnapshotToFile(syncStatePath, stateLock);
+                    }
+                }
             }
         }
 
@@ -243,6 +287,26 @@ public sealed class BackupSyncEngine
         var (jobs, skipped, skippedBytes, localFiles) = await Task.Run(
             () => CollectJobs(localRoot, excludes, syncState, vaultFolderName, isSyncMode, syncProgress, isSMB, ct),
             ct).ConfigureAwait(false);
+        // Skip-if-exists (default): jobs the local index did not vouch for are compared with the
+        // vault listing, one listing per destination directory. A file already in the vault with
+        // the same cleartext size is skipped and recorded in the index, so files uploaded by an
+        // earlier run that never saved its index (kill, crash, restart) are not uploaded again.
+        if (SkipIfAlreadyInVault && jobs.Count > 0)
+        {
+            var (kept, remoteSkipped, remoteSkippedBytes) = await SkipJobsAlreadyInVaultAsync(
+                session, leafDirId, jobs, syncState, vaultFolderName, stateLock, syncProgress, ct).ConfigureAwait(false);
+            if (remoteSkipped > 0)
+            {
+                jobs = kept;
+                skipped += remoteSkipped;
+                skippedBytes += remoteSkippedBytes;
+                skippedAlreadyInVault = remoteSkipped;
+                if (!string.IsNullOrEmpty(syncStatePath))
+                    syncState.SaveSnapshotToFile(syncStatePath, stateLock);
+                progress?.Report($"already in the vault, skipped: {remoteSkipped} files");
+            }
+        }
+
         filesTotal = jobs.Count;
         bytesTotal = jobs.Sum(j => j.Size);
         var filesScanned = jobs.Count + skipped;
@@ -303,7 +367,17 @@ public sealed class BackupSyncEngine
             largeCh.Writer.Complete();
         }
 
-        await Task.WhenAll(workers);
+        try
+        {
+            await Task.WhenAll(workers);
+        }
+        catch
+        {
+            // Cancelled or failed mid-run: keep what was uploaded in the index so the next run resumes.
+            if (!string.IsNullOrEmpty(syncStatePath))
+                syncState.SaveSnapshotToFile(syncStatePath, stateLock);
+            throw;
+        }
 
         var filesDeleted = 0;
         if (isSyncMode)
@@ -348,7 +422,7 @@ public sealed class BackupSyncEngine
         }
 
         if (!string.IsNullOrEmpty(syncStatePath))
-            syncState.SaveToFile(syncStatePath);
+            syncState.SaveSnapshotToFile(syncStatePath, stateLock);
 
         return new Result
         {
@@ -358,7 +432,136 @@ public sealed class BackupSyncEngine
             BytesUploaded = bytes,
             BytesScanned = bytesScanned,
             FilesDeleted = filesDeleted,
+            FilesSkippedAlreadyInVault = skippedAlreadyInVault,
+            FilesFailed = failedPuts,
         };
+    }
+
+
+    /// <summary>
+    /// Skip-if-exists: drops jobs whose file is already in the vault with the same cleartext size.
+    /// Lists each destination directory once (never creates directories). A file whose local index
+    /// entry exists but did not match (changed size or mtime) is not skipped here; it is uploaded.
+    /// Skipped files are recorded in the index with their current size and mtime.
+    /// </summary>
+    private static async Task<(List<PendingUpload> Kept, int Skipped, long SkippedBytes)> SkipJobsAlreadyInVaultAsync(
+        VaultSession session,
+        string vaultRootDirId,
+        List<PendingUpload> jobs,
+        BackupSyncState syncState,
+        string vaultFolderName,
+        object stateLock,
+        IProgress<BackupSyncProgressUpdate>? syncProgress,
+        CancellationToken ct)
+    {
+        var kept = new List<PendingUpload>(jobs.Count);
+        var skipped = 0;
+        long skippedBytes = 0;
+        var dirIds = new Dictionary<string, string?>(StringComparer.Ordinal) { [""] = vaultRootDirId };
+        // Only a few folder listings are kept at a time (jobs are checked grouped by folder), so
+        // memory does not grow with the number of folders in the backup.
+        var listings = new Dictionary<string, Dictionary<string, VaultNode>>(StringComparer.Ordinal);
+        var listingOrder = new Queue<string>();
+        const int maxCachedListings = 4;
+
+        async Task<string?> ExistingDirIdAsync(string relDir)
+        {
+            if (dirIds.TryGetValue(relDir, out var known)) return known;
+            var slash = relDir.LastIndexOf('/');
+            var parentRel = slash < 0 ? "" : relDir[..slash];
+            var name = slash < 0 ? relDir : relDir[(slash + 1)..];
+            var parentId = await ExistingDirIdAsync(parentRel).ConfigureAwait(false);
+            string? id = null;
+            if (parentId is not null)
+            {
+                var children = await ListingAsync(parentRel, parentId).ConfigureAwait(false);
+                if (children.TryGetValue(name, out var node) && node.Kind == NodeKind.Directory && !string.IsNullOrEmpty(node.DirId))
+                    id = node.DirId;
+            }
+            dirIds[relDir] = id;
+            return id;
+        }
+
+        async Task<Dictionary<string, VaultNode>> ListingAsync(string relDir, string dirId)
+        {
+            if (listings.TryGetValue(relDir, out var hit)) return hit;
+            var map = new Dictionary<string, VaultNode>(StringComparer.Ordinal);
+            foreach (var n in await session.ListNodesByDirIdAsync(dirId, ct).ConfigureAwait(false))
+                map[n.CleartextName] = n;
+            listings[relDir] = map;
+            listingOrder.Enqueue(relDir);
+            while (listingOrder.Count > maxCachedListings)
+                listings.Remove(listingOrder.Dequeue());
+            return map;
+        }
+
+        // Group jobs by destination folder so each folder is listed once and then dropped.
+        jobs.Sort(static (a, b) =>
+        {
+            var c = string.CompareOrdinal(a.ParentRelativeDir, b.ParentRelativeDir);
+            return c != 0 ? c : string.CompareOrdinal(a.RelativePath, b.RelativePath);
+        });
+
+        var checkedCount = 0;
+        foreach (var job in jobs)
+        {
+            ct.ThrowIfCancellationRequested();
+            var key = BackupSyncState.Key(vaultFolderName, job.RelativePath);
+            bool stale;
+            lock (stateLock) stale = syncState.Files.ContainsKey(key);
+            var skip = false;
+            if (!stale)
+            {
+                try
+                {
+                    var parentId = await ExistingDirIdAsync(job.ParentRelativeDir).ConfigureAwait(false);
+                    if (parentId is not null)
+                    {
+                        var listing = await ListingAsync(job.ParentRelativeDir, parentId).ConfigureAwait(false);
+                        if (listing.TryGetValue(job.FileName, out var node) && node.Kind == NodeKind.File && node.Size is long cipherSize)
+                        {
+                            var remoteClear = Cryptor.EstimateCleartextSize(cipherSize);
+                            skip = remoteClear == job.Size;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch
+                {
+                    // Listing failed: fall back to uploading (never skip on uncertainty).
+                    skip = false;
+                }
+            }
+            if (skip)
+            {
+                skipped++;
+                skippedBytes += job.Size;
+                lock (stateLock)
+                {
+                    syncState.Files[key] = new BackupFileFingerprint
+                    {
+                        Size = job.Size,
+                        ContentModificationUtcTicks = job.MtimeUtc.UtcTicks,
+                    };
+                }
+            }
+            else
+            {
+                kept.Add(job);
+            }
+            checkedCount++;
+            if (checkedCount % 200 == 0)
+            {
+                syncProgress?.Report(new BackupSyncProgressUpdate
+                {
+                    Phase = "scanning",
+                    WalkFinished = false,
+                    FilesSkipped = skipped,
+                    CurrentPath = $"Checking the vault for files already uploaded… {checkedCount}/{jobs.Count}",
+                });
+            }
+        }
+        return (kept, skipped, skippedBytes);
     }
 
     private static string FormatBytes(long bytes)

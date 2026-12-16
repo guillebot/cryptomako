@@ -157,6 +157,12 @@ public sealed partial class MainWindow : Window
 
     internal void RefreshStatusStrip()
     {
+        // Show that a saved password exists without revealing it: Unlock with the box empty uses it.
+        var pwPlaceholder = _vm.HasSavedPassword(_vm.Selected)
+            ? MainViewModel.SavedPasswordPlaceholder
+            : "Cryptomator vault password";
+        if (PasswordBox.PlaceholderText != pwPlaceholder)
+            PasswordBox.PlaceholderText = pwPlaceholder;
         if (_syncingUi) return;
         StatusBarText.Text = _vm.Status;
         RemoteHintText.Text = _vm.RemoteChangeHint;
@@ -255,6 +261,7 @@ public sealed partial class MainWindow : Window
         BackupProgressLabelText.Text = string.IsNullOrEmpty(_vm.BackupProgressLabel)
             ? (_vm.IsBackupSyncRunning ? "Syncing..." : "")
             : _vm.BackupProgressLabel;
+        BackupCountersText.Text = _vm.BackupCountersLabel ?? "";
         BackupSpeedText.Text = string.IsNullOrEmpty(_vm.BackupSpeedLabel) ? "" : ("Speed: " + _vm.BackupSpeedLabel);
         BackupEtaText.Text = _vm.BackupEtaLabel ?? "";
         BackupCurrentPathText.Text = _vm.BackupCurrentPath ?? "";
