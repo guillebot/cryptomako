@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using CryptoMako.CfApi;
 using Xunit;
 
@@ -254,7 +254,7 @@ public sealed class CfApiNotifyMutationTests
             return;
 
         var root = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Path.GetTempPath(),
             "CryptoMako",
             "cfapi-id-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);

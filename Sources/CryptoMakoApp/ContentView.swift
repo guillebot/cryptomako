@@ -89,6 +89,7 @@ private struct AppTextSizeModifier: ViewModifier {
 struct VaultTabView: View {
     @EnvironmentObject private var model: VaultAppModel
     @State private var showAddVault = false
+    @State private var showImportVault = false
     @State private var showTransferFailures = false
 
     var body: some View {
@@ -123,6 +124,10 @@ struct VaultTabView: View {
             VaultEditorSheet(mode: .add)
                 .environmentObject(model)
         }
+        .sheet(isPresented: $showImportVault) {
+            ImportVaultSheet()
+                .environmentObject(model)
+        }
     }
 
     private var header: some View {
@@ -144,6 +149,12 @@ struct VaultTabView: View {
                 Button("Lock All") { model.lockAll() }
                     .help("Lock every vault and disconnect them in Finder.")
             }
+            Button {
+                showImportVault = true
+            } label: {
+                Label("Import Vault…", systemImage: "square.and.arrow.down")
+            }
+            .help("Add a vault from an encrypted .cryptomako-vault file or a pasted share string.")
             Button {
                 showAddVault = true
             } label: {
@@ -171,8 +182,11 @@ struct VaultTabView: View {
                 .appFont(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("Add Vault…") { showAddVault = true }
-                .keyboardShortcut(.defaultAction)
+            HStack {
+                Button("Add Vault…") { showAddVault = true }
+                    .keyboardShortcut(.defaultAction)
+                Button("Import Vault…") { showImportVault = true }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -452,6 +466,10 @@ struct VaultCardView: View {
             Button("Back Up Vault Key…") { Task { await vault.backUpVaultKeyAndReport() } }
                 .disabled(vault.busy)
                 .help(VaultKeyBackup.explanation)
+            Button("Export Vault…") { Task { await vault.exportVault() } }
+                .help("Save this vault's connection and saved passwords to an encrypted .cryptomako-vault file, to import it on another Mac.")
+            Button("Share Vault…") { Task { await ShareWindowController.show(vault: vault) } }
+                .help("Show this vault's connection and saved passwords, with a share string and QR code, after Touch ID or your login password.")
             Divider()
             Button("Remove Vault…", role: .destructive) {
                 if let reason = model.removeBlockedReason(vault) {
@@ -500,10 +518,10 @@ struct RenameVaultPopover: View {
 
     private var renameFinderNote: String {
         if let custom = vault.finderName {
-            return "Finder keeps showing “\(custom)” (set in Edit Connection)."
+            return "Finder keeps showing “\(VaultFinderName.sidebarName(forDisplayName: custom))” (set in Edit Connection)."
         }
         let shown = VaultFinderName.defaultFinderName(forVaultName: text)
-        return "Finder shows “\(shown)” (~/Library/CloudStorage/\(VaultFinderName.cloudStorageFolderName(shown)))."
+        return VaultFieldLabels.finderSidebarNote(shown) + " (~/Library/CloudStorage/\(VaultFinderName.cloudStorageFolderName(shown)))."
     }
 
     var body: some View {
@@ -660,6 +678,13 @@ struct VaultDetailsView: View {
                 .appFont(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
+            HStack {
+                Button("Share Vault…") { Task { await ShareWindowController.show(vault: vault) } }
+                    .help("Show this vault's connection and saved passwords, with a share string and QR code, after Touch ID or your login password.")
+                Button("Export Vault…") { Task { await vault.exportVault() } }
+                    .help("Save this vault's connection and saved passwords to an encrypted .cryptomako-vault file.")
+                Spacer()
+            }
         }
     }
 
@@ -716,7 +741,7 @@ struct VaultEditorSheet: View {
     @State private var password = ""
     @State private var name = ""
     @State private var nameEdited = false
-    /// "Name in Finder" (empty = "CryptoMako - <vault name>").
+    /// "Name in Finder" (empty = the vault name; Finder shows "CryptoMako - <name>").
     @State private var finderName = ""
     @State private var unlockNow = true
     @State private var error: String?

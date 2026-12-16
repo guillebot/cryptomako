@@ -30,8 +30,14 @@ public sealed class VaultProfile
     [JsonPropertyName("usesLegacyStorage")]
     public bool UsesLegacyStorage { get; set; }
 
+    /// <summary>Whole-second UTC ("2026-12-15T21:10:00Z"), the form macOS writes.</summary>
     [JsonPropertyName("addedAt")]
-    public DateTimeOffset AddedAt { get; set; } = DateTimeOffset.UtcNow;
+    [JsonConverter(typeof(WholeSecondUtcConverter))]
+    public DateTimeOffset AddedAt { get; set; } = WholeSecondUtcConverter.Truncate(DateTimeOffset.UtcNow);
+
+    /// <summary>Keys written by other platforms that this version does not model (e.g. macOS "finderName"); kept on save.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraKeys { get; set; }
 
     /// <summary>
     /// "Remove from this PC when locked" (same key as macOS 1.2.3 "Remove from Mac when locked",
@@ -69,6 +75,17 @@ public sealed class VaultProfilesStore
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? DefaultVaultId { get; set; }
 
+    /// <summary>Top-level keys this version does not model; kept on save.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraKeys { get; set; }
+
+    /// <summary>
+    /// Set when vaults.json could not be read. This store is then read-only: Save refuses, so a
+    /// damaged file is never replaced by an empty or migrated one.
+    /// </summary>
+    [JsonIgnore]
+    public string? LoadError { get; set; }
+
     private static readonly JsonSerializerOptions Json = new()
     {
         WriteIndented = true,
@@ -79,25 +96,35 @@ public sealed class VaultProfilesStore
     /// <summary>
     /// Loads vaults.json, or creates it with the single-vault settings.json as
     /// vault #1 ("CryptoMako"). Idempotent; never modifies settings.json. An
-    /// unreadable vaults.json is moved aside, never deleted.
+    /// unreadable vaults.json is left untouched and <see cref="VaultProfilesFormatException"/> is thrown.
     /// </summary>
     public static VaultProfilesStore LoadOrMigrate(string storePath, string? legacySettingsPath)
     {
         if (File.Exists(storePath))
         {
+            VaultProfilesStore? loaded = null;
+            string? problem = null;
             try
             {
-                var loaded = JsonSerializer.Deserialize<VaultProfilesStore>(File.ReadAllText(storePath), Json);
-                if (loaded is not null)
-                {
-                    loaded.Profiles ??= new();
-                    foreach (var p in loaded.Profiles) p.Settings ??= new();
-                    return loaded;
-                }
+                loaded = JsonSerializer.Deserialize<VaultProfilesStore>(File.ReadAllText(storePath), Json);
+                if (loaded is null) problem = "the file is empty or contains only null";
             }
-            catch (JsonException) { }
-            var aside = $"{storePath}.unreadable-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
-            File.Move(storePath, aside);
+            catch (JsonException ex) { problem = ex.Message; }
+            catch (NotSupportedException ex) { problem = ex.Message; }
+            if (problem is not null)
+            {
+                // Never move, rewrite or silently replace a vaults.json that cannot be read.
+                throw new VaultProfilesFormatException(storePath, problem);
+            }
+            loaded!.Profiles ??= new();
+            loaded.Profiles.RemoveAll(p => p is null);
+            foreach (var p in loaded.Profiles)
+            {
+                p.Settings ??= new();
+                if (string.IsNullOrWhiteSpace(p.Id)) p.Id = Guid.NewGuid().ToString().ToUpperInvariant();
+                p.Name ??= "";
+            }
+            return loaded;
         }
 
         var store = new VaultProfilesStore();
@@ -124,17 +151,70 @@ public sealed class VaultProfilesStore
             || !string.IsNullOrWhiteSpace(settings.AccessKey) || !string.IsNullOrWhiteSpace(settings.LocalVaultPath);
     }
 
-    /// <summary>Settings to connect with; vault #1 follows settings.json live.</summary>
+    /// <summary>
+    /// Settings to connect with. vaults.json is the source of truth for every vault, vault #1
+    /// (usesLegacyStorage) included. settings.json is only a fallback for a vault #1 whose
+    /// vaults.json entry has no connection values yet (written by an older build, which saved
+    /// vault #1 to settings.json only).
+    /// </summary>
     public static VaultSettings SettingsFor(VaultProfile profile, string? legacySettingsPath)
     {
-        if (profile.UsesLegacyStorage && !string.IsNullOrEmpty(legacySettingsPath) && TryLegacy(legacySettingsPath, out var live))
+        if (profile.UsesLegacyStorage && !HasConnectionValues(profile.Settings)
+            && !string.IsNullOrEmpty(legacySettingsPath) && TryLegacy(legacySettingsPath, out var live))
             return live;
         return profile.Settings;
     }
 
-    /// <summary>Atomic write (temp file + replace).</summary>
+    private static bool HasConnectionValues(VaultSettings s) =>
+        !string.IsNullOrWhiteSpace(s.Endpoint) || !string.IsNullOrWhiteSpace(s.Bucket)
+        || !string.IsNullOrWhiteSpace(s.AccessKey) || !string.IsNullOrWhiteSpace(s.LocalVaultPath);
+
+    /// <summary>
+    /// Vault #1 saved by older builds lives in settings.json, and its copy inside vaults.json can be
+    /// stale (monster: vaults.json accessKey "" while settings.json had the key). Copies the live
+    /// settings.json values into that vault's vaults.json entry, in memory. Returns true when
+    /// something changed, so the caller can save vaults.json. Never modifies settings.json.
+    /// </summary>
+    public static bool AdoptLegacySettings(VaultProfilesStore store, string? legacySettingsPath)
+    {
+        if (store.LoadError is not null) return false;
+        if (string.IsNullOrEmpty(legacySettingsPath) || !TryLegacy(legacySettingsPath, out var live)) return false;
+        var changed = false;
+        foreach (var p in store.Profiles.Where(p => p.UsesLegacyStorage))
+        {
+            // settings.json without an access key never blanks one already in vaults.json.
+            if (string.IsNullOrWhiteSpace(live.AccessKey) && !string.IsNullOrWhiteSpace(p.Settings.AccessKey)) continue;
+            var adopted = live.Clone();
+            adopted.NormalizeForSave();
+            var current = p.Settings.Clone();
+            current.NormalizeForSave();
+            if (adopted.Serialize() == current.Serialize()) continue;
+            // Keep keys of other platforms that vaults.json already carries.
+            adopted.ExtraKeys ??= p.Settings.ExtraKeys;
+            p.Settings = adopted;
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// <summary>
+    /// Loads like <see cref="LoadOrMigrate"/>, but on a vaults.json parse failure returns an empty,
+    /// read-only store whose <see cref="LoadError"/> carries the message (for the UI).
+    /// </summary>
+    public static VaultProfilesStore LoadOrReport(string storePath, string? legacySettingsPath)
+    {
+        try { return LoadOrMigrate(storePath, legacySettingsPath); }
+        catch (VaultProfilesFormatException ex)
+        {
+            return new VaultProfilesStore { LoadError = ex.Message };
+        }
+    }
+
+    /// <summary>Atomic write (temp file + replace). Refuses when the file could not be read.</summary>
     public void Save(string path)
     {
+        if (LoadError is not null)
+            throw new VaultProfilesFormatException(path, "not saving over a vaults.json that could not be read. " + LoadError);
         var dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         foreach (var p in Profiles) p.Settings.NormalizeForSave();
@@ -282,9 +362,17 @@ public sealed class VaultProfilesStore
 /// <summary>Per-vault secret accounts and lookup.</summary>
 public static class VaultSecrets
 {
-    /// <summary>Persistent account: unsuffixed for vault #1 (legacy), else <c>ACCOUNT.&lt;id&gt;</c> like the macOS Keychain.</summary>
+    /// <summary>
+    /// Persistent account: <c>ACCOUNT.&lt;id&gt;</c> for every vault, like the macOS Keychain.
+    /// Vault #1 (usesLegacyStorage) used the unsuffixed account; that stays as a read fallback
+    /// and is copied to the per-vault account by <see cref="MigrateLegacySecrets"/>.
+    /// Before any vault exists (profile null) the unsuffixed account is used.
+    /// </summary>
     public static string Account(string baseAccount, VaultProfile? profile) =>
-        profile is null || profile.UsesLegacyStorage ? baseAccount : $"{baseAccount}.{profile.Id}";
+        profile is null ? baseAccount : $"{baseAccount}.{profile.Id}";
+
+    /// <summary>The unsuffixed account vault #1 used before per-vault accounts.</summary>
+    public static string LegacyAccount(string baseAccount) => baseAccount;
 
     /// <summary>Per-vault env override, e.g. CRYPTOMAKO_PASSWORD_WORK_PHOTOS.</summary>
     public static string EnvName(string baseAccount, VaultProfile profile)
@@ -321,18 +409,121 @@ public static class VaultSecrets
         }
         var stored = store.GetSecret(Account(baseAccount, profile));
         if (!string.IsNullOrEmpty(stored)) return stored;
+        if (profile is { UsesLegacyStorage: true })
+        {
+            // Not migrated yet: vault #1's secret is still under the unsuffixed account.
+            var legacy = store.GetSecret(LegacyAccount(baseAccount));
+            if (!string.IsNullOrEmpty(legacy)) return legacy;
+        }
         var env = Environment.GetEnvironmentVariable(baseAccount);
         return string.IsNullOrEmpty(env) ? null : env;
     }
 
-    public static void Set(ISecretStore store, string baseAccount, VaultProfile? profile, string value) =>
+    /// <summary>
+    /// Saves to the vault's own account. For vault #1 the unsuffixed account is kept in sync, so an
+    /// older build (which reads only that one) still sees the current secret.
+    /// </summary>
+    public static void Set(ISecretStore store, string baseAccount, VaultProfile? profile, string value)
+    {
         store.SetSecret(Account(baseAccount, profile), value);
+        if (profile is { UsesLegacyStorage: true })
+            store.SetSecret(LegacyAccount(baseAccount), value);
+    }
 
-    /// <summary>Forget a removed vault's secrets (never touches vault #1's legacy accounts).</summary>
+    /// <summary>
+    /// One-time migration: copies vault #1's secrets from the unsuffixed accounts
+    /// (CRYPTOMAKO_SECRET_KEY, CRYPTOMAKO_PASSWORD) to its per-vault accounts
+    /// (CRYPTOMAKO_SECRET_KEY.&lt;id&gt;, CRYPTOMAKO_PASSWORD.&lt;id&gt;) when the per-vault one is empty.
+    /// The old entry is never deleted: it is read first, the copy is written, and the copy is read
+    /// back before the migration counts as done. Also moves a draft's secrets (saved before vault #1
+    /// existed) into vault #1. Returns the accounts copied. Never throws on store errors.
+    /// </summary>
+    public static List<string> MigrateLegacySecrets(ISecretStore store, VaultProfilesStore vaults)
+    {
+        var copied = new List<string>();
+        if (!store.IsPersistent || vaults.LoadError is not null) return copied;
+        foreach (var p in vaults.Profiles.Where(p => p.UsesLegacyStorage))
+        {
+            foreach (var a in new[] { SecretAccounts.SecretKey, SecretAccounts.Password })
+            {
+                try
+                {
+                    var target = Account(a, p);
+                    if (!string.IsNullOrEmpty(store.GetStoredSecret(target))) continue;
+                    var old = store.GetStoredSecret(LegacyAccount(a));
+                    if (string.IsNullOrEmpty(old)) continue;
+                    store.SetSecret(target, old);
+                    if (store.GetStoredSecret(target) == old) copied.Add(target);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+                {
+                    // Keep using the old entry through the read fallback; retry next launch.
+                }
+            }
+        }
+        return copied;
+    }
+
+    /// <summary>Copies secrets saved under the unsuffixed accounts (draft, before vault #1 existed) to vault #1.</summary>
+    public static void AdoptDraftSecrets(ISecretStore store, VaultProfile created)
+    {
+        if (!store.IsPersistent) return;
+        foreach (var a in new[] { SecretAccounts.SecretKey, SecretAccounts.Password })
+        {
+            try
+            {
+                var target = Account(a, created);
+                if (!string.IsNullOrEmpty(store.GetStoredSecret(target))) continue;
+                var old = store.GetStoredSecret(LegacyAccount(a));
+                if (!string.IsNullOrEmpty(old)) store.SetSecret(target, old);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or PlatformNotSupportedException) { }
+        }
+    }
+
+    /// <summary>
+    /// Forget a removed vault's per-vault secrets. Vault #1's unsuffixed legacy accounts are left
+    /// untouched, as before.
+    /// </summary>
     public static void DeleteAll(ISecretStore store, VaultProfile profile)
     {
-        if (profile.UsesLegacyStorage) return;
         foreach (var a in new[] { SecretAccounts.Password, SecretAccounts.SecretKey })
             store.DeleteSecret(Account(a, profile));
     }
+}
+
+/// <summary>vaults.json exists but cannot be parsed. The file is left as it is.</summary>
+public sealed class VaultProfilesFormatException : Exception
+{
+    public string Path { get; }
+    public VaultProfilesFormatException(string path, string problem)
+        : base($"Cannot read the vault list {path}: {problem}. The file was left unchanged; fix it or restore a backup, then restart CryptoMako.")
+        => Path = path;
+}
+
+/// <summary>Reads any ISO-8601 date; writes whole-second UTC, e.g. "2026-12-15T21:10:00Z".</summary>
+public sealed class WholeSecondUtcConverter : JsonConverter<DateTimeOffset>
+{
+    public static DateTimeOffset Truncate(DateTimeOffset v)
+    {
+        var u = v.ToUniversalTime();
+        return new DateTimeOffset(u.Year, u.Month, u.Day, u.Hour, u.Minute, u.Second, TimeSpan.Zero);
+    }
+
+    public override DateTimeOffset Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null) return Truncate(DateTimeOffset.UtcNow);
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            var text = reader.GetString();
+            if (DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AssumeUniversal, out var v))
+                return v.ToUniversalTime();
+            if (DateTimeOffset.TryParse(text, out v)) return v.ToUniversalTime();
+        }
+        throw new JsonException("addedAt is not a date");
+    }
+
+    public override void Write(Utf8JsonWriter writer, DateTimeOffset value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(Truncate(value).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture));
 }

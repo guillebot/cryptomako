@@ -40,7 +40,7 @@ public class AppShellTests
             return;
 
         var root = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Path.GetTempPath(),
             "CryptoMako",
             "cfapi-test-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -81,7 +81,7 @@ public class AppShellTests
 
         var pass = File.ReadAllText(passPath).TrimEnd('\n', '\r');
         var root = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Path.GetTempPath(),
             "CryptoMako",
             "cfapi-ph-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);

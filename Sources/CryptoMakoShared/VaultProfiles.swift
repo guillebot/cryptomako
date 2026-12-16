@@ -114,7 +114,7 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     /// Vault name (CryptoMako window, menu bar, CLI). Unique; see `VaultFinderName`.
     public var name: String
     /// Optional "Name in Finder" (File Provider domain displayName). nil = the
-    /// default "CryptoMako - <name>" (`VaultFinderName.defaultFinderName`). vaults.json
+    /// default, the vault name (1.2.12; before, "CryptoMako - <name>") (`VaultFinderName.defaultFinderName`). vaults.json
     /// key `finderName` (1.2.6); other platforms may ignore it.
     public var finderName: String?
     public var settings: VaultSettings
@@ -534,22 +534,42 @@ public enum VaultFinderName {
     /// "CryptoMako - " plus a 40-character vault name, with room to spare.
     public static let finderNameMaxLength = 60
 
-    /// Default "Name in Finder": "CryptoMako - <vault name>". The vault migrated from
-    /// the single-vault app is named "CryptoMako"; it gets "CryptoMako - Vault"
-    /// instead of "CryptoMako - CryptoMako".
-    public static func defaultFinderName(forVaultName vaultName: String) -> String {
-        let n = normalize(vaultName)
-        if n.isEmpty || folderKey(n) == folderKey(VaultProfilesStore.legacyDomainDisplayName) {
-            return finderNamePrefix + "Vault"
+    /// Removes leading "CryptoMako - " (or "CryptoMako-", any case, repeated).
+    /// Since 1.2.12 the domain displayName is registered WITHOUT this prefix,
+    /// because macOS puts the app name in front of it in the Finder sidebar
+    /// ("CryptoMako - CryptoMako - vault" was shown before).
+    public static func strippingAppPrefix(_ raw: String) -> String {
+        var n = normalize(raw)
+        while true {
+            let lower = n.lowercased()
+            if lower.hasPrefix("cryptomako - ") {
+                n = normalize(String(n.dropFirst("cryptomako - ".count)))
+            } else if lower.hasPrefix("cryptomako-") {
+                n = normalize(String(n.dropFirst("cryptomako-".count)))
+            } else {
+                return n
+            }
         }
-        return finderNamePrefix + n
+    }
+
+    /// Default domain displayName (1.2.12): the vault name without a leading
+    /// "CryptoMako - ". A vault named "CryptoMako" (the migrated single vault) or
+    /// an empty name gives "Vault", so Finder shows "CryptoMako - Vault" and never
+    /// a bare "CryptoMako".
+    public static func defaultFinderName(forVaultName vaultName: String) -> String {
+        let n = strippingAppPrefix(vaultName)
+        if n.isEmpty || isBareAppName(n) {
+            return "Vault"
+        }
+        return n
     }
 
     /// Stored form of a custom Finder name: nil when empty or a bare "CryptoMako"
-    /// (= use the default, "CryptoMako - <vault name>").
+    /// (= use the default, the vault name). A leading "CryptoMako - " is dropped
+    /// (1.2.12), so older custom names stop doubling the prefix in Finder.
     public static func storedFinderName(_ raw: String?) -> String? {
         guard let raw else { return nil }
-        let n = normalize(raw)
+        let n = strippingAppPrefix(raw)
         if n.isEmpty || isBareAppName(n) { return nil }
         return n
     }
@@ -559,9 +579,16 @@ public enum VaultFinderName {
         folderKey(normalize(name)) == folderKey(VaultProfilesStore.legacyDomainDisplayName)
     }
 
-    /// The name Finder shows: the custom one unless empty or bare, else the default.
+    /// The domain displayName: the custom one unless empty or bare, else the default.
+    /// Never empty and never a bare "CryptoMako".
     public static func effectiveFinderName(custom: String?, vaultName: String) -> String {
         storedFinderName(custom) ?? defaultFinderName(forVaultName: vaultName)
+    }
+
+    /// What the Finder sidebar shows for a domain displayName: macOS puts the
+    /// app name in front of it.
+    public static func sidebarName(forDisplayName displayName: String) -> String {
+        finderNamePrefix + displayName
     }
 
     /// nil = valid. Empty is valid (= the default). `others` are the effective

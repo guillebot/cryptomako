@@ -203,7 +203,9 @@ public sealed partial class VaultSession : IAsyncDisposable, IDisposable
         if (node.Kind != NodeKind.File)
             throw new InvalidOperationException($"not a file: {cleartextPath}");
 
-        var ciphertext = await _store.GetObjectAsync(node.CiphertextKey, ct).ConfigureAwait(false);
+        var download = await _store.GetObjectWithETagAsync(node.CiphertextKey, ct).ConfigureAwait(false);
+        RememberETag(node.CiphertextKey, download.ETag);
+        var ciphertext = download.Data;
         // Worker cryptor: shared AesSiv is not safe across CfAPI FETCH + Backup Sync threads.
         using var worker = MakeWorkerCryptor();
         return worker.DecryptContent(ciphertext);
@@ -251,6 +253,7 @@ public sealed partial class VaultSession : IAsyncDisposable, IDisposable
                 Size = obj.Size,
                 ETag = obj.ETag,
             });
+            RememberListedETag(obj.Key, obj.ETag);
         }
 
         foreach (var common in listing.CommonPrefixes)
@@ -305,6 +308,7 @@ public sealed partial class VaultSession : IAsyncDisposable, IDisposable
             }
         }
 
+        nodes = DedupePaddingForms(nodes);
         nodes.Sort((a, b) => string.Compare(a.CleartextName, b.CleartextName, StringComparison.Ordinal));
         return nodes;
     }
@@ -344,6 +348,7 @@ public sealed partial class VaultSession : IAsyncDisposable, IDisposable
         try
         {
             var head = await _store.HeadObjectAsync(folderPrefix + "contents.c9r", ct);
+            RememberListedETag(folderPrefix + "contents.c9r", head.ETag);
             return new VaultNode
             {
                 CleartextName = clear,

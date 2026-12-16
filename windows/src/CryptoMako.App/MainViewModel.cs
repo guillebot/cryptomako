@@ -13,7 +13,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public enum Tab { Vault, Backup, Settings }
 
     private readonly ISecretStore _secrets;
-    private string _log = "";
+    private readonly LogBuffer _log = new();
     private Tab _selectedTab = Tab.Vault;
     private string _password = "";
     private string _backupSource = "";
@@ -46,7 +46,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             ? AppPreferences.Deserialize(File.ReadAllText(AppPaths.PreferencesPath))
             : new AppPreferences();
         Vaults = LoadVaultsSafe();
+        PersistLegacyVaultInVaultsJson();
         _selectedId = Vaults.Default?.Id;
+        if (VaultsLoadError is not null) AppendLog(VaultsLoadError);
         RebuildControllers();
         BackupSources = File.Exists(AppPaths.BackupSourcesPath)
             ? BackupSourcesStore.LoadFromFile(AppPaths.BackupSourcesPath)
@@ -64,6 +66,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     /// <summary>All configured vaults (vaults.json). Vault #1 is the migrated settings.json.</summary>
     public VaultProfilesStore Vaults { get; private set; }
+
+    /// <summary>Message when vaults.json could not be read (the file is left unchanged and saving is refused).</summary>
+    public static string? VaultsLoadError { get; private set; }
 
     public IReadOnlyList<VaultProfile> VaultProfiles => Vaults.Profiles;
 
@@ -91,10 +96,46 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 
     public int UnlockedCount => _controllers.Count(c => c.IsUnlocked);
 
+    /// <summary>
+    /// vaults.json keeps every vault's connection settings, vault #1 included. Older builds saved
+    /// vault #1 to settings.json only, so its vaults.json entry can be stale (e.g. accessKey "").
+    /// Copy settings.json into it once, and copy vault #1's secrets from the unsuffixed Credential
+    /// Manager entries to its per-vault entries. settings.json and the old entries are kept.
+    /// </summary>
+    private void PersistLegacyVaultInVaultsJson()
+    {
+        if (Vaults.LoadError is not null) return;
+        try
+        {
+            if (VaultProfilesStore.AdoptLegacySettings(Vaults, AppPaths.SettingsPath))
+            {
+                Vaults.Save(AppPaths.VaultsPath);
+                AppendLog($"copied vault #1 settings from settings.json into {AppPaths.VaultsPath}");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or VaultProfilesFormatException)
+        {
+            AppendLog("could not update vaults.json with vault #1 settings: " + ex.Message);
+        }
+        var copied = VaultSecrets.MigrateLegacySecrets(_secrets, Vaults);
+        if (copied.Count > 0)
+            AppendLog("copied vault #1 secrets to per-vault Credential Manager entries: " + string.Join(", ", copied));
+    }
+
     private static VaultProfilesStore LoadVaultsSafe()
     {
-        try { return VaultProfilesStore.LoadOrMigrate(AppPaths.VaultsPath, AppPaths.SettingsPath); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return new VaultProfilesStore(); }
+        try
+        {
+            var store = VaultProfilesStore.LoadOrReport(AppPaths.VaultsPath, AppPaths.SettingsPath);
+            if (store.LoadError is not null) VaultsLoadError = store.LoadError;
+            return store;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Unreadable for now (locked/permissions): do not let a later save replace it.
+            VaultsLoadError = $"Cannot read the vault list {AppPaths.VaultsPath}: {ex.Message}. The file was left unchanged.";
+            return new VaultProfilesStore { LoadError = VaultsLoadError };
+        }
     }
 
     private VaultController MakeController(VaultProfile? profile, VaultSettings settings)
@@ -568,11 +609,10 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         private set { if (Selected.Status != value) { Selected.Status = value; } }
     }
 
-    public string Log
-    {
-        get => _log;
-        private set { if (_log != value) { _log = value; OnPropertyChanged(); } }
-    }
+    public string Log => _log.Text;
+
+    /// <summary>Changes whenever a log line is appended (UI skips work when unchanged).</summary>
+    public long LogVersion => _log.Version;
 
     public string Password
     {
@@ -663,26 +703,29 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public void SaveSettings()
     {
         Settings.NormalizeForSave();
-        if (ActiveVault is { UsesLegacyStorage: false } active)
+        if (ActiveVault is { } active)
         {
+            // Every vault, vault #1 included, keeps its settings in vaults.json.
             active.Settings = Settings.Clone();
             Vaults.Save(AppPaths.VaultsPath);
+            // Vault #1 also mirrors them to settings.json, which older builds and the CLI read.
+            if (active.UsesLegacyStorage)
+                Settings.SaveToFile(AppPaths.SettingsPath);
         }
         else
         {
-            // Vault #1 (or no vault yet) keeps settings.json; a first save migrates it into vault #1.
+            // No vault yet: settings.json; the first save migrates it into vault #1.
             Settings.SaveToFile(AppPaths.SettingsPath);
-            if (ActiveVault is null)
-            {
-                Vaults = LoadVaultsSafe();
-                RebuildControllers();
-                RaiseVaultsChanged();
-            }
+            Vaults = LoadVaultsSafe();
+            foreach (var created in Vaults.Profiles) VaultSecrets.AdoptDraftSecrets(_secrets, created);
+            PersistLegacyVaultInVaultsJson();
+            RebuildControllers();
+            RaiseVaultsChanged();
         }
         Preferences.ClampSyncWorkers();
         Directory.CreateDirectory(Path.GetDirectoryName(AppPaths.PreferencesPath)!);
         File.WriteAllText(AppPaths.PreferencesPath, Preferences.Serialize());
-        AppendLog($"saved settings → {(ActiveVault is { UsesLegacyStorage: false } ? AppPaths.VaultsPath : AppPaths.SettingsPath)}");
+        AppendLog($"saved settings → {(ActiveVault is null ? AppPaths.SettingsPath : ActiveVault.UsesLegacyStorage ? AppPaths.VaultsPath + " (mirrored to settings.json)" : AppPaths.VaultsPath)}");
         // Bandwidth cap applies live to a running Sync; workers/excludes need the next Sync.
         var live = Volatile.Read(ref _liveBandwidthLimiter);
         if (live is not null)
@@ -890,8 +933,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             // One live limiter for the whole run (all sources); SaveSettings hot-reloads it.
             var bandwidthLimiter = UploadBandwidthLimiter.Live(Preferences);
             Volatile.Write(ref _liveBandwidthLimiter, bandwidthLimiter);
-            var progress = new Progress<string>(p => AppendLog(p));
-            var syncProgress = new Progress<BackupSyncProgressUpdate>(ApplyBackupProgress);
+            // Not Progress<T>: that posts every report to the UI thread's SynchronizationContext.
+            // These callbacks run on the engine's worker threads; the window polls for changes
+            // a few times a second (see MainWindow backup UI timer).
+            var progress = new InlineProgress<string>(AppendLog);
+            var syncProgress = new InlineProgress<BackupSyncProgressUpdate>(ApplyBackupProgress);
             var mode = AppPreferences.NormalizeBackupTransferMode(Preferences.BackupTransferMode);
             var modeVerb = mode == AppPreferences.BackupTransferModeSync ? "Sync" : "Backup";
             AppendLog($"{modeVerb.ToLowerInvariant()} mode ({mode}) starting for {plan.Count} source(s)");
@@ -911,7 +957,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 BackupCurrentSourceName = src.VaultFolderName + " → " + dest.Name;
                 BackupCurrentPath = src.Path;
                 BackupProgressLabel = "Counting local files...";
-                var result = await engine.SyncAsync(
+                // Run the engine from the thread pool so none of its synchronous parts
+                // (planning, state file IO, hashing) run on the UI thread.
+                var result = await Task.Run(() => engine.SyncAsync(
                     destSession,
                     src.Path,
                     src.VaultFolderName,
@@ -921,7 +969,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                     syncProgress: syncProgress,
                     isSMB: src.IsSMB,
                     ct: linked.Token,
-                    bandwidthLimiter: bandwidthLimiter);
+                    bandwidthLimiter: bandwidthLimiter)).ConfigureAwait(true);
                 uploaded += result.FilesUploaded;
                 skipped += result.FilesSkipped;
                 scanned += result.FilesScanned;
@@ -1174,6 +1222,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public void ReloadSettingsFromDisk()
     {
         Vaults = LoadVaultsSafe();
+        PersistLegacyVaultInVaultsJson();
         RebuildControllers();
         if (_controllers.Count == 0 && _draft is not null && File.Exists(AppPaths.SettingsPath) && !_draft.IsUnlocked)
             _draft.Settings = VaultSettings.LoadFromFile(AppPaths.SettingsPath);
@@ -1344,13 +1393,40 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         return string.Format(CultureInfo.InvariantCulture, "ETA {0:0.0}h", remain / 3600);
     }
 
+    /// <summary>
+    /// "List root" / "List recursive" (macOS VaultController.refreshListing): lists the selected
+    /// unlocked vault with its open session, no passphrase prompt. Returns the listing text.
+    /// </summary>
+    public async Task<(string Text, string Summary)> ListSelectedVaultAsync(bool recursive, CancellationToken ct = default)
+    {
+        var c = Selected;
+        var session = c.Session ?? throw new InvalidOperationException("Unlock this vault first.");
+        List<string> entries;
+        var truncated = false;
+        if (recursive)
+        {
+            var all = await Task.Run(() => session.ListAsync("/", recursive: true, ct), ct).ConfigureAwait(true);
+            truncated = all.Count > VaultListingFormatter.MaxRecursiveEntries;
+            entries = all.Take(VaultListingFormatter.MaxRecursiveEntries).ToList();
+        }
+        else
+        {
+            entries = (await Task.Run(() => session.ListAsync("/", recursive: false, ct), ct).ConfigureAwait(true)).ToList();
+        }
+        var text = VaultListingFormatter.Format(session.Metadata, entries, recursive, truncated);
+        var summary = VaultListingFormatter.Summary(recursive, entries.Count);
+        AppendLog($"[{c.Name}] {summary}");
+        return (text, summary);
+    }
+
     /// <summary>Host/UI log sink (Explorer connect, soft CfAPI notes).</summary>
     public void LogLine(string line) => AppendLog(line);
 
     private void AppendLog(string line)
     {
         var stamp = DateTime.Now.ToString("HH:mm:ss");
-        Log = string.IsNullOrEmpty(Log) ? $"[{stamp}] {line}" : Log + "\n" + $"[{stamp}] {line}";
+        _log.Append($"[{stamp}] {line}");
+        OnPropertyChanged(nameof(Log));
     }
 
     private void OnPropertyChanged([CallerMemberName] string? name = null) =>
@@ -1378,3 +1454,11 @@ public sealed record AddVaultRequest(
     string? SecretKey,
     bool SavePassword,
     bool RemoveFromPcWhenLocked);
+
+/// <summary>IProgress that invokes the handler on the reporting thread (no UI marshaling).</summary>
+public sealed class InlineProgress<T> : IProgress<T>
+{
+    private readonly Action<T> _handler;
+    public InlineProgress(Action<T> handler) => _handler = handler;
+    public void Report(T value) => _handler(value);
+}

@@ -18,14 +18,14 @@ final class FinderNameTests: XCTestCase {
     }
 
     func testDefaultFinderName() {
-        XCTAssertEqual(VaultFinderName.defaultFinderName(forVaultName: "Vault"), "CryptoMako - Vault")
-        XCTAssertEqual(VaultFinderName.defaultFinderName(forVaultName: "truenas-vault"), "CryptoMako - truenas-vault")
-        XCTAssertEqual(VaultFinderName.defaultFinderName(forVaultName: "  Fotos  "), "CryptoMako - Fotos")
+        XCTAssertEqual(VaultFinderName.defaultFinderName(forVaultName: "Vault"), "Vault")
+        XCTAssertEqual(VaultFinderName.defaultFinderName(forVaultName: "truenas-vault"), "truenas-vault")
+        XCTAssertEqual(VaultFinderName.defaultFinderName(forVaultName: "  Fotos  "), "Fotos")
         // The vault migrated from the single-vault app is called "CryptoMako".
-        XCTAssertEqual(VaultFinderName.defaultFinderName(forVaultName: "CryptoMako"), "CryptoMako - Vault")
-        XCTAssertEqual(VaultFinderName.defaultFinderName(forVaultName: "cryptomako"), "CryptoMako - Vault")
-        XCTAssertEqual(VaultFinderName.defaultFinderName(forVaultName: ""), "CryptoMako - Vault")
-        XCTAssertEqual(VaultFinderName.cloudStorageFolderName("CryptoMako - Vault"), "CryptoMako-CryptoMako-Vault")
+        XCTAssertEqual(VaultFinderName.defaultFinderName(forVaultName: "CryptoMako"), "Vault")
+        XCTAssertEqual(VaultFinderName.defaultFinderName(forVaultName: "cryptomako"), "Vault")
+        XCTAssertEqual(VaultFinderName.defaultFinderName(forVaultName: ""), "Vault")
+        XCTAssertEqual(VaultFinderName.cloudStorageFolderName("Vault"), "CryptoMako-Vault")
     }
 
     func testEveryDefaultIsAValidFinderName() {
@@ -61,7 +61,7 @@ final class FinderNameTests: XCTestCase {
         try Data(json.utf8).write(to: url)
         let store = try XCTUnwrap(VaultProfilesStore.load(from: url))
         XCTAssertEqual(store.profiles.map(\.finderName), [nil, nil])
-        XCTAssertEqual(store.profiles.map(\.effectiveFinderName), ["CryptoMako - Vault", "CryptoMako - truenas-vault"])
+        XCTAssertEqual(store.profiles.map(\.effectiveFinderName), ["Vault", "truenas-vault"])
         // Saving without a custom name writes no finderName key (other platforms see no change).
         try store.save(to: url)
         let saved = try String(contentsOf: url, encoding: .utf8)
@@ -80,7 +80,7 @@ final class FinderNameTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("\"finderName\""))
         p = VaultProfile(name: "Vault", settings: VaultSettings(), finderName: "")
         XCTAssertNil(p.finderName)
-        XCTAssertEqual(p.effectiveFinderName, "CryptoMako - Vault")
+        XCTAssertEqual(p.effectiveFinderName, "Vault")
     }
 
     func testConnectionLabels() {
@@ -91,7 +91,7 @@ final class FinderNameTests: XCTestCase {
         XCTAssertEqual(VaultFieldLabels.endpoint, "Endpoint URL")
         XCTAssertEqual(VaultFieldLabels.region, "Region")
         XCTAssertEqual(VaultFieldLabels.finderName, "Name in Finder (optional)")
-        XCTAssertEqual(VaultFieldLabels.finderNameHelp(vaultName: "Vault"), "Shown in Finder → Locations. Leave empty for “CryptoMako - Vault”.")
+        XCTAssertEqual(VaultFieldLabels.finderNameHelp(vaultName: "Vault"), "Leave empty to use the vault name, “Vault”. Finder shows this vault as “CryptoMako - Vault”.")
         XCTAssertEqual(VaultFieldLabels.missingAccessKeyID, "Enter the access key ID.")
         XCTAssertEqual(VaultFieldLabels.missingSecretAccessKey, "Enter the secret access key.")
     }

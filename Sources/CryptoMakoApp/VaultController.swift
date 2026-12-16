@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CryptoMakoS3
 import CryptoMakoShared
 import CryptoMakoVault
@@ -144,6 +145,8 @@ final class VaultController: ObservableObject, Identifiable {
     @Published var secretKey = ""
     @Published var password = ""
     @Published var status: Status = .locked
+    /// Sent each time this vault locks (the Share Vault window closes on it).
+    let lockEvents = PassthroughSubject<Void, Never>()
     /// TCP reachability of settings.endpoint (S3). nil = not probed yet / local mode.
     @Published var endpointReachable: Bool? = nil
     @Published var connectivityBanner: String = ""
@@ -176,7 +179,7 @@ final class VaultController: ObservableObject, Identifiable {
     private(set) var activeSession: VaultSession?
     private var activeStore: (any ObjectStore)?
 
-    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "vault")
+    static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "vault")
 
     init(profile: VaultProfile, app: VaultAppModel?) {
         self.id = profile.id
@@ -385,6 +388,7 @@ final class VaultController: ObservableObject, Identifiable {
         activeStore = nil
         activeSession = nil
         status = .locked
+        lockEvents.send()
         jti = nil
         sessionUser = ""
         sessionLocation = ""
