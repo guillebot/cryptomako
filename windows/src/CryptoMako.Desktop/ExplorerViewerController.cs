@@ -105,8 +105,28 @@ internal sealed class ExplorerViewerController : IDisposable
         var registeredThisCall = false;
         try
         {
+            // Fast path: the sync root is still registered at this folder (previous session quit or
+            // crashed while unlocked, or the vault is kept on this PC when locked). Adopt it and
+            // reconnect instead of unregistering and deleting hundreds of thousands of placeholders.
+            if (TryReuseExistingSyncRoot())
+            {
+                registeredThisCall = true;
+                try
+                {
+                    await FinishConnectAsync(ct, reused: true).ConfigureAwait(false);
+                    return;
+                }
+                catch (Exception rex) when (rex is not OperationCanceledException)
+                {
+                    _vm.LogLine("CfAPI: reused sync root did not come up cleanly, doing a full recreate: " + ShortEx(rex));
+                    try { _provider?.Disconnect(); } catch { /* ignore */ }
+                    _vault.BindExplorerViewer(null);
+                }
+            }
+
             // Always start clean: disconnect + scrub ALL CryptoMako orphans, then fresh root dir.
             // Never leave a registered-but-disconnected root for Explorer to open.
+            _provider ??= NewProvider();
             try { _provider.Disconnect(); } catch { /* ignore */ }
             var scrub = _provider.CleanupOrphans(_account);
             _vm.LogLine("CfAPI orphan cleanup: " + scrub.Replace('\n', ' '));
@@ -126,6 +146,61 @@ internal sealed class ExplorerViewerController : IDisposable
             EnsureRegistered(_account);
             registeredThisCall = true;
 
+            await FinishConnectAsync(ct, reused: false).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _vm.LogLine("CfAPI connect failed: " + ex.Message.Replace('\n', ' '));
+            try { _provider?.Disconnect(); } catch { /* ignore */ }
+            _vault.BindExplorerViewer(null);
+            // Always scrub after a failed Register/Connect so Explorer never keeps a dead pin.
+            if (registeredThisCall && _provider is not null)
+            {
+                try
+                {
+                    var scrub = _provider.CleanupOrphans(_account);
+                    _vm.LogLine("CfAPI hard-fail cleanup: " + scrub.Replace('\n', ' '));
+                }
+                catch { /* ignore */ }
+            }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Adopts this vault's existing shell registration when the folder exists and is registered there.
+    /// Cheap (registry reads only): never unregisters or deletes anything.
+    /// </summary>
+    private bool TryReuseExistingSyncRoot()
+    {
+        try
+        {
+            _provider ??= NewProvider();
+            if (!Directory.Exists(_syncRootPath)) return false;
+            if (_vault.Session is null) return false;
+            _provider.AttachSession(_vault.Session);
+            if (!_provider.TryAdoptExistingRegistration(_account)) return false;
+            try
+            {
+                var n32 = _provider.RemoveStale32BitNamespaceEntries();
+                if (n32 > 0) _vm.LogLine("CfAPI: removed stale 32-bit Explorer entries: " + n32);
+            }
+            catch { /* ignore */ }
+            _vm.LogLine("CfAPI: reusing existing sync root registration at " + _syncRootPath + " (no unregister / delete)");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _vm.LogLine("CfAPI: reuse check failed: " + ShortEx(ex));
+            return false;
+        }
+    }
+
+    /// <summary>Connect, seed root placeholders, probe, and open Explorer. Shared by reuse and fresh paths.</summary>
+    private async Task FinishConnectAsync(CancellationToken ct, bool reused)
+    {
+        if (_provider is null)
+            throw new InvalidOperationException("provider missing");
             _provider.Connect();
             if (!_provider.IsConnected)
                 throw new InvalidOperationException("CfConnectSyncRoot did not leave the provider connected");
@@ -209,25 +284,8 @@ internal sealed class ExplorerViewerController : IDisposable
                 " connected=" + st.Connected +
                 " winrt=" + st.WinRtShell +
                 " shell=" + (st.ShellRegistration ?? "?") +
-                " path=" + _syncRootPath);
-        }
-        catch (Exception ex)
-        {
-            _vm.LogLine("CfAPI connect failed: " + ex.Message.Replace('\n', ' '));
-            try { _provider?.Disconnect(); } catch { /* ignore */ }
-            _vault.BindExplorerViewer(null);
-            // Always scrub after a failed Register/Connect so Explorer never keeps a dead pin.
-            if (registeredThisCall && _provider is not null)
-            {
-                try
-                {
-                    var scrub = _provider.CleanupOrphans(_account);
-                    _vm.LogLine("CfAPI hard-fail cleanup: " + scrub.Replace('\n', ' '));
-                }
-                catch { /* ignore */ }
-            }
-            throw;
-        }
+                " path=" + _syncRootPath +
+                " reused=" + reused);
     }
 
     /// <summary>
