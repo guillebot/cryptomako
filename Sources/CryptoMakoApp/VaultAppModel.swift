@@ -318,7 +318,7 @@ final class VaultAppModel: ObservableObject {
 
     func lockAll() {
         for vault in vaults where vault.isUnlocked || vault.status == .connecting {
-            vault.lock()
+            vault.lockFromUser()
         }
     }
 

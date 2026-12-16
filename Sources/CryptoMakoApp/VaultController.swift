@@ -127,7 +127,7 @@ final class VaultController: ObservableObject, Identifiable {
 
     /// The File Provider domain displayName: what Finder shows under Locations.
     var finderDisplayName: String {
-        finderName ?? VaultFinderName.defaultFinderName(forVaultName: name)
+        VaultFinderName.effectiveFinderName(custom: finderName, vaultName: name)
     }
 
     // MARK: Session state
@@ -244,7 +244,7 @@ final class VaultController: ObservableObject, Identifiable {
     static let lockFinderNote =
         "Lock disconnects this vault in Finder until you unlock. Files already downloaded stay on this Mac until you use Free up space."
     static let lockRemoveNote =
-        "Remove from Mac when locked is on: Lock waits for uploads, then removes this vault from Finder and deletes its downloaded files from this Mac. Unlock adds it back."
+        "Leave no traces when locked is on: Lock waits for uploads, then erases this vault's downloaded files, Finder listings, caches and temporary files from this Mac. Nothing is deleted from the bucket. Unlock adds it back."
 
     // MARK: - Launch
 
@@ -323,6 +323,27 @@ final class VaultController: ObservableObject, Identifiable {
         lock(respectRemoveSetting: true)
     }
 
+    /// Lock from a button or menu. With "Leave no traces when locked", ask first and list
+    /// what will be erased (automatic locks — quit, sleep, launch clean-up — don't ask).
+    func lockFromUser() {
+        guard removeFromMacWhenLocked, bundledApp, LeaveNoTraces.Trigger.manual.asksToConfirm else {
+            lock()
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Lock “\(name)” and erase it from this Mac?"
+        alert.informativeText = "This erases:\n"
+            + LeaveNoTraces.erasedItems.map { "• " + $0 }.joined(separator: "\n")
+            + "\n\nChanges still uploading are waited for first, never dropped. Nothing is deleted from the bucket.\n\n"
+            + LeaveNoTraces.limitsNote
+        alert.addButton(withTitle: "Lock and Erase")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        lock()
+    }
+
     /// `respectRemoveSetting: false` is for Remove Vault, which removes the domain itself.
     func lock(respectRemoveSetting: Bool) {
         if respectRemoveSetting, removeFromMacWhenLocked, bundledApp {
@@ -377,6 +398,8 @@ final class VaultController: ObservableObject, Identifiable {
     enum LockRemovalContext {
         case lock
         case quit
+        /// The Mac is going to sleep: no prompts, short wait.
+        case sleep
         /// Launch cleanup of a vault that is already locked: no prompts.
         case launch
     }
@@ -393,7 +416,7 @@ final class VaultController: ObservableObject, Identifiable {
             detail = "Locking — waiting for uploads to finish before removing \(name) from this Mac…"
         }
         let coordinator = LockRemovalCoordinator(
-            waitForPendingUploads: { [weak self] in await self?.pendingChangesAfterWait() ?? 0 },
+            waitForPendingUploads: { [weak self] in await self?.pendingChangesAfterWait(context: context) ?? 0 },
             askWhenPending: { [weak self] pending in
                 await self?.askAboutPendingUploads(pending, context: context) ?? .cancelLock
             },
@@ -430,11 +453,12 @@ final class VaultController: ObservableObject, Identifiable {
 
     /// 0 when nothing is pending. Bounded: 45s for this vault's uploads, then 30s for
     /// fileproviderd to hand over changes it still holds.
-    private func pendingChangesAfterWait() async -> Int {
+    private func pendingChangesAfterWait(context: LockRemovalContext) async -> Int {
         // Once locked the extension refuses uploads, so waiting cannot help; removal
         // preserves whatever is dirty.
         guard isUnlocked else { return 0 }
-        let drained = await TransferMetrics.waitUntilIdle(vaultID: id, timeoutSeconds: 45, quietSeconds: 0.75) { [weak self] snap in
+        let uploadWait = context == .sleep ? LeaveNoTraces.Trigger.sleep.uploadWait : LeaveNoTraces.Trigger.manual.uploadWait
+        let drained = await TransferMetrics.waitUntilIdle(vaultID: id, timeoutSeconds: uploadWait, quietSeconds: 0.75) { [weak self] snap in
             Task { @MainActor in
                 guard let self else { return }
                 let mine = snap.counters(forVault: self.id)
@@ -447,7 +471,7 @@ final class VaultController: ObservableObject, Identifiable {
             return max(TransferMetrics.load(vaultID: id).inFlight, 1)
         }
         guard let manager = await ownDomainManager() else { return 0 }
-        let settled = await Self.withTimeout(seconds: 30) {
+        let settled = await Self.withTimeout(seconds: context == .sleep ? 5 : 30) {
             do {
                 try await manager.waitForStabilization()
             } catch {
@@ -486,13 +510,15 @@ final class VaultController: ObservableObject, Identifiable {
     }
 
     private func askAboutPendingUploads(_ pending: Int, context: LockRemovalContext) async -> LockRemovalChoice {
-        if context == .launch { return .lockKeepingOnMac }
+        // Sleep and launch clean-up can't ask: keep the changes on this Mac (they upload
+        // after the next Unlock) and retry the clean-up on wake / next launch.
+        if context == .launch || context == .sleep { return .lockKeepingOnMac }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
         let changes = pending == 1 ? "1 change" : "\(pending) changes"
         alert.messageText = "\(changes) in “\(name)” haven't finished uploading"
-        alert.informativeText = "“Remove from Mac when locked” deletes this vault's files from this Mac. "
+        alert.informativeText = "“\(LeaveNoTraces.settingTitle)” erases this vault's files from this Mac. "
             + "Keep waiting for the uploads, or lock without removing (the changes stay on this Mac and upload after you unlock)."
         alert.addButton(withTitle: "Keep Waiting")
         alert.addButton(withTitle: context == .quit ? "Quit Without Removing" : "Lock Without Removing")
@@ -531,15 +557,36 @@ final class VaultController: ObservableObject, Identifiable {
     /// is already dropped by lockSession; this removes the on-disk materialized-items list
     /// and capability-refresh state of the removed domain.
     private func clearFinderCaches() async {
-        for url in files.finderCacheFiles {
+        for url in files.finderCacheFiles + files.legacyFinderCacheFiles {
             try? FileManager.default.removeItem(at: url)
         }
+        // Transfer history holds the last file names this vault moved.
+        TransferMetrics.reset(vaultID: id)
+        // Temp files that can hold vault data (age-gated while anything else transfers).
+        let othersBusy = TransferMetrics.load().inFlight > 0
+            || (app.map { a in a.vaults.contains { a.isBackupRunning(into: $0.id) } } ?? false)
+        let swept = NoTracesTempFiles.sweep(othersBusy: othersBusy) + FuseTempFiles.sweep()
+        if swept > 0 { Self.log.notice("no traces: removed \(swept, privacy: .public) temp file(s)") }
+        Self.resetQuickLookThumbnails()
         listingLines = []
         finderURL = nil
         capabilityRefreshWatch?.cancel()
         capabilityRefreshWatch = nil
         remoteChangePing?.cancel()
         remoteChangePing = nil
+    }
+
+    /// Quick Look keeps thumbnails of files it previewed in a per-user cache macOS owns;
+    /// there is no per-file removal, so reset it (macOS rebuilds other files' thumbnails).
+    private static func resetQuickLookThumbnails() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/qlmanage")
+        p.arguments = ["-r", "cache"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch {
+            log.error("no traces: qlmanage -r cache failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func revealPreservedChanges(_ url: URL) {

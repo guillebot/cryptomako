@@ -45,12 +45,44 @@ public struct VaultStateFiles: Sendable, Equatable {
         return directory?.appendingPathComponent(name)
     }
 
+    /// App-group subfolder for Finder caches, excluded from Time Machine (1.2.10).
+    public static let cacheDirectoryName = "finder-cache"
+
+    public var cacheDirectory: URL? {
+        directory?.appendingPathComponent(Self.cacheDirectoryName, isDirectory: true)
+    }
+
+    /// Where a Finder cache file lives: inside cacheDirectory (created on first use and
+    /// excluded from Time Machine). A file still at the pre-1.2.10 top-level path is moved.
+    public func cacheURL(base: String) -> URL? {
+        guard let dir = cacheDirectory, let old = url(base: base) else { return nil }
+        let new = dir.appendingPathComponent(old.lastPathComponent)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            BackupExclusion.exclude(dir)
+        }
+        if fm.fileExists(atPath: old.path) {
+            if fm.fileExists(atPath: new.path) {
+                try? fm.removeItem(at: old)
+            } else {
+                try? fm.moveItem(at: old, to: new)
+            }
+        }
+        return new
+    }
+
     public var lockState: URL? { url(base: "vault-lock-state") }
-    public var capabilityRefresh: URL? { url(base: "capability-refresh-v2") }
-    public var capabilityItems: URL? { url(base: "capability-refresh-items") }
+    public var capabilityRefresh: URL? { cacheURL(base: "capability-refresh-v2") }
+    public var capabilityItems: URL? { cacheURL(base: "capability-refresh-items") }
     public var backupSyncState: URL? { url(base: "backup-sync-state") }
     /// What the File Provider last reported per folder (remote change polling).
-    public var remoteChanges: URL? { url(base: "fileprovider-remote-changes") }
+    public var remoteChanges: URL? { cacheURL(base: "fileprovider-remote-changes") }
+
+    /// Pre-1.2.10 top-level paths of the Finder caches (wiped too, in case a copy remains).
+    public var legacyFinderCacheFiles: [URL] {
+        ["capability-refresh-v2", "capability-refresh-items", "fileprovider-remote-changes"].compactMap { url(base: $0) }
+    }
 
     public var secretKeyAccount: String {
         suffix.map { "\(AppIdentifiers.secretKeyAccount).\($0)" } ?? AppIdentifiers.secretKeyAccount
@@ -495,11 +527,23 @@ public enum VaultFinderName {
         return finderNamePrefix + n
     }
 
-    /// Stored form of a custom Finder name: nil when empty (= use the default).
+    /// Stored form of a custom Finder name: nil when empty or a bare "CryptoMako"
+    /// (= use the default, "CryptoMako - <vault name>").
     public static func storedFinderName(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let n = normalize(raw)
-        return n.isEmpty ? nil : n
+        if n.isEmpty || isBareAppName(n) { return nil }
+        return n
+    }
+
+    /// "CryptoMako" alone says nothing about which vault it is (1.2.10).
+    public static func isBareAppName(_ name: String) -> Bool {
+        folderKey(normalize(name)) == folderKey(VaultProfilesStore.legacyDomainDisplayName)
+    }
+
+    /// The name Finder shows: the custom one unless empty or bare, else the default.
+    public static func effectiveFinderName(custom: String?, vaultName: String) -> String {
+        storedFinderName(custom) ?? defaultFinderName(forVaultName: vaultName)
     }
 
     /// nil = valid. Empty is valid (= the default). `others` are the effective
