@@ -611,6 +611,21 @@ struct VaultDetailsView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Toggle(
+                SpotlightHiding.settingTitle,
+                isOn: Binding(
+                    get: { vault.hideFromSpotlight },
+                    set: { vault.hideFromSpotlight = $0; vault.onHideFromSpotlightChanged() }
+                )
+            )
+            .toggleStyle(.checkbox)
+            .help(SpotlightHiding.settingHelp)
+            if vault.hideFromSpotlight {
+                Text(SpotlightHiding.limitsNote)
+                    .appFont(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button("List root") { Task { await vault.refreshListing(listMode: .root) } }
                     .disabled(vault.busy || !vault.isUnlocked)
