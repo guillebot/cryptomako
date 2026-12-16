@@ -221,7 +221,20 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             let name = itemTemplate.filename
 
             if itemTemplate.contentType?.conforms(to: .folder) == true {
-                let node = try await session.createDirectory(parentDirId: parentDirId, cleartextName: name)
+                let node: VaultNode
+                do {
+                    node = try await session.createDirectory(parentDirId: parentDirId, cleartextName: name)
+                } catch VaultError.alreadyExists {
+                    // The folder is already in the vault (e.g. a pending import after a
+                    // re-import while locked): link to it instead of failing forever.
+                    guard let existing = try await ExistingItemLink.existingDirectory(
+                        session: session, parentDirId: parentDirId, name: name
+                    ) else {
+                        throw NSFileProviderError(.filenameCollision)
+                    }
+                    log.notice("createItem: folder already exists remotely; linked to the existing folder")
+                    node = existing
+                }
                 await index.invalidateListing()
                 completionHandler(
                     VaultItem.directory(
@@ -252,7 +265,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         condition: .ifNoneMatch
                     )
                 } catch VaultError.conflict {
-                    node = try await session.saveConflictCopy(parentDirId: parentDirId, originalName: name, contentsURL: empty)
+                    if let same = try await ExistingItemLink.existingFileIfSameContent(
+                        session: session, parentDirId: parentDirId, name: name, contentsURL: empty
+                    ) {
+                        node = same
+                    } else {
+                        node = try await session.saveConflictCopy(parentDirId: parentDirId, originalName: name, contentsURL: empty)
+                    }
                 }
                 await index.invalidateListing()
                 completionHandler(VaultItem.file(node: node, parentItemIdentifier: itemTemplate.parentItemIdentifier), [], false, nil)
@@ -269,8 +288,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     condition: .ifNoneMatch
                 )
             } catch VaultError.conflict {
-                log.notice("createItem conflict: name taken on the server, saving a conflict copy")
-                node = try await session.saveConflictCopy(parentDirId: parentDirId, originalName: name, contentsURL: url)
+                if let same = try await ExistingItemLink.existingFileIfSameContent(
+                    session: session, parentDirId: parentDirId, name: name, contentsURL: url
+                ) {
+                    // Same name and same content: the same item. Link, don't duplicate.
+                    log.notice("createItem: file already exists remotely with the same content; linked")
+                    node = same
+                } else {
+                    log.notice("createItem conflict: name taken on the server, saving a conflict copy")
+                    node = try await session.saveConflictCopy(parentDirId: parentDirId, originalName: name, contentsURL: url)
+                }
             }
             await index.invalidateListing()
             completionHandler(VaultItem.file(node: node, parentItemIdentifier: itemTemplate.parentItemIdentifier), [], false, nil)
