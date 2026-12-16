@@ -1126,13 +1126,14 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { VmLog(ex); }
     }
 
-    private void OnDisconnectExplorer(object sender, RoutedEventArgs e)
+    private async void OnDisconnectExplorer(object sender, RoutedEventArgs e)
     {
         try
         {
             if (Application.Current is not App app)
                 throw new InvalidOperationException("Desktop App host not ready");
-            app.DisconnectExplorerManual();
+            UiNote("Disconnecting Explorer viewer…");
+            await app.DisconnectExplorerManualAsync();
             UiNote("Explorer viewer disconnected");
             RefreshStatusStrip();
         }
