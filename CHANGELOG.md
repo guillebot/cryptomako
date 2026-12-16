@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.2.13
+
+### macOS
+- Finder: when macOS asks to create a folder that already exists in the vault,
+  the pending item is linked to the existing remote folder instead of failing
+  with "already exists". Before, such folders stayed pending uploads and their
+  contents never appeared in Finder. A file with the same name is linked only
+  when its content is identical; otherwise the conflict copy is kept. Remote
+  content is never overwritten. (#138)
+- The working set no longer asks macOS to re-import the vault while the vault
+  is locked or an unlock failed. (#138)
+
+### Windows
+- Backup skips files that are already in the vault, saves the index during a
+  run, and shows a saved-password hint. (#127)
+- Share vault and Import vault using the `cryptomako-vault:1` format. (#129)
+- Explorer vault names match macOS 1.2.12: the "Name in Finder" is used, the
+  prefix is never doubled, and a hint is shown in settings and Add Vault. (#130)
+- Large backup uploads no longer stop at a fixed 120 s limit; an upload is
+  cancelled only when it makes no progress for 120 s. (#134)
+- Explorer: opening a subfolder no longer fails with error 1921, and a provider
+  handle leak is fixed. (#136)
+
 ## 1.2.12
 
 ### macOS

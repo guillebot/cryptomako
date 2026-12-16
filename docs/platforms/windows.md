@@ -6,13 +6,14 @@ from [Releases](https://github.com/guillebot/cryptomako/releases).
 
 ## Share Vault and Import Vault
 
-**Coming.** Share vault and import from a `cryptomako-vault:1:` string are in
-Windows PR #129, which is not merged on `main`. It is planned for 1.2.13, not 1.2.12.
+Available from 1.2.13 (#129, merged). Share vault and import from a `cryptomako-vault:1:` string.
 
 ## Explorer names
 
-**Coming.** Explorer names that match the macOS 1.2.12 Finder naming are in
-Windows PR #130, which is not merged on `main`. It is planned for 1.2.13, not 1.2.12.
+Available from 1.2.13 (#130, merged). Explorer names match the macOS 1.2.12 Finder naming.
+Every vault, vault #1 (the migrated single vault) included, shows `CryptoMako - <vault>`
+in Windows Explorer. The name part is `finderName` when set, otherwise the vault name.
+Sync root ids are unchanged, so existing Explorer entries are renamed on the next connect.
 
 The share string format is described in
 [docs/vault-share-format.md](../vault-share-format.md), with test vectors in

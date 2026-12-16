@@ -24,6 +24,12 @@ internal sealed class ExplorerViewerController : IDisposable
     private CloudFilesProvider? _provider;
     private bool _disposed;
 
+    /// <summary>
+    /// Serializes CfAPI connect / unregister / delete for this vault now that they run on the thread pool
+    /// instead of the UI thread (a lock scrub must not race the connect that follows an unlock).
+    /// </summary>
+    private readonly SemaphoreSlim _shellGate = new(1, 1);
+
     /// <summary>Log sink that prefixes the vault name (several vaults connect side by side).</summary>
     private sealed class Logger(MainViewModel vm, VaultController vault)
     {
@@ -62,7 +68,30 @@ internal sealed class ExplorerViewerController : IDisposable
     /// Scrub orphans → fresh root dir → Register → CfConnect (keep alive) → soft populate →
     /// probe list. Opens Explorer ONLY when connected AND probe succeeds (never on 0x8007016A).
     /// </summary>
-    public async Task ConnectAsync(CancellationToken ct = default)
+    /// <summary>
+    /// Runs the whole connect on the thread pool. Its synchronous prefix (orphan scrub via WinRT
+    /// Unregister, then the sync-root recreate/delete) walks every placeholder under the sync root;
+    /// with a large mirrored tree (hundreds of thousands of backup files) that takes many minutes and,
+    /// started on the WinUI dispatcher after unlock, froze the window at launch ("Not Responding", one
+    /// core at 100 %).
+    /// </summary>
+    public Task ConnectAsync(CancellationToken ct = default) =>
+        ShellWork.RunOffCallerAsync(() => ConnectSerializedAsync(ct));
+
+    private async Task ConnectSerializedAsync(CancellationToken ct)
+    {
+        await _shellGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await ConnectCoreAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _shellGate.Release();
+        }
+    }
+
+    private async Task ConnectCoreAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_vault.Session is null)
@@ -435,7 +464,18 @@ internal sealed class ExplorerViewerController : IDisposable
     /// upload never finished in Documents\CryptoMako unsynced, unregister only this vault's sync root,
     /// delete its local tree and earlier copies, and drop its in-memory caches. Returns the preserved folder.
     /// </summary>
+    /// <summary>Same removal on the thread pool (unregister + deleting the local tree can take minutes).</summary>
+    public Task<string?> RemoveLocationAsync(VaultSession? lockedSession) =>
+        ShellWork.RunOffCallerAsync(() => RemoveLocation(lockedSession));
+
     public string? RemoveLocation(VaultSession? lockedSession)
+    {
+        _shellGate.Wait();
+        try { return RemoveLocationCore(lockedSession); }
+        finally { _shellGate.Release(); }
+    }
+
+    private string? RemoveLocationCore(VaultSession? lockedSession)
     {
         var provider = _provider;
         string? preserved = null;
@@ -473,6 +513,13 @@ internal sealed class ExplorerViewerController : IDisposable
     /// <summary>Disconnect + clear VM binding. Leaves sync root registered.</summary>
     public void Disconnect()
     {
+        _shellGate.Wait();
+        try { DisconnectCore(); }
+        finally { _shellGate.Release(); }
+    }
+
+    private void DisconnectCore()
+    {
         if (_vault.ExplorerViewer is not null)
             _vault.DisconnectExplorerViewer();
         else if (_provider is not null && _provider.IsConnected)
@@ -483,41 +530,35 @@ internal sealed class ExplorerViewerController : IDisposable
 
     /// <summary>
     /// Same as <see cref="Disconnect"/>, but CfDisconnectSyncRoot runs on the thread pool with a timeout,
-    /// so a stalled CfAPI callback never freezes the WinUI thread.
+    /// so a stalled CfAPI callback never freezes the WinUI thread. Serialized with connect / unregister
+    /// by the per-vault shell gate.
     /// </summary>
     public async Task<ExplorerDisconnectResult> DisconnectAsync(TimeSpan? timeout = null)
     {
-        if (_vault.ExplorerViewer is not null)
-            return await _vault.DisconnectExplorerViewerAsync(timeout).ConfigureAwait(false);
-        var provider = _provider;
-        if (provider is not null && provider.IsConnected)
-            return await ExplorerDisconnect.RunAsync(() =>
-            {
-                try { provider.Disconnect(); } catch { /* ignore */ }
-            }, timeout).ConfigureAwait(false);
-        return ExplorerDisconnectResult.NotConnected;
+        if (_vault.ExplorerViewer is null && (_provider is null || !_provider.IsConnected))
+            return ExplorerDisconnectResult.NotConnected;
+        return await ExplorerDisconnect.RunAsync(Disconnect, timeout).ConfigureAwait(false);
     }
 
-    /// <summary>Off-UI-thread <see cref="Shutdown"/>: disconnect (bounded), then unregister + dispose on the thread pool.</summary>
-    public async Task<ExplorerDisconnectResult> ShutdownAsync(TimeSpan? timeout = null)
-    {
-        var result = await DisconnectAsync(timeout).ConfigureAwait(false);
-        var provider = _provider;
-        if (provider is null) return result;
-        _provider = null;
-        // Unregister/dispose also call CfDisconnectSyncRoot; bound them too so the UI never waits forever.
-        var cleanup = await ExplorerDisconnect.RunAsync(() =>
-        {
-            try { provider.CleanupOrphans(_account); } catch { /* ignore */ }
-            try { provider.Dispose(); } catch { /* ignore */ }
-        }, timeout).ConfigureAwait(false);
-        return result == ExplorerDisconnectResult.TimedOut ? result : cleanup == ExplorerDisconnectResult.TimedOut ? cleanup : result;
-    }
+    /// <summary>
+    /// Off-UI-thread <see cref="Shutdown"/>: disconnect + unregister + dispose on the thread pool, bounded by
+    /// the timeout (a stalled CfDisconnectSyncRoot keeps finishing in the background). Serialized with
+    /// connect / unregister by the per-vault shell gate.
+    /// </summary>
+    public Task<ExplorerDisconnectResult> ShutdownAsync(TimeSpan? timeout = null) =>
+        ExplorerDisconnect.RunAsync(Shutdown, timeout);
 
     /// <summary>Disconnect, unregister, dispose provider (process exit / explicit tear-down).</summary>
     public void Shutdown()
     {
-        Disconnect();
+        _shellGate.Wait();
+        try { ShutdownCore(); }
+        finally { _shellGate.Release(); }
+    }
+
+    private void ShutdownCore()
+    {
+        DisconnectCore();
         if (_provider is null) return;
         try { _provider.CleanupOrphans(_account); } catch { /* ignore */ }
         try { _provider.Dispose(); } catch { /* ignore */ }

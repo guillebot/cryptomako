@@ -47,8 +47,10 @@ public partial class App : Application
         RefreshTray();
         _mainWindow.Activate();
         StartSingleInstanceListener();
-        CleanUpRemovedVaultsAtLaunch();
-        _ = _vm.InitializeConnectivityAsync();
+        // Launch cleanup unregisters + deletes leftover local copies (slow for a big mirrored tree):
+        // run it off the UI thread, and only then start auto-connect so the two never race.
+        _ = Task.Run(CleanUpRemovedVaultsAtLaunch).ContinueWith(
+            _ => _vm!.InitializeConnectivityAsync(), TaskScheduler.Default).Unwrap();
     }
 
     /// <summary>Another launch happened: bring this instance's main window back (from minimized or behind).</summary>
@@ -70,10 +72,19 @@ public partial class App : Application
 
     internal ExplorerViewerController ExplorerFor(VaultController vault)
     {
-        if (_explorers.TryGetValue(vault, out var e)) return e;
-        e = new ExplorerViewerController(_vm!, vault);
-        _explorers[vault] = e;
-        return e;
+        // Called from the UI thread and from thread-pool shell work (launch cleanup, lock scrub).
+        lock (_explorers)
+        {
+            if (_explorers.TryGetValue(vault, out var e)) return e;
+            e = new ExplorerViewerController(_vm!, vault);
+            _explorers[vault] = e;
+            return e;
+        }
+    }
+
+    private bool TryGetExplorer(VaultController vault, out ExplorerViewerController explorer)
+    {
+        lock (_explorers) return _explorers.TryGetValue(vault, out explorer!);
     }
 
     /// <summary>
@@ -304,25 +315,28 @@ public partial class App : Application
     internal void ScrubExplorerAfterLock(VaultController vault)
     {
         lock (_removing) { if (_removing.Contains(vault)) return; }
-        if (!_explorers.TryGetValue(vault, out var explorer)) return;
-        try
+        if (!TryGetExplorer(vault, out var explorer)) return;
+        // Off the UI thread: WinRT Unregister walks every placeholder under the sync root.
+        // The controller stays in _explorers so its gate keeps serializing later connects.
+        _ = Task.Run(() =>
         {
-            _explorers.Remove(vault);
-            // Disconnect + unregister + dispose off the UI thread (CfDisconnectSyncRoot can stall).
-            _ = Task.Run(() =>
+            try { explorer.Disconnect(); } catch { /* ignore */ }
+            try
             {
-                try { explorer.Disconnect(); } catch { /* ignore */ }
-                try { explorer.Shutdown(); } catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
+                explorer.Shutdown();
+                _vm?.LogLine($"[{vault.Name}] CfAPI Lock scrub: unregistered sync root (no dead Explorer pin)");
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(ex);
+                _vm?.LogLine($"[{vault.Name}] CfAPI Lock scrub: " + ex.Message.Replace('\n', ' '));
+            }
+            _mainWindow?.DispatcherQueue.TryEnqueue(() =>
+            {
+                RefreshTray();
+                _mainWindow?.RefreshStatusStrip();
             });
-            _vm?.LogLine($"[{vault.Name}] CfAPI Lock scrub: unregistered sync root (no dead Explorer pin)");
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine(ex);
-            _vm?.LogLine($"[{vault.Name}] CfAPI Lock scrub: " + ex.Message.Replace('\n', ' '));
-        }
-        RefreshTray();
-        _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
+        });
     }
 
     internal async Task ConnectExplorerAfterUnlockAsync(VaultController vault)
@@ -357,18 +371,17 @@ public partial class App : Application
         _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
     }
 
-    /// <summary>Disconnect Explorer button: CfAPI disconnect + unregister off the UI thread (never freezes the window).</summary>
+    /// <summary>Disconnect Explorer button: CfAPI disconnect + unregister off the UI thread with an 8 s timeout (never freezes the window).</summary>
     internal async Task<ExplorerDisconnectResult> DisconnectExplorerManualAsync()
     {
         if (_vm is null) return ExplorerDisconnectResult.NotConnected;
         var vault = _vm.Selected;
         var result = ExplorerDisconnectResult.NotConnected;
-        if (_explorers.TryGetValue(vault, out var explorer))
+        if (TryGetExplorer(vault, out var explorer))
         {
             try
             {
                 result = await explorer.ShutdownAsync();
-                _explorers.Remove(vault);
                 _vm.LogLine(result == ExplorerDisconnectResult.TimedOut
                     ? $"[{vault.Name}] CfAPI disconnect is taking long (still finishing in the background); sync root unregistered"
                     : $"[{vault.Name}] CfAPI Explorer disconnected + unregistered (no dead Explorer pin)");
@@ -380,7 +393,7 @@ public partial class App : Application
             }
         }
         RefreshTray();
-        _mainWindow?.RefreshStatusStrip();
+        _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
         return result;
     }
 
@@ -426,14 +439,9 @@ public partial class App : Application
             LockSession = () => vault.LockSessionAsync(),
             // Off the UI thread: removal disconnects CfAPI first, which can stall on pending callbacks.
             RemoveLocation = () => Task.Run(() => explorer.RemoveLocation(session)),
-            ClearCaches = () =>
-            {
-                _mainWindow?.DispatcherQueue.TryEnqueue(() =>
-                {
-                    if (_explorers.TryGetValue(vault, out var e) && ReferenceEquals(e, explorer)) _explorers.Remove(vault);
-                });
-                return Task.CompletedTask;
-            },
+            // Keep the controller (provider already released by RemoveLocation) so its gate keeps
+            // serializing the next connect against any shell work still finishing.
+            ClearCaches = () => Task.CompletedTask,
         };
         LockRemovalOutcome outcome;
         try { outcome = await coordinator.RunAsync(); }
@@ -463,7 +471,7 @@ public partial class App : Application
                 ok = await _vm.LockVaultAsync(v.Id, purpose: LockRemovalPurpose.Quit);
             else
             {
-                try { ExplorerFor(v).RemoveLocation(null); } catch (Exception ex) { _vm.LogLine($"[{v.Name}] quit cleanup: {ex.Message}"); }
+                try { await ExplorerFor(v).RemoveLocationAsync(null); } catch (Exception ex) { _vm.LogLine($"[{v.Name}] quit cleanup: {ex.Message}"); }
                 ok = true;
             }
             if (!ok)
@@ -486,9 +494,11 @@ public partial class App : Application
                 await _vm.DisposeAsync();
         }
         catch { /* ignore */ }
-        foreach (var e in _explorers.Values.ToList())
+        List<ExplorerViewerController> explorers;
+        lock (_explorers) explorers = _explorers.Values.ToList();
+        foreach (var e in explorers)
         {
-            try { e.Dispose(); } catch { /* ignore */ }
+            try { await Task.Run(e.Dispose); } catch { /* ignore */ }
         }
         _explorers.Clear();
         _mainWindow?.CloseForQuit();
