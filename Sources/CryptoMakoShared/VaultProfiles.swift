@@ -130,6 +130,10 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     /// Finder location, so macOS deletes the downloaded copies and the listing, instead of
     /// only disconnecting it. Unlock adds it back and it enumerates fresh.
     public var removeFromMacWhenLocked: Bool
+    /// "Hide from Spotlight" (off by default): the domain is registered as
+    /// "<Name in Finder>.noindex", so Spotlight skips its CloudStorage folder.
+    /// See SpotlightHiding.
+    public var hideFromSpotlight: Bool
     /// Keys written by other platforms that this version doesn't know; kept on save.
     public var unknownKeys: [String: JSONValue] = [:]
 
@@ -141,7 +145,8 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         usesLegacyStorage: Bool = false,
         addedAt: Date = Date(),
         removeFromMacWhenLocked: Bool = false,
-        finderName: String? = nil
+        finderName: String? = nil,
+        hideFromSpotlight: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -152,10 +157,11 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         // Whole seconds: vaults.json stores ISO 8601, so in-memory == on-disk.
         self.addedAt = Date(timeIntervalSince1970: addedAt.timeIntervalSince1970.rounded(.down))
         self.removeFromMacWhenLocked = removeFromMacWhenLocked
+        self.hideFromSpotlight = hideFromSpotlight
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, finderName, settings, domainIdentifier, usesLegacyStorage, addedAt, removeFromMacWhenLocked
+        case id, name, finderName, settings, domainIdentifier, usesLegacyStorage, addedAt, removeFromMacWhenLocked, hideFromSpotlight
     }
 
     /// vaults.json written before 1.2.3 has no removeFromMacWhenLocked: it stays off.
@@ -169,11 +175,13 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         usesLegacyStorage = try c.decodeIfPresent(Bool.self, forKey: .usesLegacyStorage) ?? false
         addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date(timeIntervalSince1970: 0)
         removeFromMacWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .removeFromMacWhenLocked) ?? false
+        // Before this setting existed there is no hideFromSpotlight: it stays off.
+        hideFromSpotlight = try c.decodeIfPresent(Bool.self, forKey: .hideFromSpotlight) ?? false
         // Before 1.2.6 there is no finderName: the default applies.
         finderName = VaultFinderName.storedFinderName(try c.decodeIfPresent(String.self, forKey: .finderName))
         unknownKeys = try UnknownJSONKeys.decode(
             from: decoder,
-            known: ["id", "name", "finderName", "settings", "domainIdentifier", "usesLegacyStorage", "addedAt", "removeFromMacWhenLocked"]
+            known: ["id", "name", "finderName", "settings", "domainIdentifier", "usesLegacyStorage", "addedAt", "removeFromMacWhenLocked", "hideFromSpotlight"]
         )
     }
 
@@ -187,12 +195,22 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         try c.encode(usesLegacyStorage, forKey: .usesLegacyStorage)
         try c.encode(addedAt, forKey: .addedAt)
         try c.encode(removeFromMacWhenLocked, forKey: .removeFromMacWhenLocked)
+        // Written only when on, so vaults.json of vaults that don't use it is unchanged.
+        if hideFromSpotlight {
+            try c.encode(true, forKey: .hideFromSpotlight)
+        }
         try UnknownJSONKeys.encode(unknownKeys, to: encoder)
     }
 
     /// What Finder shows: the custom "Name in Finder", or "CryptoMako - <name>".
     public var effectiveFinderName: String {
         finderName ?? VaultFinderName.defaultFinderName(forVaultName: name)
+    }
+
+    /// The File Provider domain displayName to register: the Finder name, plus
+    /// ".noindex" while "Hide from Spotlight" is on.
+    public var domainDisplayName: String {
+        SpotlightHiding.domainDisplayName(finderName: effectiveFinderName, hidden: hideFromSpotlight)
     }
 
     public func stateFiles(directory: URL? = VaultStateFiles.appGroupDirectory) -> VaultStateFiles {

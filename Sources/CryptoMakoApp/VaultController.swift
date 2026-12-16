@@ -108,6 +108,8 @@ final class VaultController: ObservableObject, Identifiable {
     @Published private(set) var domainIdentifier: String?
     /// "Remove from Mac when locked" (vaults.json profile, off by default).
     @Published var removeFromMacWhenLocked: Bool
+    /// "Hide from Spotlight" (vaults.json profile, off by default). See SpotlightHiding.
+    @Published var hideFromSpotlight: Bool
 
     let files: VaultStateFiles
     weak var app: VaultAppModel?
@@ -121,13 +123,20 @@ final class VaultController: ObservableObject, Identifiable {
             usesLegacyStorage: usesLegacyStorage,
             addedAt: addedAt,
             removeFromMacWhenLocked: removeFromMacWhenLocked,
-            finderName: finderName
+            finderName: finderName,
+            hideFromSpotlight: hideFromSpotlight
         )
     }
 
     /// The File Provider domain displayName: what Finder shows under Locations.
     var finderDisplayName: String {
         VaultFinderName.effectiveFinderName(custom: finderName, vaultName: name)
+    }
+
+    /// The displayName this vault's domain is registered with: the Finder name, plus
+    /// ".noindex" while "Hide from Spotlight" is on (Spotlight skips such folders).
+    var domainDisplayName: String {
+        SpotlightHiding.domainDisplayName(finderName: finderDisplayName, hidden: hideFromSpotlight)
     }
 
     // MARK: Session state
@@ -178,6 +187,7 @@ final class VaultController: ObservableObject, Identifiable {
         self.settings = profile.settings
         self.domainIdentifier = profile.domainIdentifier
         self.removeFromMacWhenLocked = profile.removeFromMacWhenLocked
+        self.hideFromSpotlight = profile.hideFromSpotlight
         self.files = profile.stateFiles()
         self.app = app
     }
@@ -536,7 +546,7 @@ final class VaultController: ObservableObject, Identifiable {
         guard let domainID = domainIdentifier else { return nil }
         let domains = try await NSFileProviderManager.domains()
         var preserved: URL?
-        var oldNames = [finderDisplayName]
+        var oldNames = [domainDisplayName]
         for d in domains where d.identifier.rawValue == domainID {
             oldNames.append(d.displayName)
             if let url = try await NSFileProviderManager.remove(d, mode: .preserveDirtyUserData) {
@@ -603,6 +613,44 @@ final class VaultController: ObservableObject, Identifiable {
 
     func onRemoveFromMacChanged() {
         save(persistSecrets: false)
+    }
+
+    /// "Hide from Spotlight" toggled: save, then re-register this vault's domain under
+    /// the matching displayName (with or without ".noindex"). macOS renames the
+    /// CloudStorage folder in place and keeps downloads and pending uploads.
+    func onHideFromSpotlightChanged() {
+        save(persistSecrets: false)
+        Task { await applyDomainDisplayName(reason: "spotlight") }
+    }
+
+    /// Re-add this vault's registered domain when its displayName doesn't match the
+    /// current Finder name and Spotlight setting. Deferred while uploads or a backup run;
+    /// the next mount or unlock applies it.
+    func applyDomainDisplayName(reason: String) async {
+        guard bundledApp, let domain = domain(),
+              let existing = try? await NSFileProviderManager.domains(),
+              let mine = existing.first(where: { $0.identifier == domain.identifier }),
+              mine.displayName != domainDisplayName
+        else { return }
+        if let why = finderRenameBlocker {
+            Self.log.notice("\(reason, privacy: .public): Finder keeps \(mine.displayName, privacy: .public) for now: \(why, privacy: .public)")
+            detail = "Saved. Finder renames this vault's location when uploads finish; unlock or mount again later to apply it."
+            return
+        }
+        do {
+            try await NSFileProviderManager.add(domain)
+            await refreshMountState()
+            if reason == "spotlight" {
+                detail = hideFromSpotlight
+                    ? "Hidden from Spotlight. Finder → Locations → \(domainDisplayName)."
+                    : "Shown in Spotlight again. Finder → Locations → \(domainDisplayName)."
+            }
+        } catch {
+            Self.log.error("\(reason, privacy: .public): re-adding the domain failed: \(error.localizedDescription, privacy: .public)")
+            if reason == "spotlight" {
+                detail = "Saved, but Finder couldn't rename this vault's location: \(error.localizedDescription)"
+            }
+        }
     }
 
     /// Temporarily disconnect this vault's File Provider domain. Waits (bounded)
@@ -928,7 +976,7 @@ final class VaultController: ObservableObject, Identifiable {
         guard let domainIdentifier else { return nil }
         return NSFileProviderDomain(
             identifier: NSFileProviderDomainIdentifier(domainIdentifier),
-            displayName: finderDisplayName
+            displayName: domainDisplayName
         )
     }
 
@@ -971,13 +1019,13 @@ final class VaultController: ObservableObject, Identifiable {
                 if mine.isDisconnected, let manager = NSFileProviderManager(for: mine) {
                     try await manager.reconnect()
                 }
-                if mine.displayName != finderDisplayName, finderRenameBlocker == nil {
+                if mine.displayName != domainDisplayName, finderRenameBlocker == nil {
                     try await NSFileProviderManager.add(domain)
                 }
                 detail = "Finder connected. Finder → Locations → \(finderDisplayName). (\(pluginNote))"
             } else {
                 // Best-effort wipe of a stale folder this vault left behind (no domain owns it).
-                _ = Self.removeCloudStorageLeftover(named: finderDisplayName, registered: existing)
+                _ = Self.removeCloudStorageLeftover(named: domainDisplayName, registered: existing)
                 try await NSFileProviderManager.add(domain)
                 detail = "Mounted. Finder → Locations → \(finderDisplayName). (\(pluginNote))"
             }
@@ -1011,7 +1059,7 @@ final class VaultController: ObservableObject, Identifiable {
         guard let domain = domain(),
               let existing = try? await NSFileProviderManager.domains(),
               let mine = existing.first(where: { $0.identifier == domain.identifier }),
-              mine.displayName != finderDisplayName
+              mine.displayName != domainDisplayName
         else { return }
         if let why = finderRenameBlocker {
             Self.log.notice("rename: Finder keeps \(mine.displayName, privacy: .public) for now: \(why, privacy: .public)")
@@ -1069,7 +1117,7 @@ final class VaultController: ObservableObject, Identifiable {
         }
         var removed = false
         var errors: [String] = []
-        var oldNames = [finderDisplayName]
+        var oldNames = [domainDisplayName]
         let domains = (try? await NSFileProviderManager.domains()) ?? []
         if let domainID = domainIdentifier {
             for d in domains where d.identifier.rawValue == domainID {
