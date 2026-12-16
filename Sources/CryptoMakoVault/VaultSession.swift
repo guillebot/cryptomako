@@ -217,11 +217,13 @@ public final class VaultSession: @unchecked Sendable {
             let unpaddedName = CipherNamePadding.unpadded(String(encName.dropLast(4))) + ".c9r"
             var keys: [String] = []
             for candidate in [encName, unpaddedName] {
-                let display = candidate.count > config.shorteningThreshold
-                    ? DirLayout.shortenedName(ciphertextFileName: candidate)
-                    : candidate
-                let key = parentPrefix + display + "/dir.c9r"
-                if !keys.contains(key) { keys.append(key) }
+                let displays = candidate.count > config.shorteningThreshold
+                    ? DirLayout.shortenedNameVariants(ciphertextFileName: candidate)
+                    : [candidate]
+                for display in displays {
+                    let key = parentPrefix + display + "/dir.c9r"
+                    if !keys.contains(key) { keys.append(key) }
+                }
             }
             return keys
         }

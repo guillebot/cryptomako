@@ -75,6 +75,8 @@ if [[ -z "$B" ]]; then
   (cd "$HERE" && go build -o "$T/cryptomako" .) || { echo "minio-integration: go build failed"; exit 2; }
   B="$T/cryptomako"
 fi
+# The go test step below reuses the caller's module and build caches.
+GO_CACHES=(GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go env GOCACHE)")
 export HOME="$T/home" XDG_CONFIG_HOME="$T/xdg" SSL_CERT_FILE="$T/certs/public.crt"
 # The CLI unsets these after reading them, so set them before every call.
 secrets() { export CRYPTOMAKO_SECRET_KEY="$SK" CRYPTOMAKO_PASSWORD="$PASS" CRYPTOMAKO_PASSWORD_CONFIRM="$PASS"; }
@@ -150,6 +152,11 @@ else
     bad "mount read-write"; tail "$T/mount.log"
   fi
 fi
+
+# --- conditional uploads (ETag conflicts) and server-side copy on real MinIO --
+check "If-Match / If-None-Match conflicts and server-side copy (go test)" \
+  env "${GO_CACHES[@]}" CRYPTOMAKO_IT_ENDPOINT="$EP" CRYPTOMAKO_IT_BUCKET="$BUCKET" CRYPTOMAKO_IT_AK="$AK" CRYPTOMAKO_IT_SK="$SK" \
+  bash -c "cd '$HERE' && go test ./internal/vault -run TestMinIOConditionalAndCopy -count=1 -v"
 
 echo
 echo "minio-integration: $pass passed, $fail failed, $known known bugs"

@@ -17,9 +17,13 @@ public enum VaultError: Error, LocalizedError {
     case alreadyExists(String)
     case directoryNotEmpty(String)
     case store(ObjectStoreError)
+    /// The file changed on the server since it was read (or appeared there first).
+    case conflict(String)
 
     public var errorDescription: String? {
         switch self {
+        case .conflict(let name):
+            return "\(name) was changed on another device; your version was saved as a conflict copy"
         case .unlockFailed:
             return "unlock failed"
         case .unsupportedFormat(let format):

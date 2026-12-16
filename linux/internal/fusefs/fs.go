@@ -6,7 +6,6 @@ package fusefs
 import (
 	"context"
 	"errors"
-	"io"
 	"log"
 	"os"
 	"strings"
@@ -269,7 +268,7 @@ func (d *dirNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (
 		d.m.fillDir(&out.Attr)
 		return d.NewInode(ctx, child, fs.StableAttr{Mode: fuse.S_IFDIR}), 0
 	}
-	fn := &fileNode{m: d.m, size: e.Size, mtime: e.ModTime}
+	fn := &fileNode{m: d.m, size: e.Size, mtime: e.ModTime, etag: e.ETag}
 	d.m.tracker.addNode(fn)
 	fn.fill(&out.Attr, nil)
 	return d.NewInode(ctx, fn, fs.StableAttr{Mode: fuse.S_IFREG}), 0
@@ -284,11 +283,25 @@ func (d *dirNode) Create(ctx context.Context, name string, flags uint32, mode ui
 		return nil, nil, 0, en
 	}
 	// Fail-closed: empty ciphertext must land in the store before we report success.
-	if err := d.m.session.PutFile(childPath, nil); err != nil {
+	// If-None-Match: a file another device created meanwhile is never overwritten;
+	// ours then goes to a conflict copy.
+	fn := &fileNode{m: d.m, loaded: true, size: 0, mtime: time.Now()}
+	etag, err := d.m.session.PutFileIf(childPath, nil, vault.PutCondition{IfNoneMatch: true})
+	if errors.Is(err, vault.ErrConflict) {
+		cp, cpTag, cerr := d.m.session.SaveConflictCopy(childPath, nil, vault.DeviceName(), time.Now())
+		if cerr != nil {
+			err = cerr
+		} else {
+			err = nil
+			fn.redirect, fn.redirectETag = cp, cpTag
+			Logf("cryptomako: %s was created on another device meanwhile; your new file is saved as %s", childPath, cp)
+		}
+	}
+	if err != nil {
 		Logf("cryptomako: could not create %s: %v", childPath, err)
 		return nil, nil, 0, syscall.EIO
 	}
-	fn := &fileNode{m: d.m, loaded: true, size: 0, mtime: time.Now()}
+	fn.etag = etag
 	d.m.tracker.addNode(fn)
 	fn.fill(&out.Attr, nil)
 	inode := d.NewInode(ctx, fn, fs.StableAttr{Mode: fuse.S_IFREG})
@@ -386,6 +399,17 @@ func (d *dirNode) Rename(ctx context.Context, name string, newParent fs.InodeEmb
 		}
 		return errno(err)
 	}
+	// The moved ciphertext is a new object (new ETag): later edits through open
+	// handles are conditional on it, not on the old name's version.
+	if ch := d.GetChild(name); ch != nil {
+		if fn, ok := ch.Operations().(*fileNode); ok {
+			if e, err := d.m.session.Stat(newPath); err == nil {
+				fn.mu.Lock()
+				fn.etag = e.ETag
+				fn.mu.Unlock()
+			}
+		}
+	}
 	return 0
 }
 
@@ -399,6 +423,11 @@ type fileNode struct {
 	size   int64 // cleartext size from the listing (-1 unknown)
 	mtime  time.Time
 	opens  map[*openFile]struct{}
+	// etag of the version the cached data came from: uploads are If-Match on it.
+	etag string
+	// redirect: after a conflict our writes go to this conflict copy instead.
+	redirect     string
+	redirectETag string
 	// fixedPath stands in for the tree path when the node is not attached to a
 	// mount (unit tests).
 	fixedPath string
@@ -471,6 +500,7 @@ func (f *fileNode) refresh(e vault.Entry) {
 	}
 	if !f.loaded {
 		f.size = e.Size
+		f.etag = e.ETag
 	}
 	if !e.ModTime.IsZero() {
 		f.mtime = e.ModTime
@@ -487,15 +517,11 @@ func (f *fileNode) load() syscall.Errno {
 	if !ok {
 		return syscall.ENOENT
 	}
-	r, err := f.m.session.Open(p)
+	data, etag, err := f.m.session.ReadFileETag(p)
 	if err != nil {
 		return errno(err)
 	}
-	defer r.Close()
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return syscall.EIO
-	}
+	f.etag = etag
 	f.data = data
 	f.loaded = true
 	f.size = int64(len(data))
@@ -655,7 +681,7 @@ func (f *fileNode) commit(of *openFile) syscall.Errno {
 	}
 	// Fail-closed: cleartext write only succeeds after store Put.
 	f.m.tracker.begin()
-	err := f.m.session.PutFile(p, of.data)
+	err := f.upload(p, of.data)
 	f.m.tracker.end()
 	if err != nil {
 		f.m.tracker.markDirty(of) // kept until a retry succeeds or it is preserved at unmount
@@ -687,6 +713,17 @@ func (f *fileNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAt
 			of.dirty = true
 			of.mu.Unlock()
 			f.m.tracker.markDirty(of)
+		} else if opens := f.openHandles(); len(opens) > 0 {
+			// open(O_TRUNC) without atomic truncation arrives as a path truncate
+			// after the open: truncate the open buffers and let their flush upload,
+			// so the remote file is never left empty when the write then fails.
+			for _, h := range opens {
+				h.mu.Lock()
+				h.data = resize(h.data, sz)
+				h.dirty = true
+				h.mu.Unlock()
+				f.m.tracker.markDirty(h)
+			}
 		} else {
 			// truncate(2) on a path: no flush follows, so upload now.
 			var data []byte
@@ -702,7 +739,7 @@ func (f *fileNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAt
 			if !ok {
 				return syscall.ENOENT
 			}
-			if err := f.m.session.PutFile(p, data); err != nil {
+			if err := f.upload(p, data); err != nil {
 				Logf("cryptomako: upload of %s failed: %v", p, err)
 				return syscall.EIO
 			}
@@ -719,6 +756,53 @@ func (f *fileNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAt
 	}
 	f.fill(&out.Attr, of)
 	return 0
+}
+
+// upload writes data for path p, If-Match on the version we read (If-None-Match
+// for a file we never saw on the server). On a conflict the server copy stays and
+// ours is saved as "name (Conflict from <device> YYYY-MM-DD HHmm).ext"; later
+// writes through this node go to that copy.
+func (f *fileNode) upload(p string, data []byte) error {
+	f.mu.Lock()
+	target, tag := p, f.etag
+	if f.redirect != "" {
+		target, tag = f.redirect, f.redirectETag
+	}
+	f.mu.Unlock()
+	cond := vault.PutCondition{IfMatch: tag}
+	etag, err := f.m.session.PutFileIf(target, data, cond)
+	if errors.Is(err, vault.ErrConflict) {
+		cp, cpTag, cerr := f.m.session.SaveConflictCopy(p, data, vault.DeviceName(), time.Now())
+		if cerr != nil {
+			return cerr
+		}
+		Logf("cryptomako: %s changed on another device; kept that version and saved yours as %s", p, cp)
+		f.mu.Lock()
+		f.redirect, f.redirectETag = cp, cpTag
+		f.mu.Unlock()
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	if target == p {
+		f.etag = etag
+	} else {
+		f.redirectETag = etag
+	}
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fileNode) openHandles() []*openFile {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]*openFile, 0, len(f.opens))
+	for of := range f.opens {
+		out = append(out, of)
+	}
+	return out
 }
 
 func resize(b []byte, sz uint64) []byte {
