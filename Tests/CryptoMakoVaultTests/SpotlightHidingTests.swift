@@ -35,7 +35,7 @@ final class SpotlightHidingTests: XCTestCase {
         let url = dir.appendingPathComponent("vaults.json")
         var p = VaultProfile(name: "Vault", settings: VaultSettings())
         XCTAssertFalse(p.hideFromSpotlight)
-        XCTAssertEqual(p.domainDisplayName, "CryptoMako - Vault")
+        XCTAssertEqual(p.domainDisplayName, "Vault")
         try VaultProfilesStore(profiles: [p]).save(to: url)
         XCTAssertFalse(try String(contentsOf: url, encoding: .utf8).contains("hideFromSpotlight"))
 
