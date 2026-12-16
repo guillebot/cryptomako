@@ -18,12 +18,12 @@ public sealed partial class MainWindow : Window
     private readonly AppWindow _appWindow;
     private bool _forceClose;
     private bool _syncingUi;
-    private bool _fullUiQueued;
 
     public MainWindow(MainViewModel vm)
     {
         _vm = vm;
         InitializeComponent();
+        _watchdog = new UiStallWatchdog(DispatcherQueue, Path.Combine(AppPaths.LocalDataDir, "ui-stalls.log"));
 
         // Custom chrome: AppTitleBar is the drag region (window movable by dragging top bar).
         ExtendsContentIntoTitleBar = true;
@@ -67,46 +67,107 @@ public sealed partial class MainWindow : Window
         _vm.PropertyChanged += OnVmPropertyChanged;
         RefreshStatusStrip();
 
-        // Backup progress and log lines arrive from worker threads. Instead of touching the UI
-        // for every line/tick (which hogged the UI thread and made tab switching crawl), mark
-        // them dirty and apply the latest state ~5 times a second.
+        // Backup progress, log lines and other view-model changes arrive from worker threads.
+        // Nothing is applied per event: events only mark a coalescer dirty, and a 100 ms timer
+        // applies the newest state at most 10 times a second.
         _backupUiTimer = DispatcherQueue.CreateTimer();
-        _backupUiTimer.Interval = TimeSpan.FromMilliseconds(200);
+        _backupUiTimer.Interval = TimeSpan.FromMilliseconds(100);
         _backupUiTimer.IsRepeating = true;
         _backupUiTimer.Tick += (_, _) => FlushBackupUi();
         _backupUiTimer.Start();
+
+        // Tab switches render from cached view-model state; the hidden log view is not rewritten.
+        MainPivot.SelectionChanged += OnMainPivotSelectionChanged;
+        _logView.SetVisible(IsLogTabShowing(), _vm.LogVersion);
+
+        // Context tag only: activating the window (alt-tab back) never triggers a refresh.
+        Activated += (_, args) =>
+        {
+            _watchdog.Context = args.WindowActivationState == WindowActivationState.Deactivated
+                ? "deactivated"
+                : "activated";
+        };
+
+        _watchdog.Start();
+        _watchdog.Context = "idle";
     }
 
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _backupUiTimer;
-    private int _logDirty;
-    private int _progressDirty;
-    private long _shownLogVersion = -1;
+    private readonly UiUpdateCoalescer _progressUpdates = new();
+    // The log view is redrawn at most twice a second; progress stays at 10/s.
+    private readonly UiUpdateCoalescer _logUpdates = new(TimeSpan.FromMilliseconds(500));
+    private readonly UiUpdateCoalescer _fullUpdates = new();
+    private readonly LogViewCache _logView = new();
+    private readonly UiStallWatchdog _watchdog;
+    private string _backupSourcesSignature = "";
+    private TextBlock? _activeSourceProgressText;
+
+    private void UpdateActiveSourceProgressText()
+    {
+        if (_activeSourceProgressText is null || !_vm.IsBackupSyncRunning) return;
+        var phase = string.IsNullOrEmpty(_vm.BackupProgressLabel) ? "Syncing…" : _vm.BackupProgressLabel;
+        if (_activeSourceProgressText.Text != phase)
+            _activeSourceProgressText.Text = phase;
+    }
+
+    private bool IsLogTabShowing() =>
+        MainPivot.SelectedItem is not PivotItem item || string.Equals(item.Header?.ToString(), "Vault", StringComparison.Ordinal);
 
     private void FlushBackupUi()
     {
-        if (Interlocked.Exchange(ref _progressDirty, 0) == 1)
+        if (_progressUpdates.TryBeginApply())
         {
-            RefreshBackupProgressUi();
-            RefreshCommandEnablement();
-        }
-        if (Interlocked.Exchange(ref _logDirty, 0) == 1)
-        {
-            var v = _vm.LogVersion;
-            if (v != _shownLogVersion)
+            _watchdog.Track("backup-progress-ui", () =>
             {
-                _shownLogVersion = v;
-                LogBox.Text = _vm.Log;
-            }
+                RefreshBackupProgressUi();
+                RefreshCommandEnablement();
+            });
         }
+        if (_logUpdates.TryBeginApply())
+            _watchdog.Track("log-ui", RenderLogIfNeeded);
+        if (_fullUpdates.TryBeginApply())
+            _watchdog.Track("status-refresh", RefreshStatusStrip);
+    }
+
+    /// <summary>Rewrites the log view from the cached view-model log only if it is showing and changed.</summary>
+    private void RenderLogIfNeeded()
+    {
+        var v = _vm.LogVersion;
+        if (!_logView.NeedsRender(v)) return;
+        _logView.MarkRendered(v);
+        LogBox.Text = _vm.LogTail();
+    }
+
+    private void OnMainPivotSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        var header = (MainPivot.SelectedItem as PivotItem)?.Header?.ToString() ?? "?";
+        _watchdog.Track("tab-switch:" + header, () =>
+        {
+            // Render from cached state only; no reload, no re-enumeration, no storage access.
+            _logView.SetVisible(IsLogTabShowing(), _vm.LogVersion);
+            RenderLogIfNeeded();
+            if (_progressUpdates.HasPending && _progressUpdates.TryBeginApply())
+            {
+                RefreshBackupProgressUi();
+                RefreshCommandEnablement();
+            }
+        });
+        _watchdog.Context = "idle tab=" + header;
     }
 
     internal void RefreshStatusStrip()
     {
+        // Show that a saved password exists without revealing it: Unlock with the box empty uses it.
+        var pwPlaceholder = _vm.HasSavedPassword(_vm.Selected)
+            ? MainViewModel.SavedPasswordPlaceholder
+            : "Cryptomator vault password";
+        if (PasswordBox.PlaceholderText != pwPlaceholder)
+            PasswordBox.PlaceholderText = pwPlaceholder;
         if (_syncingUi) return;
         StatusBarText.Text = _vm.Status;
         RemoteHintText.Text = _vm.RemoteChangeHint;
         BackupRemoteHintText.Text = _vm.RemoteChangeHint;
-        LogBox.Text = _vm.Log;
+        RenderLogIfNeeded();
         RefreshBackupSourcesListUi();
         RefreshBackupOverlapBanner();
         StorageModeText.Text = _vm.Settings.StorageMode;
@@ -200,6 +261,7 @@ public sealed partial class MainWindow : Window
         BackupProgressLabelText.Text = string.IsNullOrEmpty(_vm.BackupProgressLabel)
             ? (_vm.IsBackupSyncRunning ? "Syncing..." : "")
             : _vm.BackupProgressLabel;
+        BackupCountersText.Text = _vm.BackupCountersLabel ?? "";
         BackupSpeedText.Text = string.IsNullOrEmpty(_vm.BackupSpeedLabel) ? "" : ("Speed: " + _vm.BackupSpeedLabel);
         BackupEtaText.Text = _vm.BackupEtaLabel ?? "";
         BackupCurrentPathText.Text = _vm.BackupCurrentPath ?? "";
@@ -407,22 +469,17 @@ public sealed partial class MainWindow : Window
         var name = e.PropertyName ?? "";
         if (IsBackupProgressProperty(name))
         {
-            Interlocked.Exchange(ref _progressDirty, 1);
+            _progressUpdates.MarkDirty();
             return;
         }
         if (name == nameof(MainViewModel.Log))
         {
-            Interlocked.Exchange(ref _logDirty, 1);
+            _logUpdates.MarkDirty();
             return;
         }
 
-        if (_fullUiQueued) return;
-        _fullUiQueued = true;
-        DispatcherQueue.TryEnqueue(() =>
-        {
-            _fullUiQueued = false;
-            RefreshStatusStrip();
-        });
+        // Everything else (status, lamps, vault state) is coalesced too: at most 10 refreshes/s.
+        _fullUpdates.MarkDirty();
     }
 
     private static bool IsBackupProgressProperty(string name) =>
@@ -828,6 +885,28 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { VmLog(ex); }
     }
 
+    /// <summary>Everything RefreshBackupSourcesListUi renders; if unchanged, the rows are kept.</summary>
+    private string BackupSourcesSignature(string? selectedId)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append(_vm.TransferRunVerb).Append('|').Append(_vm.IsBackupSyncRunning).Append('|')
+          .Append(_vm.IsSyncTransferMode).Append('|').Append(selectedId).Append('|')
+          .Append(_vm.BackupCurrentSourceName).Append('|');
+        // The live progress label is not part of the signature: it changes constantly during a
+        // backup, and rebuilding every row for it stalled the UI thread. It is updated in place.
+        sb.Append('|');
+        foreach (var s in _vm.BackupSources.Sources)
+        {
+            sb.Append(s.Id).Append(';').Append(s.VaultFolderName).Append(';').Append(s.Path).Append(';')
+              .Append(s.IsSMB).Append(';').Append(s.DisplayLocation).Append(';')
+              .Append(s.LastFullSyncAt?.UtcTicks ?? 0).Append(';').Append(_vm.DestinationLabel(s)).Append(';')
+              .Append(IsDestinationUnlocked(s)).Append('\n');
+        }
+        foreach (var c in _vm.Controllers)
+            sb.Append(c.Id).Append('=').Append(c.IsUnlocked).Append(';');
+        return sb.ToString();
+    }
+
     private void RefreshBackupOverlapBanner()
     {
         var warn = _vm.BackupOverlapWarning ?? "";
@@ -840,6 +919,14 @@ public sealed partial class MainWindow : Window
     private void RefreshBackupSourcesListUi()
     {
         var selectedId = SelectedBackupSourceId();
+        var signature = BackupSourcesSignature(selectedId);
+        if (signature == _backupSourcesSignature && BackupSourcesList.Items.Count == _vm.BackupSources.Sources.Count)
+        {
+            UpdateActiveSourceProgressText();
+            return;
+        }
+        _backupSourcesSignature = signature;
+        _activeSourceProgressText = null;
         var runVerb = _vm.TransferRunVerb;
         var syncRunning = _vm.IsBackupSyncRunning;
         var wasSyncingList = _syncingUi;
@@ -942,7 +1029,7 @@ public sealed partial class MainWindow : Window
                 var phase = string.IsNullOrEmpty(_vm.BackupProgressLabel)
                     ? "Syncing…"
                     : _vm.BackupProgressLabel;
-                active.Children.Add(new TextBlock
+                var phaseText = new TextBlock
                 {
                     Text = phase,
                     FontSize = 12,
@@ -950,7 +1037,9 @@ public sealed partial class MainWindow : Window
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     MaxWidth = 180,
                     VerticalAlignment = VerticalAlignment.Center,
-                });
+                };
+                _activeSourceProgressText = phaseText;
+                active.Children.Add(phaseText);
                 Grid.SetColumn(active, 1);
                 row.Children.Add(active);
             }

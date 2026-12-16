@@ -24,6 +24,8 @@ public sealed class BackupSyncProgressUpdate
     public int FilesDeleted { get; init; }
     /// <summary>True once the local scan finished (upload percent becomes determinate).</summary>
     public bool WalkFinished { get; init; }
+    /// <summary>Puts that failed so far.</summary>
+    public int FilesFailed { get; init; }
 
     /// <summary>
     /// 0-100 from uploaded / to-upload after the scan. 0 while scanning

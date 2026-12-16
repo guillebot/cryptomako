@@ -34,6 +34,13 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     private string _backupCurrentPath = "";
     private string _backupPhase = "";
     private string _backupProgressLabel = "";
+    private string _backupCountersLabel = "";
+    /// <summary>macOS-style counter row: Discovered = Skipped + To upload · Uploaded · Remaining · failed.</summary>
+    public string BackupCountersLabel
+    {
+        get => _backupCountersLabel;
+        private set { if (_backupCountersLabel != value) { _backupCountersLabel = value; OnPropertyChanged(); } }
+    }
     private string _backupSpeedLabel = "";
     private string _backupEtaLabel = "";
     private string _backupCurrentSourceName = "";
@@ -337,7 +344,9 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             (store as IDisposable)?.Dispose();
         }
 
-        var p = AddVault(name, settings, r.SavePassword ? r.Password : null, settings.IsLocal ? null : r.SecretKey,
+        // macOS parity: the vault password is always kept in this vault's Credential Manager entry,
+        // so automatic unlock at launch works (macOS saves it to the Keychain when a vault is added).
+        var p = AddVault(name, settings, string.IsNullOrEmpty(r.Password) ? null : r.Password, settings.IsLocal ? null : r.SecretKey,
             r.RemoveFromPcWhenLocked);
         await SelectVaultAsync(p.Id);
         if (!string.IsNullOrEmpty(r.Password))
@@ -464,6 +473,29 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     {
         var c = ControllerFor(id) ?? throw new InvalidOperationException("No such vault.");
         await c.UnlockAsync(password, ct);
+        RememberPasswordAfterUnlock(c, password);
+    }
+
+    /// <summary>
+    /// macOS parity (VaultController.unlock saves snapshotPassword to the vault's Keychain item
+    /// "vault-password.&lt;id&gt;" after a successful unlock): after a successful unlock with a typed
+    /// password, keep it in this vault's Credential Manager entry
+    /// (CryptoMako/CRYPTOMAKO_PASSWORD.&lt;id&gt;), so "Automatic connect / reconnect" can unlock at launch.
+    /// A failed unlock never reaches here, so a wrong password is not saved. Never throws.
+    /// </summary>
+    internal void RememberPasswordAfterUnlock(VaultController c, string? typedPassword)
+    {
+        if (string.IsNullOrEmpty(typedPassword)) return;
+        try
+        {
+            if (VaultSecrets.Get(_secrets, SecretAccounts.Password, c.Profile) == typedPassword) return;
+            VaultSecrets.Set(_secrets, SecretAccounts.Password, c.Profile, typedPassword);
+            AppendLog($"[{c.Name}] vault password saved to {(WindowsCredentialStore.IsSupported ? "Credential Manager" : "the secret store")} (macOS saves it to the Keychain after unlock)");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[{c.Name}] could not save the vault password: " + ex.Message);
+        }
     }
 
     public AppPreferences Preferences { get; private set; }
@@ -614,6 +646,23 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     /// <summary>Changes whenever a log line is appended (UI skips work when unchanged).</summary>
     public long LogVersion => _log.Version;
 
+    /// <summary>Lines the on-screen log view shows (the newest ones); the full buffer stays in memory.</summary>
+    public const int LogViewLines = 300;
+
+    /// <summary>Newest <see cref="LogViewLines"/> log lines, for the log view.</summary>
+    public string LogTail(int maxLines = LogViewLines) => _log.Tail(maxLines);
+
+    /// <summary>True when this vault's password is saved in Credential Manager (macOS hasSavedCredentials).</summary>
+    public bool HasSavedPassword(VaultController? c)
+    {
+        if (c is null) return false;
+        try { return !string.IsNullOrEmpty(VaultSecrets.Get(_secrets, SecretAccounts.Password, c.Profile)); }
+        catch { return false; }
+    }
+
+    /// <summary>macOS VaultFieldLabels.vaultPasswordKeepPrompt.</summary>
+    public const string SavedPasswordPlaceholder = "Leave empty to keep the saved one";
+
     public string Password
     {
         get => _password;
@@ -725,6 +774,16 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
         Preferences.ClampSyncWorkers();
         Directory.CreateDirectory(Path.GetDirectoryName(AppPaths.PreferencesPath)!);
         File.WriteAllText(AppPaths.PreferencesPath, Preferences.Serialize());
+        // macOS parity (VaultController.save stores a non-empty password in the Keychain).
+        if (!string.IsNullOrEmpty(Password) && (ActiveVault is not null || _draft is not null))
+        {
+            try
+            {
+                VaultSecrets.Set(_secrets, SecretAccounts.Password, ActiveVault, Password);
+                AppendLog("vault password saved to " + (WindowsCredentialStore.IsSupported ? "Credential Manager" : "the secret store"));
+            }
+            catch (Exception ex) { AppendLog("could not save the vault password: " + ex.Message); }
+        }
         AppendLog($"saved settings → {(ActiveVault is null ? AppPaths.SettingsPath : ActiveVault.UsesLegacyStorage ? AppPaths.VaultsPath + " (mirrored to settings.json)" : AppPaths.VaultsPath)}");
         // Bandwidth cap applies live to a running Sync; workers/excludes need the next Sync.
         var live = Volatile.Read(ref _liveBandwidthLimiter);
@@ -760,13 +819,15 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     public async Task UnlockAsync(CancellationToken ct = default)
     {
         var password = Password;
+        var target = Selected;
         try
         {
-            await Selected.UnlockAsync(password, ct);
+            await target.UnlockAsync(password, ct);
+            RememberPasswordAfterUnlock(target, password);
         }
         finally
         {
-            Password = ""; // passphrase only needed for unlock; store keeps it if saved
+            Password = ""; // passphrase only needed for unlock; saved to Credential Manager above
         }
     }
 
@@ -1269,6 +1330,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
         // Counting has no known total - keep bar at 0 (Percent would be 100 if Done==Total).
         BackupProgressPercent = u.Phase == "scanning" ? 0 : DisplayProgressPercent(u);
         BackupProgressLabel = BuildBackupProgressLabel(u);
+        BackupCountersLabel = BuildBackupCountersLabel(u);
         BackupSpeedLabel = u.BytesPerSecond > 0 ? FormatRate(u.BytesPerSecond) : "";
         BackupEtaLabel = u.Phase == "scanning"
             ? ""
@@ -1303,6 +1365,30 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
         }
         return Math.Min(99, Math.Floor(u.Percent));
     }
+    /// <summary>
+    /// macOS parity counter row (BackupUploadProgress.counterBreakdown):
+    /// "Discovered N = Skipped N (bytes) + To upload N (bytes) · Uploaded N (bytes)", plus the
+    /// macOS "N failed" counter and the remaining files/bytes ("N files, B left to upload").
+    /// </summary>
+    public static string BuildBackupCountersLabel(BackupSyncProgressUpdate u)
+    {
+        static string N(long v) => v.ToString("N0", CultureInfo.InvariantCulture);
+        var discovered = u.FilesScanned > 0 ? u.FilesScanned : u.FilesSkipped + u.FilesTotal;
+        var skippedBytes = Math.Max(0, u.BytesScanned - u.BytesTotal);
+        var line = $"Discovered {N(discovered)} = Skipped {N(u.FilesSkipped)} ({FormatBytes(skippedBytes)})"
+            + $" + To upload {N(u.FilesTotal)} ({FormatBytes(u.BytesTotal)})"
+            + $" · Uploaded {N(u.FilesDone)} ({FormatBytes(u.BytesDone)})";
+        if (u.WalkFinished && u.Phase != "scanning")
+        {
+            var remainingFiles = Math.Max(0, u.FilesTotal - u.FilesDone);
+            var remainingBytes = Math.Max(0, u.BytesTotal - u.BytesDone);
+            line += $" · Remaining {N(remainingFiles)} files, {FormatBytes(remainingBytes)}";
+        }
+        if (u.FilesFailed > 0)
+            line += $" · {N(u.FilesFailed)} failed";
+        return line;
+    }
+
     /// <summary>Pure label builder (unit-tested). Scanning checked before percent format.</summary>
     public static string BuildBackupProgressLabel(BackupSyncProgressUpdate u)
     {

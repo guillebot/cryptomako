@@ -466,7 +466,10 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
     private func remoteChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
         task = Task { [tracker, index] in
             let kind = await tracker.anchorKind(anchor.rawValue)
-            if await tracker.claimSeeding(anchorKind: kind) {
+            // Locked, or the unlock failed: don't seed and don't ask for a re-import.
+            // Seeding stays unclaimed, so the next pass after a successful unlock does it.
+            let sessionAvailable = (try? await index.session()) != nil
+            if ReimportGuard.mayReimport(sessionAvailable: sessionAvailable), await tracker.claimSeeding(anchorKind: kind) {
                 // Upgrade from <= 1.2.8 (or a lost ledger): we cannot know what the system
                 // has, so ask it to re-import the domain once. Every folder it shows is
                 // enumerated again and recorded; stale entries (e.g. folders from before a

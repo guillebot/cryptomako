@@ -150,7 +150,45 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
         return ReadETag(resp);
     }
 
-    private static async Task<bool> MentionsPreconditionHeaderAsync(HttpResponseMessage resp, CancellationToken ct)
+
+    /// <summary>Conditional PUT streamed from a local file (UNSIGNED-PAYLOAD, like the plain file put).</summary>
+    public async Task<string?> PutObjectConditionalFromFileAsync(string key, string sourceFilePath, PutCondition condition, CancellationToken ct = default)
+    {
+        if (!condition.IsConditional || _conditionalUnsupported)
+        {
+            if (!condition.IsConditional)
+            {
+                await PutObjectAsync(key, sourceFilePath, ct).ConfigureAwait(false);
+                return null;
+            }
+            return await ConditionalPut.HeadCompareThenPutFromFileAsync(this, key, sourceFilePath, condition, ct).ConfigureAwait(false);
+        }
+
+        var extra = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (condition.IfNoneMatchAny)
+            extra["If-None-Match"] = "*";
+        else
+            extra["If-Match"] = "\"" + ConditionalPut.NormalizeETag(condition.IfMatchETag) + "\"";
+
+        var info = new FileInfo(sourceFilePath);
+        await using var stream = File.OpenRead(sourceFilePath);
+        using var req = BuildSignedRequest(HttpMethod.Put, key, query: null, payloadHash: "UNSIGNED-PAYLOAD", extraHeaders: extra);
+        req.Content = new StreamContent(stream);
+        req.Content.Headers.ContentLength = info.Length;
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        var status = (int)resp.StatusCode;
+        if (status == 412)
+            throw new PreconditionFailedException(key);
+        if (status == 501 || ((status == 400 || status == 405) && await MentionsPreconditionHeaderAsync(resp, ct).ConfigureAwait(false)))
+        {
+            _conditionalUnsupported = true;
+            throw new ConditionalRequestsUnsupportedException(status, key);
+        }
+        if (status == 409 && condition.IfNoneMatchAny)
+            throw new PreconditionFailedException(key);
+        await EnsureSuccessAsync(resp, key, "PUT", ct).ConfigureAwait(false);
+        return ReadETag(resp);
+    }    private static async Task<bool> MentionsPreconditionHeaderAsync(HttpResponseMessage resp, CancellationToken ct)
     {
         string body;
         try { body = await resp.Content.ReadAsStringAsync(ct); }
