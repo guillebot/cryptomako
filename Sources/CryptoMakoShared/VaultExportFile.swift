@@ -262,9 +262,11 @@ public enum VaultImportPlanner {
         let name = VaultFinderName.uniquified(wantedName.isEmpty ? "Imported vault" : wantedName, others: existing.map(\.name))
         if name != wantedName { notes.append("Named “\(name)” because “\(wantedName)” is already used.") }
 
+        // Imports never inherit a bare "CryptoMako" or a "CryptoMako - " prefix from
+        // the source: without a usable custom name, Finder gets the vault name (1.2.12).
         var finderName = VaultFinderName.storedFinderName(payload.finderName)
         let othersShown = existing.map(\.effectiveFinderName)
-        let shown = finderName ?? VaultFinderName.defaultFinderName(forVaultName: name)
+        let shown = VaultFinderName.effectiveFinderName(custom: finderName, vaultName: name)
         if othersShown.contains(where: { VaultFinderName.folderKey($0) == VaultFinderName.folderKey(shown) }) {
             let base = String(shown.prefix(VaultFinderName.finderNameMaxLength - 3))
             let unique = uniquifyFinderName(base, others: othersShown)

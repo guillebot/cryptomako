@@ -145,7 +145,72 @@ public sealed class Cryptor : IDisposable
         }
     }
 
+
     /// <summary>
+    /// Streaming form of <see cref="EncryptContent"/>: reads cleartext from <paramref name="input"/> and
+    /// writes the same format-8 ciphertext (header + 32 KiB chunks) to <paramref name="output"/> using
+    /// fixed-size buffers, so memory does not grow with the file size and files over 2 GiB (which cannot
+    /// fit in one byte[]) can be encrypted. Returns the ciphertext length.
+    /// </summary>
+    public async Task<long> EncryptContentToStreamAsync(Stream input, Stream output, CancellationToken ct = default)
+    {
+        var headerNonce = RandomNumberGenerator.GetBytes(NonceLen);
+        var fileKey = RandomNumberGenerator.GetBytes(32);
+        var headerClear = new byte[FileHeaderPayloadSize];
+        try
+        {
+            headerClear.AsSpan(0, FileHeaderLegacyPayloadSize).Fill(0xFF);
+            fileKey.CopyTo(headerClear.AsSpan(FileHeaderLegacyPayloadSize));
+
+            var headerCt = new byte[FileHeaderPayloadSize];
+            var headerTag = new byte[TagLen];
+            using (var gcm = new AesGcm(_masterkey.AesKey, TagLen))
+            {
+                gcm.Encrypt(headerNonce, headerClear, headerCt, headerTag, ReadOnlySpan<byte>.Empty);
+            }
+            await output.WriteAsync(headerNonce, ct).ConfigureAwait(false);
+            await output.WriteAsync(headerCt, ct).ConfigureAwait(false);
+            await output.WriteAsync(headerTag, ct).ConfigureAwait(false);
+            long written = FileHeaderSize;
+
+            var plain = new byte[CleartextChunkSize];
+            var chunkCt = new byte[CleartextChunkSize];
+            var chunkTag = new byte[TagLen];
+            var aad = new byte[8 + NonceLen];
+            headerNonce.CopyTo(aad.AsSpan(8));
+            ulong chunkNumber = 0;
+            while (true)
+            {
+                var take = 0;
+                while (take < CleartextChunkSize)
+                {
+                    var n = await input.ReadAsync(plain.AsMemory(take, CleartextChunkSize - take), ct).ConfigureAwait(false);
+                    if (n == 0) break;
+                    take += n;
+                }
+                if (take == 0) break; // empty file or exact chunk boundary at EOF: header only / done
+
+                var chunkNonce = RandomNumberGenerator.GetBytes(NonceLen);
+                BinaryPrimitives.WriteUInt64BigEndian(aad.AsSpan(0, 8), chunkNumber);
+                using (var gcm = new AesGcm(fileKey, TagLen))
+                {
+                    gcm.Encrypt(chunkNonce, plain.AsSpan(0, take), chunkCt.AsSpan(0, take), chunkTag, aad);
+                }
+                await output.WriteAsync(chunkNonce, ct).ConfigureAwait(false);
+                await output.WriteAsync(chunkCt.AsMemory(0, take), ct).ConfigureAwait(false);
+                await output.WriteAsync(chunkTag, ct).ConfigureAwait(false);
+                written += NonceLen + take + TagLen;
+                chunkNumber++;
+                if (take < CleartextChunkSize) break;
+            }
+            return written;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(fileKey);
+            CryptographicOperations.ZeroMemory(headerClear);
+        }
+    }    /// <summary>
     /// Cleartext payload length implied by Cryptomator format-8 ciphertext length
     /// (header + per-chunk nonce/tag overhead). Used for CfAPI placeholder FileSize
     /// so Explorer triggers FETCH_DATA with a non-zero logical size.
@@ -219,6 +284,62 @@ public sealed class Cryptor : IDisposable
             }
 
             return clear.ToArray();
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(fileKey);
+            CryptographicOperations.ZeroMemory(headerClear);
+        }
+    }
+
+    /// <summary>
+    /// Streaming form of <see cref="DecryptContent"/>: reads ciphertext from <paramref name="input"/>
+    /// and writes cleartext to <paramref name="output"/> with fixed-size buffers. Returns the cleartext length.
+    /// </summary>
+    public async Task<long> DecryptContentFromStreamAsync(Stream input, Stream output, CancellationToken ct = default)
+    {
+        var header = new byte[FileHeaderSize];
+        await input.ReadExactlyAsync(header, ct).ConfigureAwait(false);
+        var headerNonce = header[..NonceLen];
+        var headerClear = new byte[FileHeaderPayloadSize];
+        using (var gcm = new AesGcm(_masterkey.AesKey, TagLen))
+        {
+            gcm.Decrypt(headerNonce, header.AsSpan(NonceLen, FileHeaderPayloadSize), header.AsSpan(NonceLen + FileHeaderPayloadSize, TagLen), headerClear, ReadOnlySpan<byte>.Empty);
+        }
+        var fileKey = headerClear.AsSpan(FileHeaderLegacyPayloadSize, 32).ToArray();
+        try
+        {
+            const int cipherChunkSize = NonceLen + CleartextChunkSize + TagLen;
+            var buf = new byte[cipherChunkSize];
+            var plain = new byte[CleartextChunkSize];
+            var aad = new byte[8 + NonceLen];
+            headerNonce.CopyTo(aad.AsSpan(8));
+            ulong chunkNumber = 0;
+            long written = 0;
+            while (true)
+            {
+                var got = 0;
+                while (got < cipherChunkSize)
+                {
+                    var n = await input.ReadAsync(buf.AsMemory(got, cipherChunkSize - got), ct).ConfigureAwait(false);
+                    if (n == 0) break;
+                    got += n;
+                }
+                if (got == 0) break;
+                if (got < NonceLen + TagLen)
+                    throw new CryptographicException("truncated content chunk");
+                var ctLen = got - NonceLen - TagLen;
+                BinaryPrimitives.WriteUInt64BigEndian(aad.AsSpan(0, 8), chunkNumber);
+                using (var gcm = new AesGcm(fileKey, TagLen))
+                {
+                    gcm.Decrypt(buf.AsSpan(0, NonceLen), buf.AsSpan(NonceLen, ctLen), buf.AsSpan(NonceLen + ctLen, TagLen), plain.AsSpan(0, ctLen), aad);
+                }
+                await output.WriteAsync(plain.AsMemory(0, ctLen), ct).ConfigureAwait(false);
+                written += ctLen;
+                chunkNumber++;
+                if (got < cipherChunkSize) break;
+            }
+            return written;
         }
         finally
         {

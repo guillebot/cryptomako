@@ -79,28 +79,36 @@ public sealed partial class VaultSession
         string cleartextFilePath,
         CancellationToken ct = default)
     {
+        // Streamed: the cleartext is encrypted 32 KiB at a time into a temp ciphertext file, which is
+        // then streamed to the store. Memory stays bounded whatever the file size, and files over
+        // 2 GiB work (reading them into one byte[] threw OverflowException
+        // "Array dimensions exceeded supported range.").
         // FileShare.ReadWrite: allow Backup Sync to read SQLite/config files while apps
         // (e.g. ShareX History.db) hold them open — exclusive ReadAllBytes hangs/fails Sync at N-1/N.
-        await using (var fs = new FileStream(
-            cleartextFilePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            bufferSize: 64 * 1024,
-            options: FileOptions.Asynchronous | FileOptions.SequentialScan))
+        var tempDir = Path.Combine(Path.GetTempPath(), "CryptoMako-upload");
+        Directory.CreateDirectory(tempDir);
+        var tempPath = Path.Combine(tempDir, Guid.NewGuid().ToString("N") + ".c9r");
+        try
         {
-            var bytes = new byte[fs.Length];
-            var read = 0;
-            while (read < bytes.Length)
+            long cipherLength;
+            await using (var fs = new FileStream(
+                cleartextFilePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 64 * 1024,
+                options: FileOptions.Asynchronous | FileOptions.SequentialScan))
+            await using (var tmp = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.Asynchronous))
             {
-                ct.ThrowIfCancellationRequested();
-                var n = await fs.ReadAsync(bytes.AsMemory(read, bytes.Length - read), ct).ConfigureAwait(false);
-                if (n == 0) break;
-                read += n;
+                using var worker = MakeWorkerCryptor();
+                cipherLength = await worker.EncryptContentToStreamAsync(fs, tmp, ct).ConfigureAwait(false);
             }
-            if (read != bytes.Length)
-                Array.Resize(ref bytes, read);
-            return await PutFileAsync(parentDirId, cleartextName, bytes, ct).ConfigureAwait(false);
+            var (safeNode, _) = await PutCiphertextFileSafeAsync(parentDirId, cleartextName, tempPath, cipherLength, ct).ConfigureAwait(false);
+            return safeNode;
+        }
+        finally
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* best effort */ }
         }
     }
 

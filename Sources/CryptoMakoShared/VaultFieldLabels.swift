@@ -27,7 +27,12 @@ public enum VaultFieldLabels {
 
     public static func finderNameHelp(vaultName: String) -> String {
         let shown = VaultFinderName.defaultFinderName(forVaultName: vaultName)
-        return "Shown in Finder → Locations. Leave empty for “\(shown)”."
+        return "Leave empty to use the vault name, “\(shown)”. " + finderSidebarNote(shown)
+    }
+
+    /// macOS adds the app name in front of the domain displayName in Finder.
+    public static func finderSidebarNote(_ displayName: String) -> String {
+        "Finder shows this vault as “\(VaultFinderName.sidebarName(forDisplayName: displayName))”."
     }
 
     public static let missingBucket = "Enter the bucket."
