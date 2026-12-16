@@ -62,6 +62,13 @@ func SignRequest(req *http.Request, creds Credentials, payloadHash string, now t
 		"x-amz-content-sha256": payloadHash,
 		"x-amz-date":           amzDate,
 	}
+	// Any other x-amz-* header on the request (x-amz-copy-source) is signed too.
+	for k, v := range req.Header {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-amz-") && lk != "x-amz-date" && lk != "x-amz-content-sha256" && len(v) > 0 {
+			headers[lk] = v[0]
+		}
+	}
 	keys := make([]string, 0, len(headers))
 	for k := range headers {
 		keys = append(keys, k)

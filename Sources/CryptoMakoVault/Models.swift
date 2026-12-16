@@ -65,6 +65,9 @@ public struct VaultNode: Sendable {
     public var eTag: String?
     /// Last-Modified of the ciphertext object when the listing reported it.
     public var modified: Date? = nil
+    /// Other entries in the same folder that decrypt to the same name (padded and
+    /// unpadded spellings). Hidden from listings; deleted and moved together with this node.
+    public var shadows: [VaultNode] = []
 
     public var itemId: String {
         switch kind {
