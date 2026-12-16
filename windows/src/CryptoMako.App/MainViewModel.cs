@@ -1078,8 +1078,8 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
         catch (Exception ex)
         {
             BackupPhase = "error";
-            BackupProgressLabel = "Sync error: " + ex.Message;
-            AppendLog("sync error: " + ex.Message);
+            BackupProgressLabel = "Sync error: " + DescribeError(ex);
+            AppendLog("sync error: " + DescribeError(ex));
             throw;
         }
         finally
@@ -1331,7 +1331,8 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
         BackupProgressPercent = u.Phase == "scanning" ? 0 : DisplayProgressPercent(u);
         BackupProgressLabel = BuildBackupProgressLabel(u);
         BackupCountersLabel = BuildBackupCountersLabel(u);
-        BackupSpeedLabel = u.BytesPerSecond > 0 ? FormatRate(u.BytesPerSecond) : "";
+        // Encrypting is local disk/CPU work; showing it as a network speed read like several Gbps.
+        BackupSpeedLabel = u.Encrypting ? "Encrypting…" : u.BytesPerSecond > 0 ? FormatRate(u.BytesPerSecond) : "";
         BackupEtaLabel = u.Phase == "scanning"
             ? ""
             : FormatEta(u.BytesDone, u.BytesTotal, u.BytesPerSecond);
@@ -1460,6 +1461,22 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     /// rates = decimal bits/s (<c>bps</c>/<c>kbps</c>/<c>Mbps</c>/<c>Gbps</c>).
     /// Input is cleartext bytes/s.
     /// </summary>
+    /// <summary>
+    /// Error text including inner causes. .NET reports a failed request-body write only as
+    /// "Error while copying content to a stream."; the connection reset, timeout or disk error is inside.
+    /// </summary>
+    public static string DescribeError(Exception ex)
+    {
+        var parts = new List<string>();
+        for (Exception? e = ex; e is not null; e = e is AggregateException agg && agg.InnerExceptions.Count == 1 ? agg.InnerExceptions[0] : e.InnerException)
+        {
+            var m = e.Message?.Trim();
+            if (!string.IsNullOrEmpty(m) && !parts.Contains(m))
+                parts.Add(m);
+        }
+        return parts.Count == 0 ? ex.GetType().Name : string.Join(" -> ", parts);
+    }
+
     public static string FormatRate(double bytesPerSecond)
     {
         if (bytesPerSecond <= 0) return "";

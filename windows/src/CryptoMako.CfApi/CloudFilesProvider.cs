@@ -1031,10 +1031,26 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
     }
 
     /// <summary>
-    /// FETCH_PLACEHOLDERS: never CfExecute(TRANSFER_PLACEHOLDERS) for any directory.
-    /// Empirically TRANSFER on SyncRoot or child dirs (e.g. Backups) flips cross-process
-    /// ENUM to 0x8007016A while in-proc listing still works. Seed missing children via
-    /// <see cref="CreatePlaceholders"/> then ACK empty success without DISABLE_ON_DEMAND.
+    /// FETCH_PLACEHOLDERS: seed missing children via <see cref="CreatePlaceholders"/>, then ACK an
+    /// empty TRANSFER_PLACEHOLDERS with DISABLE_ON_DEMAND_POPULATION once the directory was fully
+    /// listed and seeded.
+    /// <para>
+    /// The ACK must disable on-demand population. A success ACK without that flag leaves the
+    /// directory "partially populated", so the filter immediately asks again: one Explorer listing
+    /// of a subdirectory turned into ~513 FETCH_PLACEHOLDERS callbacks (each leaking provider
+    /// handles) and then failed with ERROR_CANT_RESOLVE_FILENAME (Win32 1921). Only the sync root
+    /// escaped, because its children are seeded before Explorer lists it.
+    /// </para>
+    /// <para>
+    /// Entries are created with CfCreatePlaceholders rather than passed in the TRANSFER array
+    /// (content in TRANSFER_PLACEHOLDERS was observed to flip cross-process enumeration to
+    /// 0x8007016A). Later vault changes are picked up by <see cref="RefreshDirectoryAsync"/>, which
+    /// re-enables on-demand population on directory placeholders.
+    /// </para>
+    /// <para>
+    /// If listing or seeding fails, or the request carries a partial pattern, the ACK leaves
+    /// on-demand population enabled so a later access can retry.
+    /// </para>
     /// </summary>
     private static void OnFetchPlaceholders(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
     {
@@ -1048,32 +1064,37 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         // local child exists permanently freezes a partial populate (e.g. only "go/" seeded
         // under Users/guill while Desktop/Dev/Documents still exist in the vault).
         // CreatePlaceholders is best-effort for names that already exist on disk.
+        var populated = false;
         try
         {
             if (provider?.Session is not null
                 && provider.GetStatus().Registered
-                && TryListImmediatePlaceholders(provider.Session, dirPath, out var children, pattern)
-                && children.Count > 0)
+                && TryListImmediatePlaceholders(provider.Session, dirPath, out var children, pattern))
             {
-                try { _ = provider.CreatePlaceholders(children); }
-                catch
+                var seeded = true;
+                if (children.Count > 0)
                 {
-                    // Soft: ACK still succeeds so Explorer retries; ACCESS_DENIED poisons the dir.
+                    try { _ = provider.CreatePlaceholders(children); }
+                    catch
+                    {
+                        // Soft: ACK still succeeds so Explorer can retry; ACCESS_DENIED poisons the dir.
+                        seeded = false;
+                    }
                 }
+                populated = seeded && (string.IsNullOrWhiteSpace(pattern) || pattern == "*");
             }
         }
         catch
         {
-            /* soft — still ACK empty keep-on-demand below */
+            /* soft — ACK below keeps on-demand population enabled */
         }
 
         TransferPlaceholders(
             info,
             Array.Empty<CloudFilesPlaceholder>(),
             success: true,
-            disableOnDemand: false);
+            disableOnDemand: populated);
     }
-
     /// <summary>
     /// True when the sync-root directory for <paramref name="vaultDirPath"/> already has any
     /// filesystem entries (placeholders or hydrated). Used to skip S3 on re-FETCH.
