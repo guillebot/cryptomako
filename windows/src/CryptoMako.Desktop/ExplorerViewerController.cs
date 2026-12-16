@@ -481,6 +481,39 @@ internal sealed class ExplorerViewerController : IDisposable
         }
     }
 
+    /// <summary>
+    /// Same as <see cref="Disconnect"/>, but CfDisconnectSyncRoot runs on the thread pool with a timeout,
+    /// so a stalled CfAPI callback never freezes the WinUI thread.
+    /// </summary>
+    public async Task<ExplorerDisconnectResult> DisconnectAsync(TimeSpan? timeout = null)
+    {
+        if (_vault.ExplorerViewer is not null)
+            return await _vault.DisconnectExplorerViewerAsync(timeout).ConfigureAwait(false);
+        var provider = _provider;
+        if (provider is not null && provider.IsConnected)
+            return await ExplorerDisconnect.RunAsync(() =>
+            {
+                try { provider.Disconnect(); } catch { /* ignore */ }
+            }, timeout).ConfigureAwait(false);
+        return ExplorerDisconnectResult.NotConnected;
+    }
+
+    /// <summary>Off-UI-thread <see cref="Shutdown"/>: disconnect (bounded), then unregister + dispose on the thread pool.</summary>
+    public async Task<ExplorerDisconnectResult> ShutdownAsync(TimeSpan? timeout = null)
+    {
+        var result = await DisconnectAsync(timeout).ConfigureAwait(false);
+        var provider = _provider;
+        if (provider is null) return result;
+        _provider = null;
+        // Unregister/dispose also call CfDisconnectSyncRoot; bound them too so the UI never waits forever.
+        var cleanup = await ExplorerDisconnect.RunAsync(() =>
+        {
+            try { provider.CleanupOrphans(_account); } catch { /* ignore */ }
+            try { provider.Dispose(); } catch { /* ignore */ }
+        }, timeout).ConfigureAwait(false);
+        return result == ExplorerDisconnectResult.TimedOut ? result : cleanup == ExplorerDisconnectResult.TimedOut ? cleanup : result;
+    }
+
     /// <summary>Disconnect, unregister, dispose provider (process exit / explicit tear-down).</summary>
     public void Shutdown()
     {
