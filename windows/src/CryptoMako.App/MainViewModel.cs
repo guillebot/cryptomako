@@ -8,7 +8,7 @@ using CryptoMako.Vault;
 namespace CryptoMako.App;
 
 /// <summary>Shared host ViewModel: Vault / Backup / Settings parity with macOS tabs.</summary>
-public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
+public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 {
     public enum Tab { Vault, Backup, Settings }
 

@@ -113,6 +113,10 @@
                 <TextBlock x:Name="VaultStateText" VerticalAlignment="Center" Opacity="0.8" MinWidth="220" />
                 <Button Content="Back Up Vault Key…" Click="OnBackUpVaultKey"
                         ToolTipService.ToolTip="Save a copy of masterkey.cryptomator and vault.cryptomator (still protected by the vault password)" />
+                <Button Content="Share vault…" Click="OnShareVault"
+                        ToolTipService.ToolTip="Show this vault's details, share string and QR code (asks for Windows Hello or your Windows password first)" />
+                <Button Content="Import vault…" Click="OnImportVault"
+                        ToolTipService.ToolTip="Add a vault from a share string copied from another CryptoMako app" />
                 <Button x:Name="LockAllButton" Content="Lock All" Click="OnLockAll" IsEnabled="False" />
               </StackPanel>
               <TextBlock x:Name="StorageModeText" Opacity="0.75" FontFamily="Consolas" />
