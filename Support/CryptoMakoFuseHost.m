@@ -42,6 +42,10 @@
     return [self.vaultFS removeItemAtPath:path error:error];
 }
 
+- (BOOL)moveItemAtPath:(NSString *)source toPath:(NSString *)destination error:(NSError **)error {
+    return [self.vaultFS moveItemAtPath:source toPath:destination error:error];
+}
+
 - (BOOL)createFileAtPath:(NSString *)path
               attributes:(NSDictionary *)attributes
                    flags:(int)flags

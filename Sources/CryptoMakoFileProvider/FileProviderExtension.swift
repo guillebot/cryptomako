@@ -1,3 +1,4 @@
+import CryptoMakoS3
 import CryptoMakoVault
 import CryptoMakoShared
 import FileProvider
@@ -18,12 +19,23 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     private let domain: NSFileProviderDomain
     private let index: VaultIndex
     private let refresher: CapabilityRefresher
+    private let tracker: RemoteChangeTracker
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         self.index = VaultIndex(domainIdentifier: domain.identifier.rawValue)
         self.refresher = CapabilityRefresher(domain: domain)
+        self.tracker = RemoteChangeTracker(
+            domain: domain,
+            url: VaultProfilesStore.stateFiles(forDomainIdentifier: domain.identifier.rawValue).remoteChanges
+        )
         super.init()
+        // Remote changes (other devices) reach Finder only through the working set:
+        // poll while this process lives (see RemotePollPolicy).
+        Task { [tracker] in await tracker.startPolling() }
+        // Leftover cleartext/ciphertext temp files from an interrupted transfer (age-gated
+        // so a transfer of another domain in this process is never touched).
+        Task.detached { NoTracesTempFiles.sweep(othersBusy: true) }
         // Ask fileproviderd for working-set changes once per launch. A no-op when
         // the anchor is current; after an upgrade it starts the capability refresh
         // for items the system already stores (see WorkingSetRefresh).
@@ -42,6 +54,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     }
 
     func invalidate() {
+        Task { [tracker] in await tracker.stopPolling() }
         Task { await index.invalidate() }
     }
 
@@ -52,7 +65,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         request: NSFileProviderRequest,
         completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void
     ) -> Progress {
-        run { [domain, index] in
+        run { [domain, index, tracker] in
             // System containers are not vault nodes; returning noSuchItem here
             // breaks trash / working-set bookkeeping and contributes to Finder -36.
             if identifier == .trashContainer {
@@ -70,6 +83,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             case .root:
                 completionHandler(VaultItem.root(displayName: domain.displayName), nil)
             case .directory(let dirId, let knownParent):
+                await tracker.touch(dirId: dirId)
                 let info = try await index.directoryInfo(dirId: dirId, hintParent: knownParent)
                 guard let info else {
                     throw NSFileProviderError(.noSuchItem)
@@ -90,6 +104,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     nil
                 )
             case .file(let parentDirId, let cipherName):
+                await tracker.touch(dirId: parentDirId)
                 guard let node = try await index.file(parentDirId: parentDirId, cipherName: cipherName) else {
                     throw NSFileProviderError(.noSuchItem)
                 }
@@ -121,7 +136,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             let session = try await index.session()
             let destination = FileManager.default.temporaryDirectory
                 .appendingPathComponent("cryptomako-\(UUID().uuidString)")
-            try await session.fetch(node: node, to: destination)
+            do {
+                try await session.fetch(node: node, to: destination)
+            } catch {
+                // Never leave a partial cleartext download behind.
+                try? FileManager.default.removeItem(at: destination)
+                throw error
+            }
             // Cleartext size on disk — not ciphertext `node.size`.
             let size = (try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? (node.size ?? 0)
             TransferMetrics.recordDownload(bytes: size, vaultID: session.metricsVaultID)
@@ -155,20 +176,22 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             return EmptyVaultEnumerator()
         }
         if containerItemIdentifier == .workingSet {
-            return WorkingSetEnumerator(refresher: refresher, index: index, domainDisplayName: domain.displayName)
+            return WorkingSetEnumerator(refresher: refresher, index: index, domainDisplayName: domain.displayName, tracker: tracker)
         }
         switch ItemID.parse(containerItemIdentifier) {
         case .root:
             return VaultEnumerator(
                 dirId: "",
                 containerIdentifier: .rootContainer,
-                index: index
+                index: index,
+                tracker: tracker
             )
         case .directory(let dirId, _):
             return VaultEnumerator(
                 dirId: dirId,
                 containerIdentifier: containerItemIdentifier,
-                index: index
+                index: index,
+                tracker: tracker
             )
         default:
             throw NSFileProviderError(.noSuchItem)
@@ -220,21 +243,35 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     .appendingPathComponent("cryptomako-empty-\(UUID().uuidString)")
                 FileManager.default.createFile(atPath: empty.path, contents: Data(), attributes: nil)
                 defer { try? FileManager.default.removeItem(at: empty) }
-                let node = try await session.createOrOverwriteFile(
-                    parentDirId: parentDirId,
-                    cleartextName: name,
-                    contentsURL: empty
-                )
+                let node: VaultNode
+                do {
+                    node = try await session.createOrOverwriteFile(
+                        parentDirId: parentDirId,
+                        cleartextName: name,
+                        contentsURL: empty,
+                        condition: .ifNoneMatch
+                    )
+                } catch VaultError.conflict {
+                    node = try await session.saveConflictCopy(parentDirId: parentDirId, originalName: name, contentsURL: empty)
+                }
                 await index.invalidateListing()
                 completionHandler(VaultItem.file(node: node, parentItemIdentifier: itemTemplate.parentItemIdentifier), [], false, nil)
                 return
             }
 
-            let node = try await session.createOrOverwriteFile(
-                parentDirId: parentDirId,
-                cleartextName: name,
-                contentsURL: url
-            )
+            let node: VaultNode
+            do {
+                // A file that appeared on the server meanwhile is never overwritten.
+                node = try await session.createOrOverwriteFile(
+                    parentDirId: parentDirId,
+                    cleartextName: name,
+                    contentsURL: url,
+                    condition: .ifNoneMatch
+                )
+            } catch VaultError.conflict {
+                log.notice("createItem conflict: name taken on the server, saving a conflict copy")
+                node = try await session.saveConflictCopy(parentDirId: parentDirId, originalName: name, contentsURL: url)
+            }
             await index.invalidateListing()
             completionHandler(VaultItem.file(node: node, parentItemIdentifier: itemTemplate.parentItemIdentifier), [], false, nil)
             progress.completedUnitCount = progress.totalUnitCount
@@ -257,30 +294,6 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         log.info(
             "modifyItem name=\(item.filename, privacy: .private(mask: .hash)) fields=\(String(describing: changedFields), privacy: .public) parent=\(item.parentItemIdentifier.rawValue, privacy: .private(mask: .hash))"
         )
-        // Defensive: even without .allowsTrashing, some paths still reparent to trash.
-        // Treat as permanent remote delete (product: fail-closed MinIO delete, no soft trash).
-        // Huge folders need runLongDelete heartbeat or Finder aborts with -36.
-        if changedFields.contains(.parentItemIdentifier), Self.isTrashIdentifier(item.parentItemIdentifier) {
-            log.info("trash via modifyItem name=\(item.filename, privacy: .private(mask: .hash)) id=\(item.itemIdentifier.rawValue, privacy: .private(mask: .hash))")
-            return runLongDelete(label: "Deleting \(item.filename) from CryptoMako vault") { [index] progress in
-                let session = try await index.session()
-                guard let parsed = ItemID.parse(item.itemIdentifier) else {
-                    throw NSFileProviderError(.noSuchItem)
-                }
-                try await Self.remoteDelete(
-                    parsed: parsed,
-                    session: session,
-                    index: index,
-                    onProgress: { progress.pulse() }
-                )
-                await index.invalidateListing()
-                completionHandler(nil, [], false, nil)
-            } onError: { error in
-                log.error("trash delete failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
-                completionHandler(nil, [], false, error)
-            }
-        }
-
         let hintedSize: Int64 = {
             if let newContents,
                let n = try? newContents.resourceValues(forKeys: [.fileSizeKey]).fileSize {
@@ -288,44 +301,98 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             }
             return 1
         }()
+        let emittedID = item.itemIdentifier
         return runUpload(byteCount: max(hintedSize, 1), fileName: item.filename, body: { [index] progress in
             let session = try await index.session()
-            guard let parsed = ItemID.parse(item.itemIdentifier) else {
+            guard let parsed = ItemID.parse(emittedID) else {
                 throw NSFileProviderError(.noSuchItem)
             }
+            var node = try await Self.currentNode(parsed: parsed, session: session, index: index)
 
-            if changedFields.contains(.contents), let newContents {
-                guard case .file(let parentDirId, _) = parsed else {
-                    throw NSFileProviderError(.noSuchItem)
-                }
-                let node = try await session.createOrOverwriteFile(
-                    parentDirId: parentDirId,
-                    cleartextName: item.filename,
-                    contentsURL: newContents
-                )
+            // Even without .allowsTrashing some paths reparent to the trash. Never delete
+            // from the bucket here: move the item into "CryptoMako Trash" in the vault.
+            // (Finder's own Delete asks for confirmation before deleteItem.)
+            if changedFields.contains(.parentItemIdentifier), Self.isTrashIdentifier(item.parentItemIdentifier) {
+                log.info("trash via modifyItem → vault trash folder id=\(emittedID.rawValue, privacy: .private(mask: .hash))")
+                let moved = try await session.moveToVaultTrash(node)
+                ItemAliases.shared.recordMove(emitted: emittedID.rawValue, newNatural: ItemID.naturalRaw(moved))
                 await index.invalidateListing()
-                completionHandler(VaultItem.file(node: node), [], false, nil)
+                completionHandler(try await Self.item(for: moved, index: index), [], false, nil)
+                progress.completedUnitCount = progress.totalUnitCount
                 return
             }
 
-            // Rename / move not implemented — fail closed (never pretend success).
-            if changedFields.contains(.filename) || changedFields.contains(.parentItemIdentifier) {
-                log.error(
-                    "modifyItem unsupported fields: \(String(describing: changedFields), privacy: .public) parent=\(item.parentItemIdentifier.rawValue, privacy: .private(mask: .hash)) name=\(item.filename, privacy: .private(mask: .hash))"
-                )
-                throw NSError(
-                    domain: NSCocoaErrorDomain,
-                    code: NSFeatureUnsupportedError,
-                    userInfo: [NSLocalizedDescriptionKey: "Rename/move not supported yet"]
-                )
+            // Contents first, at the item's stored key (old name), conditional on the
+            // version the system edited; then the rename. Never a second copy.
+            if changedFields.contains(.contents), let newContents, node.kind == .file {
+                let base = String(data: version.contentVersion, encoding: .utf8) ?? "0"
+                let condition: PutCondition = base == "0" || base.isEmpty ? .none : .ifMatch(base)
+                do {
+                    node = try await session.createOrOverwriteFile(
+                        parentDirId: node.parentDirId,
+                        cleartextName: node.cleartextName,
+                        contentsURL: newContents,
+                        existing: node,
+                        condition: condition
+                    )
+                } catch VaultError.conflict {
+                    // Changed on another device: keep the server copy, save ours beside it.
+                    let targetParent = (try? Self.parentDirId(from: item.parentItemIdentifier)) ?? node.parentDirId
+                    let copy = try await session.saveConflictCopy(
+                        parentDirId: targetParent,
+                        originalName: item.filename,
+                        contentsURL: newContents
+                    )
+                    log.notice("modifyItem conflict: kept server copy, saved ours as a conflict copy")
+                    await index.invalidateListing()
+                    _ = copy
+                    let server = try await Self.currentNode(parsed: parsed, session: session, index: index)
+                    completionHandler(try await Self.item(for: server, index: index), [], true, nil)
+                    return
+                }
             }
 
-            completionHandler(item, [], false, nil)
+            if changedFields.contains(.filename) || changedFields.contains(.parentItemIdentifier) {
+                let newParent = try Self.parentDirId(from: item.parentItemIdentifier)
+                do {
+                    node = try await session.rename(node, toParentDirId: newParent, newName: item.filename)
+                } catch VaultError.alreadyExists {
+                    throw NSFileProviderError(.filenameCollision)
+                }
+                ItemAliases.shared.recordMove(emitted: emittedID.rawValue, newNatural: ItemID.naturalRaw(node))
+            }
+
+            await index.invalidateListing()
+            completionHandler(try await Self.item(for: node, index: index), [], false, nil)
             progress.completedUnitCount = progress.totalUnitCount
         }, onError: { error in
             log.error("modifyItem failed (no remote commit): \(error.localizedDescription, privacy: .private(mask: .hash))")
             completionHandler(nil, [], false, error)
         })
+    }
+
+    /// Current vault node behind an identifier (after alias resolution).
+    private static func currentNode(parsed: ItemIdentifier, session: VaultSession, index: VaultIndex) async throws -> VaultNode {
+        switch parsed {
+        case .root:
+            throw NSFileProviderError(.noSuchItem)
+        case .directory(let dirId, let knownParent):
+            return try await resolveDirectory(dirId: dirId, knownParent: knownParent, session: session, index: index)
+        case .file(let parentDirId, let cipherName):
+            guard let node = try await index.file(parentDirId: parentDirId, cipherName: cipherName) else {
+                throw NSFileProviderError(.noSuchItem)
+            }
+            return node
+        }
+    }
+
+    /// Item for a node with its full parent identifier (alias-mapped).
+    private static func item(for node: VaultNode, index: VaultIndex) async throws -> VaultItem {
+        let parentItem = try await fullDirectoryIdentifier(dirId: node.parentDirId, index: index)
+        if node.kind == .directory {
+            return VaultItem.directory(dirId: node.dirId ?? "", parentDirId: node.parentDirId, name: node.cleartextName, parentItemIdentifier: parentItem)
+        }
+        return VaultItem.file(node: node, parentItemIdentifier: parentItem)
     }
 
     func deleteItem(
@@ -349,6 +416,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 index: index,
                 onProgress: { progress.pulse() }
             )
+            ItemAliases.shared.remove(emitted: identifier.rawValue)
             await index.invalidateListing()
             completionHandler(nil)
         } onError: { error in

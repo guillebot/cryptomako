@@ -1,0 +1,59 @@
+{
+  "description": "Canonical test vectors for the CryptoMako share string (docs/vault-share-format.md). Dummy values only: no real keys or passwords.",
+  "format": "cryptomako-vault:1:<base64url, no padding, of UTF-8 JSON>",
+  "vectors": [
+    {
+      "name": "full",
+      "payload": "cryptomako-vault:1:eyJhY2Nlc3NLZXlJZCI6IlRFU1RBQ0NFU1NLRVkwMDAwMDAwIiwiYnVja2V0IjoidGVzdC1idWNrZXQiLCJlbmRwb2ludCI6Imh0dHBzOi8vczMuZXhhbXBsZS5pbnZhbGlkOjkwMDAiLCJuYW1lIjoiVGVzdCBWYXVsdCIsInBhdGhTdHlsZSI6dHJ1ZSwicHJlZml4IjoicGhvdG9zLyIsInJlZ2lvbiI6InVzLWVhc3QtMSIsInNlY3JldEFjY2Vzc0tleSI6IlRFU1QtU0VDUkVULU5PVC1SRUFMIiwidiI6MSwidmF1bHRQYXNzd29yZCI6ImR1bW15LXZhdWx0LXBhc3N3b3JkIn0",
+      "json": "{\"accessKeyId\":\"TESTACCESSKEY0000000\",\"bucket\":\"test-bucket\",\"endpoint\":\"https://s3.example.invalid:9000\",\"name\":\"Test Vault\",\"pathStyle\":true,\"prefix\":\"photos/\",\"region\":\"us-east-1\",\"secretAccessKey\":\"TEST-SECRET-NOT-REAL\",\"v\":1,\"vaultPassword\":\"dummy-vault-password\"}",
+      "fields": {
+        "v": 1,
+        "name": "Test Vault",
+        "endpoint": "https://s3.example.invalid:9000",
+        "region": "us-east-1",
+        "bucket": "test-bucket",
+        "prefix": "photos/",
+        "pathStyle": true,
+        "accessKeyId": "TESTACCESSKEY0000000",
+        "secretAccessKey": "TEST-SECRET-NOT-REAL",
+        "vaultPassword": "dummy-vault-password"
+      }
+    },
+    {
+      "name": "unpadded-edge-and-defaults",
+      "note": "The base64 of this JSON ends in '==' when padded; the payload drops the padding. prefix, region and pathStyle are missing and fall back to \"\", \"us-east-1\" and true. secretAccessKey, accessKeyId and vaultPassword are missing and read as \"\".",
+      "payload": "cryptomako-vault:1:eyJidWNrZXQiOiJiMiIsImVuZHBvaW50IjoiaHR0cHM6Ly9zMy5leGFtcGxlLmludmFsaWQiLCJuYW1lIjoiRWRnZT8iLCJ2IjoxfQ",
+      "json": "{\"bucket\":\"b2\",\"endpoint\":\"https://s3.example.invalid\",\"name\":\"Edge?\",\"v\":1}",
+      "fields": {
+        "v": 1,
+        "name": "Edge?",
+        "endpoint": "https://s3.example.invalid",
+        "region": "us-east-1",
+        "bucket": "b2",
+        "prefix": "",
+        "pathStyle": true,
+        "accessKeyId": "",
+        "secretAccessKey": "",
+        "vaultPassword": ""
+      }
+    },
+    {
+      "name": "unknown-keys",
+      "note": "futureOption and zzz are unknown keys and must be ignored. pathStyle false is kept.",
+      "payload": "cryptomako-vault:1:eyJhY2Nlc3NLZXlJZCI6IlRFU1RBQ0NFU1NLRVkwMDAwMDAwIiwiYnVja2V0IjoidGVzdC1idWNrZXQiLCJlbmRwb2ludCI6Imh0dHBzOi8vczMuZXhhbXBsZS5pbnZhbGlkOjkwMDAiLCJmdXR1cmVPcHRpb24iOnsieCI6WzEsMl19LCJuYW1lIjoiVW5rbm93biBLZXkgVmF1bHQiLCJwYXRoU3R5bGUiOmZhbHNlLCJwcmVmaXgiOiIiLCJyZWdpb24iOiJldS13ZXN0LTEiLCJzZWNyZXRBY2Nlc3NLZXkiOiJURVNULVNFQ1JFVC1OT1QtUkVBTCIsInYiOjEsInZhdWx0UGFzc3dvcmQiOiJkdW1teS12YXVsdC1wYXNzd29yZCIsInp6eiI6bnVsbH0",
+      "json": "{\"accessKeyId\":\"TESTACCESSKEY0000000\",\"bucket\":\"test-bucket\",\"endpoint\":\"https://s3.example.invalid:9000\",\"futureOption\":{\"x\":[1,2]},\"name\":\"Unknown Key Vault\",\"pathStyle\":false,\"prefix\":\"\",\"region\":\"eu-west-1\",\"secretAccessKey\":\"TEST-SECRET-NOT-REAL\",\"v\":1,\"vaultPassword\":\"dummy-vault-password\",\"zzz\":null}",
+      "fields": {
+        "v": 1,
+        "name": "Unknown Key Vault",
+        "endpoint": "https://s3.example.invalid:9000",
+        "region": "eu-west-1",
+        "bucket": "test-bucket",
+        "prefix": "",
+        "pathStyle": false,
+        "accessKeyId": "TESTACCESSKEY0000000",
+        "secretAccessKey": "TEST-SECRET-NOT-REAL",
+        "vaultPassword": "dummy-vault-password"
+      }
+    }
+  ]
+}

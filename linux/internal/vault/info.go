@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ type ObjectInfo struct {
 	Key     string
 	Size    int64 // -1 when unknown
 	ModTime time.Time
+	ETag    string // unquoted; "" when unknown
 }
 
 // infoLister is implemented by stores that report sizes in listings
@@ -174,7 +176,7 @@ func (s *Session) Stat(cleartextPath string) (Entry, error) {
 }
 
 func (n node) entry(p string) Entry {
-	e := Entry{Name: p, IsDir: n.kind == nodeDir, Size: -1, ModTime: n.modTime}
+	e := Entry{Name: p, IsDir: n.kind == nodeDir, Size: -1, ModTime: n.modTime, ETag: n.etag}
 	if n.kind == nodeFile {
 		e.Size = CleartextSize(n.size)
 	}
@@ -212,6 +214,7 @@ func (s *localStore) ListImmediateInfo(prefix string) ([]ObjectInfo, []string, e
 		if fi, err := e.Info(); err == nil {
 			info.Size = fi.Size()
 			info.ModTime = fi.ModTime()
+			info.ETag = localETag(fi)
 		}
 		objects = append(objects, info)
 	}
@@ -233,7 +236,7 @@ func (s *localStore) Stat(key string) (ObjectInfo, error) {
 	if fi.IsDir() {
 		return ObjectInfo{}, errNotFound
 	}
-	return ObjectInfo{Key: key, Size: fi.Size(), ModTime: fi.ModTime()}, nil
+	return ObjectInfo{Key: key, Size: fi.Size(), ModTime: fi.ModTime(), ETag: localETag(fi)}, nil
 }
 
 // Logf reports vault oddities worth a log line (duplicate encrypted names).
@@ -266,23 +269,29 @@ func twinKey(key string) string {
 	return dir + other + ".c9r"
 }
 
-// dedupeTwins keeps one node when a padded and an unpadded entry decrypt to the
-// same name: the most recently modified one (the first listed on a tie).
+// dedupeTwins keeps one node when two entries of the same kind decrypt to the
+// same name (padded and unpadded spellings): the most recently modified one (the
+// first listed on a tie). The others are kept as its shadows, so a delete or a
+// rename removes every spelling.
 func dedupeTwins(nodes []node) []node {
 	index := make(map[string]int, len(nodes))
 	out := nodes[:0:0]
 	for _, n := range nodes {
-		i, seen := index[n.clearName]
+		k := strconv.Itoa(int(n.kind)) + "/" + n.clearName
+		i, seen := index[k]
 		if !seen {
-			index[n.clearName] = len(out)
+			index[k] = len(out)
 			out = append(out, n)
 			continue
 		}
 		keep, drop := out[i], n
 		if n.modTime.After(out[i].modTime) {
 			keep, drop = n, out[i]
-			out[i] = n
 		}
+		sh := append(append([]node(nil), keep.shadows...), drop.shadows...)
+		drop.shadows = nil
+		keep.shadows = append(sh, drop)
+		out[i] = keep
 		Logf("cryptomako: two encrypted names for %q (padded and unpadded); showing %s, hiding %s", n.clearName, keep.ciphertextKey, drop.ciphertextKey)
 	}
 	return out
