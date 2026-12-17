@@ -48,7 +48,13 @@ The S3 host is untrusted. Compromise of the Mac while a vault is unlocked is tre
 
 Wrong password and corrupt vault both surface as unlock failed. Do not distinguish them in logs.
 
-Spotlight will index cleartext names once files hydrate (M2). Disclose that in the user-facing README before shipping.
+Spotlight indexes cleartext names and contents of downloaded files in a Finder vault. The per-vault **Hide from Spotlight** setting (1.2.12) registers the location with a `.noindex` name so Spotlight skips it; **Leave no traces when locked** removes the Finder location, and with it the Spotlight entries, on every lock.
+
+## Keychain and sandbox
+
+- Secrets (S3 secret key, vault password, proxy password) are generic passwords in the data-protection Keychain, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, shared through the team-prefixed access group. They never sync to iCloud. Unsigned SwiftPM builds fall back to an unshared item.
+- The File Provider extension is sandboxed. The host app is not sandboxed: it mounts the macFUSE Sync volume and launches Homebrew `rclone`, and it carries `com.apple.security.cs.disable-library-validation` because macFUSE is signed by another team. Both targets use the hardened runtime, and releases are notarized.
+- The `cryptomako-vault:1:` share string and its QR code are **not encrypted**. The `.cryptomako-vault` export file is (PBKDF2-HMAC-SHA256, 600,000 iterations, AES-256-GCM with the header as AAD). See [vault-share-format.md](vault-share-format.md).
 
 ## JWT
 
