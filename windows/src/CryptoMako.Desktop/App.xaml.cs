@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using CryptoMako.App;
+using CryptoMako.Vault;
 using H.NotifyIcon;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -39,6 +40,11 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         _vm = new MainViewModel();
+        AppLog.DebugEnabled = _vm.Preferences.DebugLogsEnabled;
+        var asmVer = typeof(App).Assembly.GetName().Version?.ToString() ?? "?";
+        AppLog.Info($"===== CryptoMako start: pid={Environment.ProcessId} version={asmVer} exe={Environment.ProcessPath} debugLogs={AppLog.DebugEnabled}");
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => AppLog.Error("unhandled exception" + (e.IsTerminating ? " (terminating)" : ""), e.ExceptionObject as Exception);
+        TaskScheduler.UnobservedTaskException += (_, e) => { AppLog.Error("unobserved task exception", e.Exception); };
         _vm.LockRemovalHandler = HandleLockRemovalAsync;
         _mainWindow = new MainWindow(_vm);
         InstallTray();

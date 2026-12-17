@@ -363,6 +363,15 @@
             <TextBox x:Name="WorkersLBox" Width="60" />
           </StackPanel>
           <Button Content="Save preferences" HorizontalAlignment="Left" Click="OnSaveSettings" />
+          <TextBlock Text="Diagnostics" FontWeight="SemiBold" Margin="0,12,0,0" />
+          <CheckBox x:Name="DebugLogsCheck" Content="Debug logs" Click="OnDebugLogsClick"
+                    ToolTipService.ToolTip="Write detailed backup, S3 and Explorer lines to app.log" />
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Button x:Name="OpenLogsButton" Content="Open logs folder" Click="OnOpenLogsClick" />
+            <TextBlock x:Name="LogPathText" VerticalAlignment="Center" Opacity="0.75" FontSize="12" IsTextSelectionEnabled="True" />
+          </StackPanel>
+          <TextBlock Opacity="0.75" TextWrapping="Wrap" FontSize="12"
+                     Text="Warnings, errors and app events are always written to app.log. Debug logs adds per-file backup, S3 retry and Explorer details." />
           <TextBlock Margin="0,16,0,0" Opacity="0.75" TextWrapping="Wrap"
                      Text="Tray: Open / per-vault Unlock, Lock, Open in Explorer, Probe S3 / Lock All / status labels / Quit. Close and minimize hide to tray." />
           <TextBlock Opacity="0.75" TextWrapping="Wrap"
