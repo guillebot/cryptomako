@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using CryptoMako.App;
+using CryptoMako.Vault;
 using H.NotifyIcon;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -9,6 +10,8 @@ namespace CryptoMako.Desktop;
 
 public partial class App : Application
 {
+    private const int SmCxSmallIcon = 49;
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
     private MainViewModel? _vm;
     /// <summary>One soft CfAPI Explorer location per vault (multi-vault, 1.2.4).</summary>
     private readonly Dictionary<VaultController, ExplorerViewerController> _explorers = new();
@@ -19,6 +22,10 @@ public partial class App : Application
     private TaskbarIcon? _tray;
     private MenuFlyout? _trayMenu;
     private bool _isQuitting;
+    private System.Drawing.Icon? _trayIcon;
+
+    /// <summary>Single-instance guard owned by <see cref="Program"/> (null if the guard failed).</summary>
+    internal static SingleInstanceGuard? SingleInstance { get; set; }
 
     public App()
     {
@@ -33,6 +40,11 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         _vm = new MainViewModel();
+        AppLog.DebugEnabled = _vm.Preferences.DebugLogsEnabled;
+        var asmVer = typeof(App).Assembly.GetName().Version?.ToString() ?? "?";
+        AppLog.Info($"===== CryptoMako start: pid={Environment.ProcessId} version={asmVer} exe={Environment.ProcessPath} debugLogs={AppLog.DebugEnabled}");
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => AppLog.Error("unhandled exception" + (e.IsTerminating ? " (terminating)" : ""), e.ExceptionObject as Exception);
+        TaskScheduler.UnobservedTaskException += (_, e) => { AppLog.Error("unobserved task exception", e.Exception); };
         _vm.LockRemovalHandler = HandleLockRemovalAsync;
         _mainWindow = new MainWindow(_vm);
         InstallTray();
@@ -40,8 +52,25 @@ public partial class App : Application
         _vm.VaultStateChanged += OnVaultStateChanged;
         RefreshTray();
         _mainWindow.Activate();
-        CleanUpRemovedVaultsAtLaunch();
-        _ = _vm.InitializeConnectivityAsync();
+        StartSingleInstanceListener();
+        // Launch cleanup unregisters + deletes leftover local copies (slow for a big mirrored tree):
+        // run it off the UI thread, and only then start auto-connect so the two never race.
+        _ = Task.Run(CleanUpRemovedVaultsAtLaunch).ContinueWith(
+            _ => _vm!.InitializeConnectivityAsync(), TaskScheduler.Default).Unwrap();
+    }
+
+    /// <summary>Another launch happened: bring this instance's main window back (from minimized or behind).</summary>
+    private void StartSingleInstanceListener()
+    {
+        var guard = SingleInstance;
+        var window = _mainWindow;
+        if (guard is null || window is null || !guard.IsPrimary) return;
+        guard.StartActivationListener(() =>
+            window.DispatcherQueue.TryEnqueue(() =>
+            {
+                try { window.RestoreFromTray(); }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine("single-instance activate: " + ex); }
+            }));
     }
 
     internal MainViewModel? ViewModel => _vm;
@@ -49,10 +78,19 @@ public partial class App : Application
 
     internal ExplorerViewerController ExplorerFor(VaultController vault)
     {
-        if (_explorers.TryGetValue(vault, out var e)) return e;
-        e = new ExplorerViewerController(_vm!, vault);
-        _explorers[vault] = e;
-        return e;
+        // Called from the UI thread and from thread-pool shell work (launch cleanup, lock scrub).
+        lock (_explorers)
+        {
+            if (_explorers.TryGetValue(vault, out var e)) return e;
+            e = new ExplorerViewerController(_vm!, vault);
+            _explorers[vault] = e;
+            return e;
+        }
+    }
+
+    private bool TryGetExplorer(VaultController vault, out ExplorerViewerController explorer)
+    {
+        lock (_explorers) return _explorers.TryGetValue(vault, out explorer!);
     }
 
     /// <summary>
@@ -85,34 +123,60 @@ public partial class App : Application
         {
             ToolTipText = "CryptoMako",
             ContextFlyout = _trayMenu,
-            MenuActivation = H.NotifyIcon.Core.PopupActivationMode.LeftOrRightClick,
+            // Right-click opens the menu; left-click / double-click bring the main window back.
+            MenuActivation = H.NotifyIcon.Core.PopupActivationMode.RightClick,
         };
 
         // Unpackaged host: never use ms-appx:/// — missing packaged resource maps to
         // COM 0x80070002 (FILE_NOT_FOUND) and can tear down the process after Activate.
+        // Unpackaged: load the .ico synchronously as a native icon. IconSource (BitmapImage) decodes
+        // asynchronously, so ForceCreate() could register the tray icon before any image existed.
         try
         {
-            var assets = Path.Combine(AppContext.BaseDirectory, "Assets");
-            var ico = Path.Combine(assets, "tray.ico");
-            var png = Path.Combine(assets, "tray-windows.png");
-            if (File.Exists(ico))
-                _tray.IconSource = new BitmapImage(new Uri(ico));
-            else if (File.Exists(png))
-                _tray.IconSource = new BitmapImage(new Uri(png));
+            var iconPath = TrayIconAssets.ResolveIconPath(AppContext.BaseDirectory);
+            if (iconPath is not null)
+            {
+                var side = GetSystemMetrics(SmCxSmallIcon);
+                var size = side > 0 ? new System.Drawing.Size(side, side) : new System.Drawing.Size(16, 16);
+                _trayIcon = new System.Drawing.Icon(iconPath, size);
+                _tray.Icon = _trayIcon;
+            }
+            else
+            {
+                var exe = Environment.ProcessPath;
+                if (!string.IsNullOrEmpty(exe))
+                {
+                    _trayIcon = System.Drawing.Icon.ExtractAssociatedIcon(exe);
+                    if (_trayIcon is not null) _tray.Icon = _trayIcon;
+                }
+            }
         }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine("tray icon: " + ex);
+            _vm?.LogLine("tray icon: " + ex.Message.Replace('\n', ' '));
         }
 
         _tray.LeftClickCommand = new RelayCommand(ShowMainWindow);
+        _tray.DoubleClickCommand = new RelayCommand(ShowMainWindow);
         try
         {
             _tray.ForceCreate();
+            try
+            {
+                if (_tray.TrayIcon is { } core)
+                {
+                    if (core.Icon == IntPtr.Zero && _trayIcon is not null) core.UpdateIcon(_trayIcon.Handle);
+                    core.Visibility = H.NotifyIcon.Core.IconVisibility.Visible;
+                }
+            }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine("tray visibility: " + ex); }
+            _vm?.LogLine($"tray icon created={_tray.IsCreated} icon={(_tray.TrayIcon?.Icon ?? IntPtr.Zero) != IntPtr.Zero}");
         }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine("tray ForceCreate: " + ex);
+            _vm?.LogLine("tray icon failed: " + ex.Message.Replace('\n', ' '));
             try { _tray.Dispose(); } catch { /* ignore */ }
             _tray = null;
         }
@@ -257,21 +321,28 @@ public partial class App : Application
     internal void ScrubExplorerAfterLock(VaultController vault)
     {
         lock (_removing) { if (_removing.Contains(vault)) return; }
-        if (!_explorers.TryGetValue(vault, out var explorer)) return;
-        try { explorer.Disconnect(); } catch { /* ignore */ }
-        try
+        if (!TryGetExplorer(vault, out var explorer)) return;
+        // Off the UI thread: WinRT Unregister walks every placeholder under the sync root.
+        // The controller stays in _explorers so its gate keeps serializing later connects.
+        _ = Task.Run(() =>
         {
-            explorer.Shutdown();
-            _explorers.Remove(vault);
-            _vm?.LogLine($"[{vault.Name}] CfAPI Lock scrub: unregistered sync root (no dead Explorer pin)");
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine(ex);
-            _vm?.LogLine($"[{vault.Name}] CfAPI Lock scrub: " + ex.Message.Replace('\n', ' '));
-        }
-        RefreshTray();
-        _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
+            try { explorer.Disconnect(); } catch { /* ignore */ }
+            try
+            {
+                explorer.Shutdown();
+                _vm?.LogLine($"[{vault.Name}] CfAPI Lock scrub: unregistered sync root (no dead Explorer pin)");
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(ex);
+                _vm?.LogLine($"[{vault.Name}] CfAPI Lock scrub: " + ex.Message.Replace('\n', ' '));
+            }
+            _mainWindow?.DispatcherQueue.TryEnqueue(() =>
+            {
+                RefreshTray();
+                _mainWindow?.RefreshStatusStrip();
+            });
+        });
     }
 
     internal async Task ConnectExplorerAfterUnlockAsync(VaultController vault)
@@ -306,26 +377,30 @@ public partial class App : Application
         _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
     }
 
-    internal void DisconnectExplorerManual()
+    /// <summary>Disconnect Explorer button: CfAPI disconnect + unregister off the UI thread with an 8 s timeout (never freezes the window).</summary>
+    internal async Task<ExplorerDisconnectResult> DisconnectExplorerManualAsync()
     {
-        if (_vm is null) return;
+        if (_vm is null) return ExplorerDisconnectResult.NotConnected;
         var vault = _vm.Selected;
-        if (_explorers.TryGetValue(vault, out var explorer))
+        var result = ExplorerDisconnectResult.NotConnected;
+        if (TryGetExplorer(vault, out var explorer))
         {
-            try { explorer.Disconnect(); } catch { /* ignore */ }
             try
             {
-                explorer.Shutdown();
-                _explorers.Remove(vault);
-                _vm.LogLine($"[{vault.Name}] CfAPI Explorer disconnected + unregistered (no dead Explorer pin)");
+                result = await explorer.ShutdownAsync();
+                _vm.LogLine(result == ExplorerDisconnectResult.TimedOut
+                    ? $"[{vault.Name}] CfAPI disconnect is taking long (still finishing in the background); sync root unregistered"
+                    : $"[{vault.Name}] CfAPI Explorer disconnected + unregistered (no dead Explorer pin)");
             }
             catch (Exception ex)
             {
                 _vm.LogLine("CfAPI disconnect scrub: " + ex.Message.Replace('\n', ' '));
+                result = ExplorerDisconnectResult.Failed;
             }
         }
         RefreshTray();
         _mainWindow?.DispatcherQueue.TryEnqueue(() => _mainWindow?.RefreshStatusStrip());
+        return result;
     }
 
     internal string SyncRootPathFor(VaultController vault) => ExplorerFor(vault).SyncRootPath;
@@ -368,15 +443,11 @@ public partial class App : Application
                 ? Task.FromResult(LockRemovalChoice.LockKeepingOnPc)
                 : _mainWindow.AskLockRemovalPendingAsync(vault.Name, pending, purpose),
             LockSession = () => vault.LockSessionAsync(),
-            RemoveLocation = () => Task.FromResult(explorer.RemoveLocation(session)),
-            ClearCaches = () =>
-            {
-                _mainWindow?.DispatcherQueue.TryEnqueue(() =>
-                {
-                    if (_explorers.TryGetValue(vault, out var e) && ReferenceEquals(e, explorer)) _explorers.Remove(vault);
-                });
-                return Task.CompletedTask;
-            },
+            // Off the UI thread: removal disconnects CfAPI first, which can stall on pending callbacks.
+            RemoveLocation = () => Task.Run(() => explorer.RemoveLocation(session)),
+            // Keep the controller (provider already released by RemoveLocation) so its gate keeps
+            // serializing the next connect against any shell work still finishing.
+            ClearCaches = () => Task.CompletedTask,
         };
         LockRemovalOutcome outcome;
         try { outcome = await coordinator.RunAsync(); }
@@ -406,7 +477,7 @@ public partial class App : Application
                 ok = await _vm.LockVaultAsync(v.Id, purpose: LockRemovalPurpose.Quit);
             else
             {
-                try { ExplorerFor(v).RemoveLocation(null); } catch (Exception ex) { _vm.LogLine($"[{v.Name}] quit cleanup: {ex.Message}"); }
+                try { await ExplorerFor(v).RemoveLocationAsync(null); } catch (Exception ex) { _vm.LogLine($"[{v.Name}] quit cleanup: {ex.Message}"); }
                 ok = true;
             }
             if (!ok)
@@ -429,9 +500,11 @@ public partial class App : Application
                 await _vm.DisposeAsync();
         }
         catch { /* ignore */ }
-        foreach (var e in _explorers.Values.ToList())
+        List<ExplorerViewerController> explorers;
+        lock (_explorers) explorers = _explorers.Values.ToList();
+        foreach (var e in explorers)
         {
-            try { e.Dispose(); } catch { /* ignore */ }
+            try { await Task.Run(e.Dispose); } catch { /* ignore */ }
         }
         _explorers.Clear();
         _mainWindow?.CloseForQuit();

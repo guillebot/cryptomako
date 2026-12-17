@@ -268,6 +268,8 @@ public sealed class BackupSyncEngine
                     CurrentPath = job.RelativePath,
                 });
                 progress?.Report(job.RelativePath);
+                AppLog.Debug($"backup file start: {job.RelativePath} ({job.Size} bytes)");
+                var putStarted = DateTime.UtcNow;
                 Volatile.Write(ref lastCurrentPath, job.RelativePath);
 
                 var parentId = await ResolveParentDirIdAsync(job.ParentRelativeDir);
@@ -287,6 +289,7 @@ public sealed class BackupSyncEngine
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested && stall.Stalled)
                 {
+                    AppLog.Error($"backup file timed out: {job.RelativePath} ({job.Size} bytes, serverWait={stall.InServerWait})");
                     inFlight.TryRemove(fileProgress, out _);
                     Interlocked.Increment(ref failedPuts);
                     throw new TimeoutException(
@@ -294,8 +297,10 @@ public sealed class BackupSyncEngine
                             ? $"Backup Sync timed out: no response from the server for {stall.ServerWaitLimit.TotalSeconds:0}s on: {job.RelativePath}"
                             : $"Backup Sync timed out: no progress for {stall.Stall.TotalSeconds:0}s on: {job.RelativePath}");
                 }
-                catch
+                catch (Exception putEx)
                 {
+                    if (!ct.IsCancellationRequested)
+                        AppLog.Error($"backup file failed: {job.RelativePath} ({job.Size} bytes)", putEx);
                     inFlight.TryRemove(fileProgress, out _);
                     if (!ct.IsCancellationRequested)
                         Interlocked.Increment(ref failedPuts);
@@ -305,6 +310,7 @@ public sealed class BackupSyncEngine
                 // Pace after bytes are sent so large files are not blocked waiting
                 // for a full-file token grant (bucket holds only ~1s of rate).
                 // No-op when unlimited; rate can change mid-Sync via Save preferences.
+                AppLog.Debug($"backup file uploaded: {job.RelativePath} ({job.Size} bytes, {(DateTime.UtcNow - putStarted).TotalSeconds:0.0}s)");
                 await limiter.AcquireAsync(job.Size, ct).ConfigureAwait(false);
 
                 var key = BackupSyncState.Key(vaultFolderName, job.RelativePath);

@@ -749,6 +749,13 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     /// <summary>Live limiter for the in-flight Sync (null when idle).</summary>
     private UploadBandwidthLimiter? _liveBandwidthLimiter;
 
+    /// <summary>Writes app-preferences.json only (used by the Debug logs checkbox; never touches vaults.json).</summary>
+    public void SavePreferencesOnly()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(AppPaths.PreferencesPath)!);
+        File.WriteAllText(AppPaths.PreferencesPath, Preferences.Serialize());
+    }
+
     public void SaveSettings()
     {
         Settings.NormalizeForSave();
@@ -1080,6 +1087,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             BackupPhase = "error";
             BackupProgressLabel = "Sync error: " + DescribeError(ex);
             AppendLog("sync error: " + DescribeError(ex));
+            AppLog.Error("backup/sync run stopped by error", ex);
             throw;
         }
         finally
@@ -1529,6 +1537,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     {
         var stamp = DateTime.Now.ToString("HH:mm:ss");
         _log.Append($"[{stamp}] {line}");
+        AppLog.UiLine(line);
         OnPropertyChanged(nameof(Log));
     }
 
