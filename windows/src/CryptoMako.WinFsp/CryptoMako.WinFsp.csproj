@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>CryptoMako.WinFsp</RootNamespace>
+    <AssemblyName>CryptoMako.WinFsp</AssemblyName>
+    <Platforms>AnyCPU;x64</Platforms>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="winfsp.net" Version="2.2.26323" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\CryptoMako.Vault\CryptoMako.Vault.csproj" />
+    <InternalsVisibleTo Include="CryptoMako.Vault.Tests" />
+  </ItemGroup>
+</Project>
