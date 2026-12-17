@@ -6,8 +6,10 @@ CryptoMako writes exist to put Cryptomator ciphertext on **remote** object stora
 ## Success criterion
 
 `createItem` / `modifyItem` / `deleteItem` report success to File Provider **only
-after** `ObjectStore.putObject` / `deleteObject` completes on the remote store
-(and PUT is verified with `headObject` where applicable).
+after** `ObjectStore.putObject` / `deleteObject` completes on the remote store.
+A 2xx PUT response is the commit; there is no follow-up HEAD (it doubled the
+round trips per object). Transport drops are retried up to 5 times; HTTP errors
+are not retried.
 
 If the remote put fails, the provider returns an error. Finder must not be told
 the file is saved in the vault. Returning success without a remote put previously
