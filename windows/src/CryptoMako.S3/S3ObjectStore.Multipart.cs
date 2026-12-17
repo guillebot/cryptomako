@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Cryptography;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Xml.Linq;
@@ -220,7 +221,8 @@ public sealed partial class S3ObjectStore
         var query = new List<KeyValuePair<string, string>> { new("uploadId", uploadId) };
         for (var attempt = 1; ; attempt++)
         {
-            using var req = BuildSignedRequest(HttpMethod.Post, key, query);
+            var bodyHash = Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant();
+            using var req = BuildSignedRequest(HttpMethod.Post, key, query, payloadHash: bodyHash);
             req.Content = new ByteArrayContent(body);
             req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/xml");
             try

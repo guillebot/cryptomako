@@ -45,6 +45,8 @@ public class S3MultipartUploadTests : IDisposable
         public byte[]? Completed;
         public bool Aborted;
         public bool SinglePut;
+        public string? CompleteHashHeader;
+        public string? CompleteBodyHash;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -81,6 +83,9 @@ public class S3MultipartUploadTests : IDisposable
             {
                 var xml = XDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
                 var nums = xml.Descendants().Where(e => e.Name.LocalName == "PartNumber").Select(e => int.Parse(e.Value)).ToList();
+                CompleteHashHeader = request.Headers.TryGetValues("x-amz-content-sha256", out var hv) ? hv.First() : null;
+                var sent = await request.Content.ReadAsByteArrayAsync(ct);
+                CompleteBodyHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(sent)).ToLowerInvariant();
                 Calls.Add("COMPLETE " + string.Join(",", nums));
                 Completed = nums.SelectMany(n => Parts[n]).ToArray();
                 return Xml("<CompleteMultipartUploadResult><ETag>\"final-2\"</ETag></CompleteMultipartUploadResult>");
@@ -129,6 +134,8 @@ public class S3MultipartUploadTests : IDisposable
             Assert.False(fake.SinglePut);
             Assert.Equal(data, fake.Completed);
             Assert.Contains("COMPLETE 1,2,3", fake.Calls);
+            // Complete has an XML body: it must be signed with that body hash, not the empty-payload hash (TrueNAS: HTTP 400 XAmzContentSHA256Mismatch).
+            Assert.Equal(fake.CompleteBodyHash, fake.CompleteHashHeader);
         }
         finally { File.Delete(path); }
     }
