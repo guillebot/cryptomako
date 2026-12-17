@@ -13,5 +13,6 @@
     <ProjectReference Include="..\..\src\CryptoMako.S3\CryptoMako.S3.csproj" />
     <ProjectReference Include="..\..\src\CryptoMako.App\CryptoMako.App.csproj" />
     <ProjectReference Include="..\..\src\CryptoMako.CfApi\CryptoMako.CfApi.csproj" />
+    <ProjectReference Include="..\..\src\CryptoMako.WinFsp\CryptoMako.WinFsp.csproj" />
   </ItemGroup>
 </Project>
