@@ -19,11 +19,16 @@ public enum VaultError: Error, LocalizedError {
     case store(ObjectStoreError)
     /// The file changed on the server since it was read (or appeared there first).
     case conflict(String)
+    /// Encrypted or decrypted content does not have the size format 8 requires
+    /// (truncated download, damaged object, or a failed local write).
+    case corruptContent(String)
 
     public var errorDescription: String? {
         switch self {
         case .conflict(let name):
             return "\(name) was changed on another device; your version was saved as a conflict copy"
+        case .corruptContent(let detail):
+            return "file content is damaged or incomplete: \(detail)"
         case .unlockFailed:
             return "unlock failed"
         case .unsupportedFormat(let format):

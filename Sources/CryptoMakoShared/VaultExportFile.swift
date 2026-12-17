@@ -65,9 +65,11 @@ public enum VaultExportFile {
 
     public static func seal(_ payload: VaultExportPayload, passphrase: String, iterations: Int = defaultIterations) throws -> Data {
         var salt = Data(count: 16)
-        salt.withUnsafeMutableBytes { buf in
-            _ = SecRandomCopyBytes(kSecRandomDefault, buf.count, buf.baseAddress!)
+        let status = salt.withUnsafeMutableBytes { buf in
+            SecRandomCopyBytes(kSecRandomDefault, buf.count, buf.baseAddress!)
         }
+        // Never seal with a predictable (all-zero) salt.
+        guard status == errSecSuccess else { throw ExportError.corrupt("no secure random bytes available") }
         let header = Header(
             format: format, version: version,
             kdf: .init(algorithm: kdfAlgorithm, iterations: iterations, salt: salt.base64EncodedString()),

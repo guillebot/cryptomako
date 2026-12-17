@@ -30,6 +30,21 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             url: VaultProfilesStore.stateFiles(forDomainIdentifier: domain.identifier.rawValue).remoteChanges
         )
         super.init()
+        startBackgroundWork()
+    }
+
+    /// Tests only: an injected index (in-memory vault, injected lock state) and no
+    /// background work (no polling, temp-file sweep or working-set signal).
+    init(domain: NSFileProviderDomain, index: VaultIndex, remoteChangesURL: URL?) {
+        self.domain = domain
+        self.index = index
+        self.refresher = CapabilityRefresher(domain: domain)
+        self.tracker = RemoteChangeTracker(domain: domain, url: remoteChangesURL)
+        super.init()
+    }
+
+    private func startBackgroundWork() {
+        let domain = self.domain
         // Remote changes (other devices) reach Finder only through the working set:
         // poll while this process lives (see RemotePollPolicy).
         Task { [tracker] in await tracker.startPolling() }

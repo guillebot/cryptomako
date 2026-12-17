@@ -158,6 +158,7 @@ public final class S3ObjectStore: ObjectStore {
         var objects: [ListedObject] = []
         var prefixes: [String] = []
         var token: String?
+        var seenTokens = Set<String>()
 
         repeat {
             var query = [
@@ -176,12 +177,26 @@ public final class S3ObjectStore: ObjectStore {
             let result = try ListObjectsParser.parse(data)
             objects.append(contentsOf: result.listing.objects)
             prefixes.append(contentsOf: result.listing.commonPrefixes)
-            token = result.isTruncated ? result.nextContinuationToken : nil
+            token = try Self.nextListToken(result, prefix: prefix, seen: &seenTokens)
         } while token != nil
 
         return PrefixListing(objects: objects, commonPrefixes: prefixes)
     }
 
+
+    /// Fail closed on a listing that cannot be completed: a truncated page without a
+    /// continuation token, or a token the server already sent (which would loop
+    /// forever). A silently partial listing would make items vanish from Finder.
+    static func nextListToken(_ result: ListObjectsParser.Result, prefix: String, seen: inout Set<String>) throws -> String? {
+        guard result.isTruncated else { return nil }
+        guard let next = result.nextContinuationToken, !next.isEmpty else {
+            throw ObjectStoreError.transport("S3 listing of \(prefix) is truncated but has no continuation token")
+        }
+        guard seen.insert(next).inserted else {
+            throw ObjectStoreError.transport("S3 listing of \(prefix) repeated a continuation token")
+        }
+        return next
+    }
 
     private static let putLog = CMLog(category: "s3-put")
     /// Attempts for a single PUT (1 initial + retries). Transient WireGuard/MinIO drops
@@ -459,7 +474,10 @@ public final class S3ObjectStore: ObjectStore {
     /// them) and carry the method plus the parsed S3 Code/Message instead of raw XML, so
     /// S3ErrorExplainer can turn them into plain language.
     private func check(_ response: URLResponse, key: String, body: Data?, method: String) throws {
-        guard let http = response as? HTTPURLResponse else { return }
+        // Fail closed: a response that is not HTTP carries no status to trust.
+        guard let http = response as? HTTPURLResponse else {
+            throw ObjectStoreError.transport("non-HTTP response for \(key) (\(method))")
+        }
         switch http.statusCode {
         case 200...299:
             return

@@ -53,20 +53,21 @@ extension VaultSession {
             vaultID: metricsVaultID
         )
         do {
+            // dir.c9r is what makes the folder visible, so it goes last: a failed
+            // create never leaves a folder without its dirid.c9r backup or, for a
+            // shortened name, without the name.c9s that names it.
             try await withThrowingTaskGroup(of: Void.self) { group in
                 if prepared.shortened {
                     let nameKey = prepared.folderKeyPrefix + "name.c9s"
                     let nameData = Data(prepared.encName.utf8)
                     group.addTask { try await self.store.putObject(key: nameKey, data: nameData) }
                 }
-                let markerKey = prepared.dirMarkerKey
                 let idKey = prepared.dirIdKey
-                let payload = idData
                 let backup = backupData
-                group.addTask { try await self.store.putObject(key: markerKey, data: payload) }
                 group.addTask { try await self.store.putObject(key: idKey, data: backup) }
                 try await group.waitForAll()
             }
+            try await store.putObject(key: prepared.dirMarkerKey, data: idData)
             TransferMetrics.endPutSuccess(token: transferToken, bytes: Int64(idData.count + backupData.count))
         } catch {
             TransferMetrics.endPutFailure(token: transferToken, error: error)
@@ -182,9 +183,12 @@ extension VaultSession {
             throw VaultError.notAFile(node.cleartextName)
         }
         if node.cipherName.hasSuffix(".c9s") {
-            let folder = node.ciphertextKey.replacingOccurrences(of: "contents.c9r", with: "")
-            try? await store.deleteObject(key: folder + "name.c9s")
+            // Contents first: if that delete fails, name.c9s must still be there, or the
+            // file would vanish from listings while its ciphertext stays in the bucket.
             try await store.deleteObject(key: node.ciphertextKey)
+            if let nameKey = Self.siblingKey(of: node.ciphertextKey, leaf: "contents.c9r", sibling: "name.c9s") {
+                try? await store.deleteObject(key: nameKey)
+            }
         } else {
             try await store.deleteObject(key: node.ciphertextKey)
         }
@@ -205,9 +209,25 @@ extension VaultSession {
         recursive: Bool = false,
         onProgress: (@Sendable () -> Void)? = nil
     ) async throws {
+        try await deleteDirectory(node: node, recursive: recursive, onProgress: onProgress, ancestors: [])
+    }
+
+    /// `ancestors`: directory IDs already being deleted above this one. dir.c9r is not
+    /// authenticated, so a damaged or hostile bucket can point a folder at the vault
+    /// root or at one of its own ancestors; a recursive delete must never follow that.
+    private func deleteDirectory(
+        node: VaultNode,
+        recursive: Bool,
+        onProgress: (@Sendable () -> Void)?,
+        ancestors: Set<String>
+    ) async throws {
         guard node.kind == .directory, let dirId = node.dirId else {
             throw VaultError.notADirectory(node.cleartextName)
         }
+        guard !dirId.isEmpty, !ancestors.contains(dirId) else {
+            throw VaultError.invalidPath("\(node.cleartextName) points at the vault root or at a folder that contains it")
+        }
+        let nested = ancestors.union([dirId])
         let children = try await list(dirId: dirId)
         if !children.isEmpty {
             guard recursive else {
@@ -239,15 +259,15 @@ extension VaultSession {
                 }
             }
             for dir in dirs {
-                try await deleteDirectory(node: dir, recursive: true, onProgress: onProgress)
+                try await deleteDirectory(node: dir, recursive: true, onProgress: onProgress, ancestors: nested)
             }
         }
         // Parent marker + child dirid must both leave the remote store.
         if !node.ciphertextKey.isEmpty {
             try await store.deleteObject(key: node.ciphertextKey)
-            if node.cipherName.hasSuffix(".c9s") {
-                let folder = node.ciphertextKey.replacingOccurrences(of: "dir.c9r", with: "")
-                try? await store.deleteObject(key: folder + "name.c9s")
+            if node.cipherName.hasSuffix(".c9s"),
+               let nameKey = Self.siblingKey(of: node.ciphertextKey, leaf: "dir.c9r", sibling: "name.c9s") {
+                try? await store.deleteObject(key: nameKey)
             }
             onProgress?()
         }
@@ -265,15 +285,24 @@ extension VaultSession {
         for shadow in node.shadows where shadow.kind == .directory {
             if shadow.dirId == dirId {
                 try? await store.deleteObject(key: shadow.ciphertextKey)
-                if shadow.cipherName.hasSuffix(".c9s") {
-                    try? await store.deleteObject(key: shadow.ciphertextKey.replacingOccurrences(of: "dir.c9r", with: "") + "name.c9s")
+                if shadow.cipherName.hasSuffix(".c9s"),
+                   let nameKey = Self.siblingKey(of: shadow.ciphertextKey, leaf: "dir.c9r", sibling: "name.c9s") {
+                    try? await store.deleteObject(key: nameKey)
                 }
             } else if recursive {
-                try await deleteDirectory(node: shadow, recursive: true, onProgress: onProgress)
+                try await deleteDirectory(node: shadow, recursive: true, onProgress: onProgress, ancestors: nested)
             }
         }
         TransferMetrics.recordDeleteSuccess(vaultID: metricsVaultID)
         onProgress?()
+    }
+
+    /// The key of `sibling` in the same folder as `key`, when `key` ends in "/`leaf`".
+    /// Only the last path component is replaced: a vault prefix that happens to contain
+    /// "dir.c9r" or "contents.c9r" is never rewritten.
+    static func siblingKey(of key: String, leaf: String, sibling: String) -> String? {
+        guard key.hasSuffix("/" + leaf) else { return nil }
+        return String(key.dropLast(leaf.count)) + sibling
     }
 
     /// Delete any vault node; directories are removed recursively (remote ciphertext only).

@@ -27,26 +27,29 @@ One vault format, one security model, across:
 
 Not a Cryptomator fork — ciphertext stays on the bucket; decryption is in‑process. Licensed **AGPLv3** (including paid distribution).
 
-## Release ([v1.0.11](https://github.com/guillebot/cryptomako/releases/tag/v1.0.11))
+## Release ([v1.2.13](https://github.com/guillebot/cryptomako/releases/tag/v1.2.13))
 
-| Platform | Status |
-|----------|--------|
-| **Linux** | `.deb` attached (`cryptomako_1.0.11_amd64.deb`) — CLI + FUSE + Backup Sync |
-| **macOS** | Notarized DMG on the release (`CryptoMako-1.0.11.dmg`) — install via [Homebrew](https://github.com/guillebot/homebrew-cryptomako) or download the DMG |
-| **Windows** | CLI and desktop zips on the release (`CryptoMako-1.0.11-win-x64-cli.zip`, `CryptoMako-1.0.11-win-x64-desktop.zip`) |
+| Platform | Asset on the release |
+|----------|----------------------|
+| **macOS** | Notarized `CryptoMako-1.2.13.dmg` (also `CryptoMako-1.2.13.zip`). Install with Homebrew (below) or the DMG. |
+| **Linux** | `cryptomako_1.2.13_amd64.deb`: CLI, FUSE mount and Backup Sync |
+| **Windows** | `CryptoMako-1.2.13-win-x64-cli.zip`, `CryptoMako-1.2.13-win-x64-desktop.zip`, `SHA256SUMS-win-x64.txt` |
+
+What changed in each release: [CHANGELOG.md](CHANGELOG.md).
 
 ### Install via Homebrew (macOS)
 
 ```bash
 brew tap guillebot/cryptomako
 brew install --cask cryptomako
+brew upgrade --cask cryptomako   # later updates
 ```
 
-Tap: [guillebot/homebrew-cryptomako](https://github.com/guillebot/homebrew-cryptomako).
+Tap: [guillebot/homebrew-cryptomako](https://github.com/guillebot/homebrew-cryptomako). The cask also installs **macFUSE** (`depends_on cask: "macfuse"`), which only the optional Sync volume uses. The app weak-links macFUSE, so it starts and serves Finder vaults without it. To use the Sync volume, allow the macFUSE system extension once in System Settings > Privacy & Security. After an upgrade, quit and reopen CryptoMako so the new version runs.
 
 ```bash
 # Linux
-sudo dpkg -i cryptomako_1.0.11_amd64.deb
+sudo dpkg -i cryptomako_1.2.13_amd64.deb
 ```
 
 ## What it does
@@ -66,7 +69,7 @@ sudo dpkg -i cryptomako_1.0.11_amd64.deb
 cryptomako/
 ├── Sources/ … Support/ …     # macOS (Swift) — app, File Provider, CLI
 ├── linux/                    # Linux (Go) — CLI, FUSE, Backup Sync, .deb packaging
-├── windows/                  # Windows (.NET 8) — CLI, Avalonia desktop, CfAPI (when merged)
+├── windows/                  # Windows (.NET 8) — CLI, WinUI desktop, CfAPI
 └── fixtures/                 # Shared golden format‑8 vault
 ```
 
@@ -76,7 +79,7 @@ cryptomako/
 | Windows | `windows/` | Explorer CfAPI / Cloud Files | Backup Sync |
 | Linux | [`linux/`](linux/) | FUSE (`mount`, default ro / optional `--rw`) | Backup Sync (`sync` / `sources`) |
 
-See [`linux/README.md`](linux/README.md) for the Linux tree. The Windows tree (`windows/`) ships CLI + Avalonia desktop + CfAPI on the Windows development branches; it is not required to use the Linux `.deb` or macOS app.
+See [`linux/README.md`](linux/README.md) for the Linux tree. The Windows tree (`windows/`) ships the CLI, the WinUI desktop app and the CfAPI Explorer mount. It is not needed for the Linux `.deb` or the macOS app.
 
 ## Architecture
 
@@ -145,6 +148,7 @@ Same format‑8 vault on the same bucket — unlock on phone or desktop intercha
 - [xcodegen](https://github.com/yonaskolb/XcodeGen) (`.xcodeproj` is generated from `project.yml`)
 - Apple Developer Program membership for File Provider + App Groups
 - Docker optional (local MinIO via `./scripts/minio-up.sh`)
+- macFUSE optional, only for the Sync volume. The app weak-links it (`-weak_framework macFUSE`) and `scripts/check-macfuse-weak-link.sh` fails a release that would hard-link it, so CryptoMako launches without macFUSE.
 
 No AWS SDK: S3 is SigV4‑signed in‑process over an ephemeral `URLSession` (no `URLCache`). Dependencies: `cryptolib-swift`, `base32`, `swift-argument-parser`.
 
@@ -205,17 +209,23 @@ swift run cryptomako cat --prefix cryptomako-poc/ /hello.txt
 
 ### File Provider mount
 
-After Unlock + **Mount in Finder**, each vault appears under its Finder name:
+After Unlock + **Mount in Finder**, each vault is its own Finder location. The Finder sidebar shows **CryptoMako - <name>**: macOS adds the app name, so CryptoMako registers only the vault name (or the optional **Name in Finder**) and strips a leading "CryptoMako - " so the prefix never appears twice. The CloudStorage folder is named the same way, without spaces:
 
 ```text
-~/Library/CloudStorage/CryptoMako-CryptoMako     # the first vault (name kept from 1.0.23)
-~/Library/CloudStorage/CryptoMako-Work           # another vault named "Work"
+~/Library/CloudStorage/CryptoMako-Work      # a vault named "Work"
+~/Library/CloudStorage/CryptoMako-Vault     # vault #1, whose vault name is "CryptoMako"
 ```
+
+A location is never named a bare "CryptoMako". With **Hide from Spotlight** on, the name ends in `.noindex`. See [docs/platforms/macos.md](docs/platforms/macos.md).
+
+### Leave no traces when locked (1.2.10+)
+
+A per-vault setting, off by default (`removeFromMacWhenLocked` in `vaults.json`; it was called "Remove from Mac when locked" before 1.2.10). When that vault locks, because you clicked Lock, quit CryptoMako, or the Mac went to sleep, CryptoMako first waits for changes to finish uploading. Then it removes that vault's Finder location, which erases the downloaded copies, Finder's listings and Spotlight entries for that vault, and it also erases cached state, temporary files, transfer history and Quick Look thumbnails. A manual Lock asks first and lists what will be erased. Quit, sleep and launch clean-up do not ask. Uploads that are still pending are never dropped: if they don't finish, sleep and clean-up lock and keep them on the Mac and try the clean-up again later. Nothing is deleted from the bucket, and the next Unlock adds the location back. Some things are out of reach: copies already opened or exported to other apps, Time Machine backups or APFS snapshots, swap, and SSD wear-leveling. Use FileVault.
 
 ### Multiple vaults (1.0.24+)
 
 - Vault profiles live in the app-group `vaults.json`. Each vault has its own File Provider domain (`cryptomako.<jti>`), Keychain items and state files (lock gate, Finder-permission refresh, backup index).
-- Upgrading from a single-vault install turns the existing setup into vault #1 in place. It keeps the same settings, Keychain items, Finder domain and name ("CryptoMako"), and backup index, so nothing is re-entered, re-downloaded or re-uploaded. Only `vaults.json` is added; the 1.0.23 files are kept and still used.
+- Upgrading from a single-vault install turns the existing setup into vault #1 in place. It keeps the same settings, Keychain items, Finder domain, vault name ("CryptoMako", shown in Finder as "CryptoMako - Vault" since 1.2.12) and backup index, so nothing is re-entered, re-downloaded or re-uploaded. Only `vaults.json` is added; the 1.0.23 files are kept and still used.
 - Finder names: at most 40 characters (letters, digits, spaces, `- _ . ( )`), can't start with a dot, and must be unique ignoring case and spaces (macOS drops spaces in the CloudStorage folder name).
 - Rename re-registers the same domain with the new name; macOS renames the CloudStorage folder in place. Rename waits until no uploads or backups into that vault are running.
 - CLI, Windows and Linux (1.2.0+) use the same profile model and name rules. Each platform migrates its existing single vault into vault #1 ("CryptoMako") on first run, idempotently and without re-entering credentials:
@@ -253,7 +263,7 @@ Details: [`linux/README.md`](linux/README.md).
 
 ## Windows (`windows/`)
 
-.NET 8 CLI, Avalonia desktop (Vault / Backup / Settings + tray), and Explorer **CfAPI** viewer mount, plus Backup Sync. HTTPS‑only S3; secrets via env / Credential Manager — never JSON. Build from that tree with the .NET 8 SDK (`dotnet build` / `dotnet test`). Windows CLI and desktop zips ship on [v1.0.11](https://github.com/guillebot/cryptomako/releases/tag/v1.0.11).
+.NET 8 CLI, WinUI desktop app (Vault / Backup / Settings + tray), and Explorer **CfAPI** viewer mount, plus Backup Sync. HTTPS‑only S3; secrets via env / Credential Manager — never JSON. Build from that tree with the .NET 8 SDK (`dotnet build` / `dotnet test`). Windows CLI and desktop zips ship on every release, for example [v1.2.13](https://github.com/guillebot/cryptomako/releases/tag/v1.2.13). Platform notes: [docs/platforms/windows.md](docs/platforms/windows.md).
 
 
 ## Brand
@@ -273,6 +283,10 @@ Canonical mark (all platforms): [`docs/assets/brand/`](docs/assets/brand/) — a
 | [docs/logging.md](docs/logging.md) | Log level setting (all platforms), what may be logged |
 | [docs/60-backup-fuse-rclone.md](docs/60-backup-fuse-rclone.md) | Backup Sync vs Finder |
 | [docs/architecture/overview.md](docs/architecture/overview.md) | Modules, unlock, listing |
+| [docs/vault-share-format.md](docs/vault-share-format.md) | `cryptomako-vault:1:` share string and `.cryptomako-vault` export file |
+| [docs/platforms/](docs/platforms/) | Per-platform notes: [macOS](docs/platforms/macos.md), [Linux](docs/platforms/linux.md), [Windows](docs/platforms/windows.md), [iOS](docs/platforms/ios.md), [Android](docs/platforms/android.md) |
+| [FEATURE-MATRIX.md](FEATURE-MATRIX.md) | Which feature ships on which platform |
+| [CHANGELOG.md](CHANGELOG.md) | Changes per release |
 | [linux/README.md](linux/README.md) | Linux CLI / FUSE / `.deb` |
 | [BREAK_GLASS.md](BREAK_GLASS.md) | Emergency wipe |
 

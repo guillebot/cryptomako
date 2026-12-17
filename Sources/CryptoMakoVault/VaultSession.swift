@@ -68,7 +68,7 @@ public final class VaultSession: @unchecked Sendable {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             Self.contentEncryptQueue.async {
                 do {
-                    try worker.encryptContent(from: clearURL, to: cipherURL)
+                    try worker.encryptContentChecked(from: clearURL, to: cipherURL)
                     cont.resume()
                 } catch {
                     cont.resume(throwing: error)
@@ -348,7 +348,7 @@ public final class VaultSession: @unchecked Sendable {
             .appendingPathComponent("cryptomako-\(UUID().uuidString).c9r")
         defer { try? FileManager.default.removeItem(at: cipherURL) }
         try await store.getObject(key: node.ciphertextKey, to: cipherURL)
-        try withCryptor { try cryptor.decryptContent(from: cipherURL, to: destination) }
+        try withCryptor { try cryptor.decryptContentChecked(from: cipherURL, to: destination) }
     }
 
     public func resolve(cleartextPath: String) async throws -> VaultNode {

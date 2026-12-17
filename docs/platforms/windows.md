@@ -11,6 +11,9 @@ Available from 1.2.13 (#129, merged). Share vault and import from a `cryptomako-
 ## Explorer names
 
 Available from 1.2.13 (#130, merged). Explorer names match the macOS 1.2.12 Finder naming.
+Every vault, vault #1 (the migrated single vault) included, shows `CryptoMako - <vault>`
+in Windows Explorer. The name part is `finderName` when set, otherwise the vault name.
+Sync root ids are unchanged, so existing Explorer entries are renamed on the next connect.
 
 The share string format is described in
 [docs/vault-share-format.md](../vault-share-format.md), with test vectors in

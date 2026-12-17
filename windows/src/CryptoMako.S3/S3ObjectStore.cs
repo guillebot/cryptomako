@@ -55,7 +55,7 @@ public sealed class S3Settings
 /// <summary>
 /// SigV4 HTTPS S3 client. Fail-closed: put/delete succeed only on HTTP 2xx.
 /// </summary>
-public sealed class S3ObjectStore : IObjectStore, IDisposable
+public sealed partial class S3ObjectStore : IObjectStore, IDisposable
 {
     public static HttpClient CreateHttpClient(CryptoMako.Vault.AppPreferences? prefs = null, string? proxyPassword = null)
     {
@@ -172,6 +172,8 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
             extra["If-Match"] = "\"" + ConditionalPut.NormalizeETag(condition.IfMatchETag) + "\"";
 
         var info = new FileInfo(sourceFilePath);
+        if (ShouldUseMultipart(info.Length))
+            return await MultipartPutFromFileAsync(key, sourceFilePath, info.Length, condition, ct).ConfigureAwait(false);
         var (resp, retried) = await SendFilePutWithRetryAsync(key, sourceFilePath, info.Length, extra, ct).ConfigureAwait(false);
         using (resp)
         {
@@ -234,7 +236,11 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
             {
                 await stream.DisposeAsync().ConfigureAwait(false);
                 if (attempt >= attempts)
+                {
+                    AppLog.Error($"S3 upload failed after {attempt} attempts ({length} bytes) key={key}", ex);
                     throw DescribeUploadFailure(ex, attempt);
+                }
+                AppLog.Warn($"S3 upload attempt {attempt}/{attempts} failed ({length} bytes), retrying from byte 0, key={key}: {AppLog.Describe(ex)}");
                 TransferProgress.ResetUploadBytes();
                 var delay = TimeSpan.FromMilliseconds(FilePutRetryBaseDelay.TotalMilliseconds * Math.Pow(2, attempt - 1));
                 if (delay > TimeSpan.Zero)
@@ -376,6 +382,11 @@ public sealed class S3ObjectStore : IObjectStore, IDisposable
     {
         // UNSIGNED-PAYLOAD streaming put (no full-file SHA256).
         var info = new FileInfo(sourceFilePath);
+        if (ShouldUseMultipart(info.Length))
+        {
+            await MultipartPutFromFileAsync(key, sourceFilePath, info.Length, default, ct).ConfigureAwait(false);
+            return;
+        }
         var (resp, _) = await SendFilePutWithRetryAsync(key, sourceFilePath, info.Length, extraHeaders: null, ct).ConfigureAwait(false);
         using (resp)
             await EnsureSuccessAsync(resp, key, "PUT", ct).ConfigureAwait(false);

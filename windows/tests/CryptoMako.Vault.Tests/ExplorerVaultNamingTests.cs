@@ -18,11 +18,24 @@ public class ExplorerVaultNamingTests
     }
 
     [Fact]
-    public void FirstVaultStaysCryptoMako()
+    public void NoVaultYetIsPlainCryptoMako()
     {
         Assert.Equal("CryptoMako", ExplorerVaultNaming.LabelFor(null));
-        Assert.Equal("CryptoMako", ExplorerVaultNaming.LabelFor(P("truenas-vault", legacy: true)));
-        Assert.Equal("CryptoMako", ExplorerVaultNaming.LabelFor(P("truenas-vault", legacy: true, finderName: "CryptoMako - truenas")));
+    }
+
+    [Theory]
+    [InlineData("truenas-vault", null, "CryptoMako - truenas-vault")]
+    [InlineData("truenas-vault", "CryptoMako - truenas", "CryptoMako - truenas")]
+    [InlineData("truenas-vault", "Home", "CryptoMako - Home")]
+    [InlineData("CryptoMako - truenas-vault", null, "CryptoMako - truenas-vault")]
+    [InlineData("  Fotos  ", null, "CryptoMako - Fotos")]
+    [InlineData("", null, "CryptoMako")]
+    [InlineData("   ", "  ", "CryptoMako")]
+    [InlineData("CryptoMako", null, "CryptoMako")]
+    public void LegacyVaultOneGetsPrefixOnceLikeEveryVault(string name, string? finder, string expected)
+    {
+        Assert.Equal(expected, ExplorerVaultNaming.Label(name, finder, true));
+        Assert.Equal(expected, ExplorerVaultNaming.LabelFor(P(name, legacy: true, finderName: finder)));
     }
 
     [Theory]
@@ -52,7 +65,7 @@ public class ExplorerVaultNamingTests
     [Fact]
     public void Hints()
     {
-        Assert.Equal("Explorer shows this as \u201CCryptoMako\u201D.", ExplorerVaultNaming.Hint(ExplorerVaultNaming.LabelFor(P("x", legacy: true))));
+        Assert.Equal("Explorer shows this as \u201CCryptoMako - x\u201D.", ExplorerVaultNaming.Hint(ExplorerVaultNaming.LabelFor(P("x", legacy: true))));
         Assert.Equal("Explorer shows this as \u201CCryptoMako - Fotos\u201D.", ExplorerVaultNaming.HintForNewVault("Fotos", "bucket"));
         Assert.Equal("Explorer shows this as \u201CCryptoMako - my-bucket\u201D.", ExplorerVaultNaming.HintForNewVault("", "my-bucket"));
     }

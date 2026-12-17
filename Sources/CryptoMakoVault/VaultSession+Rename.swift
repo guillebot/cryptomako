@@ -187,7 +187,7 @@ extension VaultSession {
         let clear = tmp.appendingPathComponent("clear")
         let cipher = tmp.appendingPathComponent("cipher")
         try data.write(to: clear)
-        try withCryptor { try cryptor.encryptContent(from: clear, to: cipher) }
+        try withCryptor { try cryptor.encryptContentChecked(from: clear, to: cipher) }
         return try Data(contentsOf: cipher)
     }
 
@@ -198,7 +198,7 @@ extension VaultSession {
         let cipher = tmp.appendingPathComponent("cipher")
         let clear = tmp.appendingPathComponent("clear")
         try data.write(to: cipher)
-        try withCryptor { try cryptor.decryptContent(from: cipher, to: clear) }
+        try withCryptor { try cryptor.decryptContentChecked(from: cipher, to: clear) }
         return try Data(contentsOf: clear)
     }
 
