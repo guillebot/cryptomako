@@ -49,6 +49,8 @@ public struct VaultSharePayload: Equatable, Sendable {
         case invalidJSON
         case unsupportedVersion(Int)
         case missingField(String)
+        /// The endpoint is not an https:// URL with a host, or carries credentials.
+        case invalidEndpoint
 
         public var errorDescription: String? {
             switch self {
@@ -57,6 +59,7 @@ public struct VaultSharePayload: Equatable, Sendable {
             case .invalidJSON: return "The share string is damaged (invalid contents)."
             case .unsupportedVersion(let v): return "This share string uses version \(v), which this version of CryptoMako can't read. Update CryptoMako."
             case .missingField(let f): return "The share string has no \(f)."
+            case .invalidEndpoint: return "The share string's endpoint must be an https:// address without a user name or password."
             }
         }
     }
@@ -135,6 +138,7 @@ public struct VaultSharePayload: Equatable, Sendable {
             throw ShareError.missingField("vault name")
         }
         guard let endpoint = try str("endpoint"), !endpoint.isEmpty else { throw ShareError.missingField("endpoint") }
+        guard isAcceptableEndpoint(endpoint) else { throw ShareError.invalidEndpoint }
         guard let bucket = try str("bucket"), !bucket.isEmpty else { throw ShareError.missingField("bucket") }
         var pathStyle = defaultPathStyle
         if let v = obj["pathStyle"], !(v is NSNull) {
@@ -153,6 +157,17 @@ public struct VaultSharePayload: Equatable, Sendable {
             secretAccessKey: try str("secretAccessKey") ?? "",
             vaultPassword: try str("vaultPassword") ?? ""
         )
+    }
+
+    /// Every CryptoMako S3 client requires HTTPS and rejects URL userinfo; refuse
+    /// such a vault at import instead of creating one that can never connect.
+    static func isAcceptableEndpoint(_ endpoint: String) -> Bool {
+        guard let url = URL(string: endpoint.trimmingCharacters(in: .whitespaces)),
+              url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil
+        else { return false }
+        return true
     }
 
     public static func looksLikeSharePayload(_ s: String) -> Bool {

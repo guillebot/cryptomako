@@ -17,8 +17,33 @@ let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "fileprovider"
 actor VaultIndex {
     private let domainIdentifier: String
 
+    /// Where the lock state and the unlocked session come from. Production reads the
+    /// app-group lock file and unlocks from vaults.json + Keychain; tests inject both
+    /// so the same lock gate below runs against an in-memory vault.
+    struct Backend: Sendable {
+        /// Nil means missing or unreadable, which the gate treats as locked.
+        var lockState: @Sendable () -> VaultLockState?
+        var unlock: @Sendable () async throws -> VaultSession
+    }
+
+    private let backend: Backend?
+
     init(domainIdentifier: String) {
         self.domainIdentifier = domainIdentifier
+        self.backend = nil
+    }
+
+    /// Tests only: the lock gate is unchanged, only its inputs are injected.
+    init(domainIdentifier: String, backend: Backend) {
+        self.domainIdentifier = domainIdentifier
+        self.backend = backend
+    }
+
+    private func currentLockState() -> VaultLockState? {
+        if let backend { return backend.lockState() }
+        let resolved = resolve()
+        // Orphan domains have no lock file of their own: nil = locked.
+        return resolved.known ? VaultLockState.load(from: resolved.files.lockState) : nil
     }
 
     private var cachedSession: VaultSession?
@@ -37,9 +62,9 @@ actor VaultIndex {
         cachedSession = nil
         cachedToken = nil
         index = nil
-        let unlocked = try await unlock()
+        let unlocked = try await (backend?.unlock ?? unlock)()
         // The app may have locked while we were unlocking: re-check before caching.
-        guard VaultLockState.cachedSessionValid(cachedToken: state.token, current: VaultLockState.load(from: resolve().files.lockState)) else {
+        guard VaultLockState.cachedSessionValid(cachedToken: state.token, current: currentLockState()) else {
             log.notice("vault locked in the app during extension unlock; refusing")
             throw NSFileProviderError(.notAuthenticated)
         }
@@ -72,9 +97,7 @@ actor VaultIndex {
     }
 
     private func requireAppUnlocked() throws -> VaultLockState {
-        let resolved = resolve()
-        // Orphan domains have no lock file of their own: nil = locked.
-        let state = resolved.known ? VaultLockState.load(from: resolved.files.lockState) : nil
+        let state = currentLockState()
         guard VaultLockState.extensionMayServe(state), let state else {
             if cachedSession != nil {
                 log.notice("vault locked in the app; dropping cached extension session")
