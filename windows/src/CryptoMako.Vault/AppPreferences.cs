@@ -30,6 +30,10 @@ public sealed class AppPreferences
     public const string BackupTransferModeBackup = "backup";
     public const string BackupTransferModeSync = "sync";
 
+    /// <summary>Windows-only: write verbose DEBUG lines to %LOCALAPPDATA%\CryptoMako\app.log.</summary>
+    [JsonPropertyName("debugLogsEnabled")]
+    public bool DebugLogsEnabled { get; set; }
+
     [JsonPropertyName("limitSyncUploadBandwidth")]
     public bool LimitSyncUploadBandwidth { get; set; }
 
@@ -97,6 +101,7 @@ public sealed class AppPreferences
             ProxyHost = ProxyHost,
             ProxyPort = ProxyPort,
             ProxyUsername = ProxyUsername,
+            DebugLogsEnabled = DebugLogsEnabled,
             BackupTransferMode = NormalizeBackupTransferMode(BackupTransferMode),
             LimitSyncUploadBandwidth = LimitSyncUploadBandwidth,
             SyncUploadCapMbps = SyncUploadCapMbps,

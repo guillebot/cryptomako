@@ -5,7 +5,8 @@ namespace CryptoMako.Vault;
 /// <summary>
 /// Explorer navigation-pane label of a vault's sync root (parity with macOS 1.2.12 Finder names).
 /// Explorer shows the registered DisplayNameResource as-is and does not add the provider name,
-/// so other vaults get "CryptoMako - &lt;name&gt;" once. Vault #1 (the migrated single vault) stays "CryptoMako".
+/// so every vault, including vault #1 (the migrated single vault, usesLegacyStorage), gets
+/// "CryptoMako - &lt;name&gt;" once.
 /// The name part is the macOS "finderName" when set (vaults.json key shared with the Mac), otherwise the
 /// vault name. Any leading "CryptoMako - " is stripped first so the prefix is never doubled.
 /// Only the display name changes; sync root ids are unaffected.
@@ -26,16 +27,20 @@ public static class ExplorerVaultNaming
 
     /// <summary>Explorer label for a profile. Null profile (before vault #1 exists) is "CryptoMako".</summary>
     public static string LabelFor(VaultProfile? profile) =>
-        Label(profile?.Name, FinderNameOf(profile), profile is null || profile.UsesLegacyStorage);
+        profile is null ? LegacyLabel : Label(profile.Name, FinderNameOf(profile), profile.UsesLegacyStorage);
 
-    /// <summary>Pure naming rule.</summary>
+    /// <summary>
+    /// Pure naming rule. Every vault with a name, vault #1 included, is "CryptoMako - &lt;name&gt;".
+    /// Vault #1 falls back to plain "CryptoMako" only when it has no usable name; other vaults
+    /// without one are "CryptoMako - Vault".
+    /// </summary>
     public static string Label(string? vaultName, string? finderName, bool isLegacyVault)
     {
-        if (isLegacyVault) return LegacyLabel;
         var chosen = StoredFinderName(finderName) ?? (vaultName ?? "").Trim();
         var bare = StripPrefix(chosen);
         if (bare.Length == 0) bare = StripPrefix((vaultName ?? "").Trim());
-        if (bare.Length == 0 || IsBareAppName(bare)) bare = "Vault";
+        if (bare.Length == 0 || IsBareAppName(bare))
+            return isLegacyVault ? LegacyLabel : Prefix + "Vault";
         return Prefix + bare;
     }
 
