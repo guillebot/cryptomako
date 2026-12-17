@@ -7,4 +7,7 @@
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.4.0" />
     <PackageReference Include="Dorssel.Security.Cryptography.AesExtra" Version="2.0.0" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="CryptoMako.Vault.Tests" />
+  </ItemGroup>
 </Project>

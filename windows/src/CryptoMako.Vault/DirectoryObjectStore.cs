@@ -20,6 +20,27 @@ public sealed class DirectoryObjectStore : IObjectStore
         return File.ReadAllBytesAsync(path, ct);
     }
 
+    public async Task<ObjectRangeResult> GetObjectRangeAsync(string key, long offset, long length, CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        if (length > Array.MaxLength)
+            throw new ArgumentOutOfRangeException(nameof(length), "range too large for one buffer");
+        var path = Resolve(key);
+        if (!File.Exists(path))
+            throw new ObjectNotFoundException(key);
+        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+            bufferSize: 64 * 1024, options: FileOptions.Asynchronous | FileOptions.RandomAccess);
+        var total = fs.Length;
+        if (length == 0 || offset >= total)
+            return new ObjectRangeResult(Array.Empty<byte>(), total, ETag: null);
+        var take = (int)Math.Min(length, total - offset);
+        var data = new byte[take];
+        fs.Seek(offset, SeekOrigin.Begin);
+        await fs.ReadExactlyAsync(data, ct).ConfigureAwait(false);
+        return new ObjectRangeResult(data, total, ETag: null);
+    }
+
     public async Task GetObjectAsync(string key, string destinationPath, CancellationToken ct = default)
     {
         var source = Resolve(key);

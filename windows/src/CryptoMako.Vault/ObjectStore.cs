@@ -14,6 +14,21 @@ public interface IObjectStore
     Task PutObjectAsync(string key, string sourceFilePath, CancellationToken ct = default);
     Task DeleteObjectAsync(string key, CancellationToken ct = default);
 
+    /// <summary>
+    /// Ranged GET: up to <paramref name="length"/> bytes starting at <paramref name="offset"/>, without
+    /// downloading the whole object (WinFsp Phase 1: streaming reads of files over 2 GiB).
+    /// Returns fewer bytes at the end of the object, and empty data when <paramref name="offset"/> is at or
+    /// past the end. The default downloads the whole object and slices it; S3 and directory stores override
+    /// it with real range reads.
+    /// </summary>
+    async Task<ObjectRangeResult> GetObjectRangeAsync(string key, long offset, long length, CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        var all = await GetObjectAsync(key, ct).ConfigureAwait(false);
+        return ObjectRangeResult.Slice(all, all.LongLength, offset, length, etag: null);
+    }
+
 
     /// <summary>
     /// Conditional PUT of the contents of a local file, streamed (bounded memory, files over 2 GiB).
@@ -151,4 +166,19 @@ public sealed class ObjectNotFoundException : ObjectStoreException
 {
     public string Key { get; }
     public ObjectNotFoundException(string key) : base($"object not found: {key}") => Key = key;
+}
+
+/// <summary>Result of a ranged GET. <see cref="TotalLength"/> is the full object size when the store reports it.</summary>
+public sealed record ObjectRangeResult(byte[] Data, long? TotalLength, string? ETag)
+{
+    /// <summary>Slices <paramref name="all"/> (the whole object) to [offset, offset+length), clamped to the end.</summary>
+    public static ObjectRangeResult Slice(byte[] all, long totalLength, long offset, long length, string? etag)
+    {
+        if (length == 0 || offset >= totalLength)
+            return new ObjectRangeResult(Array.Empty<byte>(), totalLength, etag);
+        var take = (int)Math.Min(length, totalLength - offset);
+        var data = new byte[take];
+        Buffer.BlockCopy(all, checked((int)offset), data, 0, take);
+        return new ObjectRangeResult(data, totalLength, etag);
+    }
 }
