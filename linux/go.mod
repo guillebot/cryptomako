@@ -2,6 +2,8 @@ module github.com/guillebot/cryptomako/linux
 
 go 1.27.2
 
+toolchain go1.27.5
+
 require (
 	github.com/NickBall/go-aes-key-wrap v0.0.0-20170929221519-1c3aa3e4dfc5
 	github.com/google/uuid v1.6.0

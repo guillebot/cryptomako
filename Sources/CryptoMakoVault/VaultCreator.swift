@@ -153,7 +153,7 @@ public enum VaultCreator {
         let clear = tmp.appendingPathComponent("dirid")
         let cipher = tmp.appendingPathComponent("dirid.c9r")
         try Data().write(to: clear)
-        try cryptor.encryptContent(from: clear, to: cipher)
+        try cryptor.encryptContentChecked(from: clear, to: cipher)
         let diridData = try Data(contentsOf: cipher)
 
         // masterkey first: a crash after it leaves a partial vault that probe()
