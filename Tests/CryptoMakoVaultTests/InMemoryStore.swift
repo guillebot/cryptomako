@@ -1,3 +1,4 @@
+import CryptoKit
 import CryptoMakoS3
 import XCTest
 
@@ -37,10 +38,21 @@ final class InMemoryStore: ObjectStore, @unchecked Sendable {
                 let folder = String(rest[..<slash])
                 prefixes.insert(prefix + folder + "/")
             } else {
-                objects.append(ListedObject(key: key, size: Int64(data.count), eTag: "etag"))
+                objects.append(ListedObject(key: key, size: Int64(data.count), eTag: Self.eTag(data)))
             }
         }
         return PrefixListing(objects: objects, commonPrefixes: prefixes.sorted())
+    }
+
+    /// Content ETag like S3's (changes whenever the object is rewritten), so version
+    /// checks behave as against a real bucket.
+    static func eTag(_ data: Data) -> String {
+        SHA256.hash(data: data).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func headObject(key: String) async throws -> ListedObject {
+        let data = try await getObject(key: key)
+        return ListedObject(key: key, size: Int64(data.count), eTag: Self.eTag(data))
     }
 
     func putObject(key: String, data: Data) async throws {

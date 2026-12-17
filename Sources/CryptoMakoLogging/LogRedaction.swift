@@ -9,8 +9,38 @@ public enum LogRedaction {
     public static func describe(_ error: Error) -> String {
         let ns = error as NSError
         let kind = String(describing: type(of: error))
-        let text = scrub(String(describing: error))
-        return "\(kind) [\(ns.domain) \(ns.code)] \(text)"
+        var text = "\(kind) [\(ns.domain) \(ns.code)] \(scrub(message(of: error)))"
+        // Underlying errors (a few levels), each scrubbed on its own message.
+        var next = ns.userInfo[NSUnderlyingErrorKey] as? NSError
+        var depth = 0
+        while let underlying = next, depth < 3 {
+            text += "; underlying [\(underlying.domain) \(underlying.code)] \(scrub(message(of: underlying)))"
+            next = underlying.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return cap(text, at: 400)
+    }
+
+    /// The error's own message, never `String(describing:)` of an NSError: that wraps
+    /// the description in ASCII quotes, which pair up wrongly with quotes around a file
+    /// name inside it and let the name through the quote rule.
+    static func message(of error: Error) -> String {
+        let ns = error as NSError
+        if let description = ns.userInfo[NSLocalizedDescriptionKey] as? String {
+            return description
+        }
+        if let localized = error as? LocalizedError, let description = localized.errorDescription {
+            return description
+        }
+        if type(of: error) is NSError.Type {
+            return ns.localizedDescription
+        }
+        // A plain Swift error: its case and payload (quoted strings are replaced whole).
+        return String(describing: error)
+    }
+
+    private static func cap(_ s: String, at limit: Int) -> String {
+        s.count > limit ? String(s.prefix(limit)) + "…" : s
     }
 
     /// Replace quoted names, paths, URLs, JWTs, AWS access key IDs and long opaque
