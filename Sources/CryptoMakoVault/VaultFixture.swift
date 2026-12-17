@@ -156,7 +156,7 @@ public enum VaultFixture {
             try? FileManager.default.removeItem(at: cipherURL)
         }
         try contents.write(to: clearURL)
-        try cryptor.encryptContent(from: clearURL, to: cipherURL)
+        try cryptor.encryptContentChecked(from: clearURL, to: cipherURL)
         let cipherData = try Data(contentsOf: cipherURL)
 
         if enc.count > 220 {

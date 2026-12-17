@@ -16,11 +16,15 @@
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <Product>CryptoMako</Product>
     <AssemblyTitle>CryptoMako</AssemblyTitle>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <PublishTrimmed>false</PublishTrimmed>
     <PublishReadyToRun>false</PublishReadyToRun>
     <PlatformTarget Condition="'$(Platform)' == 'AnyCPU' or '$(Platform)' == ''">x64</PlatformTarget>
+    <!-- Always a native 64-bit process: a 32-bit host would register the Explorer namespace in the
+         32-bit registry view, which Explorer shows as "CryptoMako (32-bit)". -->
+    <Prefer32Bit>false</Prefer32Bit>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
   <ItemGroup>

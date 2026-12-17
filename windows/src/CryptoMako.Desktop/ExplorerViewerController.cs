@@ -24,6 +24,12 @@ internal sealed class ExplorerViewerController : IDisposable
     private CloudFilesProvider? _provider;
     private bool _disposed;
 
+    /// <summary>
+    /// Serializes CfAPI connect / unregister / delete for this vault now that they run on the thread pool
+    /// instead of the UI thread (a lock scrub must not race the connect that follows an unlock).
+    /// </summary>
+    private readonly SemaphoreSlim _shellGate = new(1, 1);
+
     /// <summary>Log sink that prefixes the vault name (several vaults connect side by side).</summary>
     private sealed class Logger(MainViewModel vm, VaultController vault)
     {
@@ -62,7 +68,30 @@ internal sealed class ExplorerViewerController : IDisposable
     /// Scrub orphans → fresh root dir → Register → CfConnect (keep alive) → soft populate →
     /// probe list. Opens Explorer ONLY when connected AND probe succeeds (never on 0x8007016A).
     /// </summary>
-    public async Task ConnectAsync(CancellationToken ct = default)
+    /// <summary>
+    /// Runs the whole connect on the thread pool. Its synchronous prefix (orphan scrub via WinRT
+    /// Unregister, then the sync-root recreate/delete) walks every placeholder under the sync root;
+    /// with a large mirrored tree (hundreds of thousands of backup files) that takes many minutes and,
+    /// started on the WinUI dispatcher after unlock, froze the window at launch ("Not Responding", one
+    /// core at 100 %).
+    /// </summary>
+    public Task ConnectAsync(CancellationToken ct = default) =>
+        ShellWork.RunOffCallerAsync(() => ConnectSerializedAsync(ct));
+
+    private async Task ConnectSerializedAsync(CancellationToken ct)
+    {
+        await _shellGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await ConnectCoreAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _shellGate.Release();
+        }
+    }
+
+    private async Task ConnectCoreAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_vault.Session is null)
@@ -76,8 +105,28 @@ internal sealed class ExplorerViewerController : IDisposable
         var registeredThisCall = false;
         try
         {
+            // Fast path: the sync root is still registered at this folder (previous session quit or
+            // crashed while unlocked, or the vault is kept on this PC when locked). Adopt it and
+            // reconnect instead of unregistering and deleting hundreds of thousands of placeholders.
+            if (TryReuseExistingSyncRoot())
+            {
+                registeredThisCall = true;
+                try
+                {
+                    await FinishConnectAsync(ct, reused: true).ConfigureAwait(false);
+                    return;
+                }
+                catch (Exception rex) when (rex is not OperationCanceledException)
+                {
+                    _vm.LogLine("CfAPI: reused sync root did not come up cleanly, doing a full recreate: " + ShortEx(rex));
+                    try { _provider?.Disconnect(); } catch { /* ignore */ }
+                    _vault.BindExplorerViewer(null);
+                }
+            }
+
             // Always start clean: disconnect + scrub ALL CryptoMako orphans, then fresh root dir.
             // Never leave a registered-but-disconnected root for Explorer to open.
+            _provider ??= NewProvider();
             try { _provider.Disconnect(); } catch { /* ignore */ }
             var scrub = _provider.CleanupOrphans(_account);
             _vm.LogLine("CfAPI orphan cleanup: " + scrub.Replace('\n', ' '));
@@ -97,6 +146,61 @@ internal sealed class ExplorerViewerController : IDisposable
             EnsureRegistered(_account);
             registeredThisCall = true;
 
+            await FinishConnectAsync(ct, reused: false).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _vm.LogLine("CfAPI connect failed: " + ex.Message.Replace('\n', ' '));
+            try { _provider?.Disconnect(); } catch { /* ignore */ }
+            _vault.BindExplorerViewer(null);
+            // Always scrub after a failed Register/Connect so Explorer never keeps a dead pin.
+            if (registeredThisCall && _provider is not null)
+            {
+                try
+                {
+                    var scrub = _provider.CleanupOrphans(_account);
+                    _vm.LogLine("CfAPI hard-fail cleanup: " + scrub.Replace('\n', ' '));
+                }
+                catch { /* ignore */ }
+            }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Adopts this vault's existing shell registration when the folder exists and is registered there.
+    /// Cheap (registry reads only): never unregisters or deletes anything.
+    /// </summary>
+    private bool TryReuseExistingSyncRoot()
+    {
+        try
+        {
+            _provider ??= NewProvider();
+            if (!Directory.Exists(_syncRootPath)) return false;
+            if (_vault.Session is null) return false;
+            _provider.AttachSession(_vault.Session);
+            if (!_provider.TryAdoptExistingRegistration(_account)) return false;
+            try
+            {
+                var n32 = _provider.RemoveStale32BitNamespaceEntries();
+                if (n32 > 0) _vm.LogLine("CfAPI: removed stale 32-bit Explorer entries: " + n32);
+            }
+            catch { /* ignore */ }
+            _vm.LogLine("CfAPI: reusing existing sync root registration at " + _syncRootPath + " (no unregister / delete)");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _vm.LogLine("CfAPI: reuse check failed: " + ShortEx(ex));
+            return false;
+        }
+    }
+
+    /// <summary>Connect, seed root placeholders, probe, and open Explorer. Shared by reuse and fresh paths.</summary>
+    private async Task FinishConnectAsync(CancellationToken ct, bool reused)
+    {
+        if (_provider is null)
+            throw new InvalidOperationException("provider missing");
             _provider.Connect();
             if (!_provider.IsConnected)
                 throw new InvalidOperationException("CfConnectSyncRoot did not leave the provider connected");
@@ -180,25 +284,8 @@ internal sealed class ExplorerViewerController : IDisposable
                 " connected=" + st.Connected +
                 " winrt=" + st.WinRtShell +
                 " shell=" + (st.ShellRegistration ?? "?") +
-                " path=" + _syncRootPath);
-        }
-        catch (Exception ex)
-        {
-            _vm.LogLine("CfAPI connect failed: " + ex.Message.Replace('\n', ' '));
-            try { _provider?.Disconnect(); } catch { /* ignore */ }
-            _vault.BindExplorerViewer(null);
-            // Always scrub after a failed Register/Connect so Explorer never keeps a dead pin.
-            if (registeredThisCall && _provider is not null)
-            {
-                try
-                {
-                    var scrub = _provider.CleanupOrphans(_account);
-                    _vm.LogLine("CfAPI hard-fail cleanup: " + scrub.Replace('\n', ' '));
-                }
-                catch { /* ignore */ }
-            }
-            throw;
-        }
+                " path=" + _syncRootPath +
+                " reused=" + reused);
     }
 
     /// <summary>
@@ -435,7 +522,18 @@ internal sealed class ExplorerViewerController : IDisposable
     /// upload never finished in Documents\CryptoMako unsynced, unregister only this vault's sync root,
     /// delete its local tree and earlier copies, and drop its in-memory caches. Returns the preserved folder.
     /// </summary>
+    /// <summary>Same removal on the thread pool (unregister + deleting the local tree can take minutes).</summary>
+    public Task<string?> RemoveLocationAsync(VaultSession? lockedSession) =>
+        ShellWork.RunOffCallerAsync(() => RemoveLocation(lockedSession));
+
     public string? RemoveLocation(VaultSession? lockedSession)
+    {
+        _shellGate.Wait();
+        try { return RemoveLocationCore(lockedSession); }
+        finally { _shellGate.Release(); }
+    }
+
+    private string? RemoveLocationCore(VaultSession? lockedSession)
     {
         var provider = _provider;
         string? preserved = null;
@@ -473,6 +571,13 @@ internal sealed class ExplorerViewerController : IDisposable
     /// <summary>Disconnect + clear VM binding. Leaves sync root registered.</summary>
     public void Disconnect()
     {
+        _shellGate.Wait();
+        try { DisconnectCore(); }
+        finally { _shellGate.Release(); }
+    }
+
+    private void DisconnectCore()
+    {
         if (_vault.ExplorerViewer is not null)
             _vault.DisconnectExplorerViewer();
         else if (_provider is not null && _provider.IsConnected)
@@ -481,10 +586,37 @@ internal sealed class ExplorerViewerController : IDisposable
         }
     }
 
+    /// <summary>
+    /// Same as <see cref="Disconnect"/>, but CfDisconnectSyncRoot runs on the thread pool with a timeout,
+    /// so a stalled CfAPI callback never freezes the WinUI thread. Serialized with connect / unregister
+    /// by the per-vault shell gate.
+    /// </summary>
+    public async Task<ExplorerDisconnectResult> DisconnectAsync(TimeSpan? timeout = null)
+    {
+        if (_vault.ExplorerViewer is null && (_provider is null || !_provider.IsConnected))
+            return ExplorerDisconnectResult.NotConnected;
+        return await ExplorerDisconnect.RunAsync(Disconnect, timeout).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Off-UI-thread <see cref="Shutdown"/>: disconnect + unregister + dispose on the thread pool, bounded by
+    /// the timeout (a stalled CfDisconnectSyncRoot keeps finishing in the background). Serialized with
+    /// connect / unregister by the per-vault shell gate.
+    /// </summary>
+    public Task<ExplorerDisconnectResult> ShutdownAsync(TimeSpan? timeout = null) =>
+        ExplorerDisconnect.RunAsync(Shutdown, timeout);
+
     /// <summary>Disconnect, unregister, dispose provider (process exit / explicit tear-down).</summary>
     public void Shutdown()
     {
-        Disconnect();
+        _shellGate.Wait();
+        try { ShutdownCore(); }
+        finally { _shellGate.Release(); }
+    }
+
+    private void ShutdownCore()
+    {
+        DisconnectCore();
         if (_provider is null) return;
         try { _provider.CleanupOrphans(_account); } catch { /* ignore */ }
         try { _provider.Dispose(); } catch { /* ignore */ }

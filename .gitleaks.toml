@@ -14,3 +14,10 @@ paths = ['''^fixtures/interop/[^/]+/vault/(masterkey|vault)\.cryptomator$''']
 description = "dummy test access key IDs in commit 5760076"
 commits = ["5760076210b3232ac050572d71e7c1ee4b59744f"]
 paths = ['''^windows/tests/CryptoMako\\.Vault\\.Tests/CredentialPersistenceTests\\.cs$''']
+
+# AKIA-shaped placeholder in a LoggingTests redaction case (commit on feat/log-level-2026-12,
+# PR #152); the test now builds the string at runtime. History is kept (no force-push).
+[[allowlists]]
+description = "dummy access key ID in LoggingTests redaction test"
+commits = ["6583ef61e0d177282db5503ad8d769cbd4c253b3"]
+paths = ['''^Tests/CryptoMakoVaultTests/LoggingTests\.swift$''']
