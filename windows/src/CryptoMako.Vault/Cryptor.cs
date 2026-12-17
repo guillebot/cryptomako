@@ -234,6 +234,68 @@ public sealed class Cryptor : IDisposable
         return clear;
     }
 
+    /// <summary>Ciphertext bytes per full content chunk: 12-byte nonce + 32 KiB + 16-byte tag = 32,796.</summary>
+    public const int CiphertextChunkSize = NonceLen + CleartextChunkSize + TagLen;
+
+    /// <summary>
+    /// Decrypts and authenticates a format-8 file header (68 bytes) with the master key. Returns the
+    /// 32-byte per-file key and the 12-byte header nonce (needed for chunk AAD). Caller zeroes both.
+    /// </summary>
+    internal (byte[] FileKey, byte[] HeaderNonce) DecryptFileHeader(ReadOnlySpan<byte> header)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (header.Length < FileHeaderSize)
+            throw new CryptographicException("ciphertext shorter than file header");
+        var headerNonce = header[..NonceLen].ToArray();
+        var headerClear = new byte[FileHeaderPayloadSize];
+        try
+        {
+            using (var gcm = new AesGcm(_masterkey.AesKey, TagLen))
+            {
+                gcm.Decrypt(headerNonce, header.Slice(NonceLen, FileHeaderPayloadSize),
+                    header.Slice(NonceLen + FileHeaderPayloadSize, TagLen), headerClear, ReadOnlySpan<byte>.Empty);
+            }
+            return (headerClear.AsSpan(FileHeaderLegacyPayloadSize, 32).ToArray(), headerNonce);
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(headerNonce);
+            throw;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(headerClear);
+        }
+    }
+
+    /// <summary>
+    /// Decrypts and authenticates one content chunk (<c>nonce ‖ ciphertext ‖ tag</c>) for
+    /// <paramref name="chunkNumber"/>. Throws <see cref="CryptographicException"/> when the tag or the
+    /// chunk number (AAD) does not match. Returns the cleartext chunk.
+    /// </summary>
+    internal byte[] DecryptChunk(ReadOnlySpan<byte> fileKey, ReadOnlySpan<byte> headerNonce, ulong chunkNumber, ReadOnlySpan<byte> cipherChunk)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (cipherChunk.Length < NonceLen + TagLen || cipherChunk.Length > CiphertextChunkSize)
+            throw new CryptographicException("invalid content chunk length");
+        var ctLen = cipherChunk.Length - NonceLen - TagLen;
+        var plain = new byte[ctLen];
+        Span<byte> aad = stackalloc byte[8 + NonceLen];
+        BinaryPrimitives.WriteUInt64BigEndian(aad[..8], chunkNumber);
+        headerNonce.CopyTo(aad[8..]);
+        try
+        {
+            using var gcm = new AesGcm(fileKey, TagLen);
+            gcm.Decrypt(cipherChunk[..NonceLen], cipherChunk.Slice(NonceLen, ctLen), cipherChunk.Slice(NonceLen + ctLen, TagLen), plain, aad);
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(plain);
+            throw;
+        }
+        return plain;
+    }
+
     public byte[] DecryptContent(ReadOnlySpan<byte> ciphertext)
     {
         if (ciphertext.Length < FileHeaderSize)
