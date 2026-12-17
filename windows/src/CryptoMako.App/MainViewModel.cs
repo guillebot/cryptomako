@@ -424,11 +424,41 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     /// </summary>
     public Func<VaultController, LockRemovalPurpose, Task<LockRemovalOutcome>>? LockRemovalHandler { get; set; }
 
-    /// <summary>Lock one vault. Returns false when the user cancelled the lock.</summary>
+    /// <summary>"Locking…" state + progress for the UI; also rejects repeated Lock clicks while a lock runs.</summary>
+    public LockActivity LockActivity { get; } = new();
+
+    /// <summary>Lock one vault. Returns false when the user cancelled the lock (or a lock of it is already running).</summary>
+
     public async Task<bool> LockVaultAsync(string? id, bool respectRemoveSetting = true, LockRemovalPurpose purpose = LockRemovalPurpose.Lock)
     {
         var c = id is null ? Selected : ControllerFor(id) ?? (_draft?.Id == id ? _draft : null);
         if (c is null) return true;
+        long ticket;
+        while ((ticket = LockActivity.TryBegin(new[] { c.Id }, c.Name)) == 0)
+        {
+            // A Lock click while this vault is already locking is ignored (no second prompt).
+            // Quit waits for the running lock instead, so it never mistakes it for "Cancel".
+            if (purpose != LockRemovalPurpose.Quit)
+            {
+                AppendLog($"[{c.Name}] lock already in progress — ignoring repeated Lock");
+                return false;
+            }
+            await Task.Delay(200).ConfigureAwait(true);
+        }
+        using var progress = LockProgress.Push(step => LockActivity.Report(ticket, step));
+        try
+        {
+            return await LockVaultCoreAsync(c, respectRemoveSetting, purpose);
+        }
+        finally
+        {
+            LockActivity.End(ticket);
+        }
+    }
+
+    private async Task<bool> LockVaultCoreAsync(VaultController c, bool respectRemoveSetting, LockRemovalPurpose purpose)
+    {
+        AppendLog($"[{c.Name}] locking…");
         if (respectRemoveSetting && c.RemoveWhenLocked && LockRemovalHandler is { } handler)
         {
             var outcome = await handler(c, purpose);
@@ -454,6 +484,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
             return true;
         }
         CancelBackupSyncFor(c);
+        LockProgress.Report("disconnecting Explorer");
         await c.LockSessionAsync();
         return true;
     }
@@ -461,12 +492,36 @@ public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDispos
     /// <summary>Lock every unlocked vault (tray "Lock All"). Returns false if any lock was cancelled.</summary>
     public async Task<bool> LockAllAsync(LockRemovalPurpose purpose = LockRemovalPurpose.Lock)
     {
-        var ok = true;
-        foreach (var c in _controllers.ToList())
-            if (c.IsUnlocked || (purpose == LockRemovalPurpose.Quit && c.RemoveWhenLocked))
-                ok &= await LockVaultAsync(c.Id, purpose: purpose);
-        if (_draft?.IsUnlocked == true) await _draft.LockSessionAsync();
-        return ok;
+        var targets = _controllers.Where(c => c.IsUnlocked || (purpose == LockRemovalPurpose.Quit && c.RemoveWhenLocked)).ToList();
+        if (targets.Count == 0)
+        {
+            if (_draft?.IsUnlocked == true) await _draft.LockSessionAsync();
+            return true;
+        }
+        var ticket = LockActivity.TryBegin(targets.Select(c => c.Id), targets.Count == 1 ? targets[0].Name : "all vaults");
+        while (ticket == 0 && purpose == LockRemovalPurpose.Quit)
+        {
+            await Task.Delay(200).ConfigureAwait(true);
+            ticket = LockActivity.TryBegin(targets.Select(c => c.Id), targets.Count == 1 ? targets[0].Name : "all vaults");
+        }
+        if (ticket == 0)
+        {
+            AppendLog("lock already in progress — ignoring repeated Lock All");
+            return false;
+        }
+        using var progress = LockProgress.Push(step => LockActivity.Report(ticket, step));
+        try
+        {
+            var ok = true;
+            foreach (var c in targets)
+                ok &= await LockVaultCoreAsync(c, respectRemoveSetting: true, purpose: purpose);
+            if (_draft?.IsUnlocked == true) await _draft.LockSessionAsync();
+            return ok;
+        }
+        finally
+        {
+            LockActivity.End(ticket);
+        }
     }
 
     public async Task UnlockVaultAsync(string id, string? password = null, CancellationToken ct = default)

@@ -444,7 +444,7 @@ public partial class App : Application
                 : _mainWindow.AskLockRemovalPendingAsync(vault.Name, pending, purpose),
             LockSession = () => vault.LockSessionAsync(),
             // Off the UI thread: removal disconnects CfAPI first, which can stall on pending callbacks.
-            RemoveLocation = () => Task.Run(() => explorer.RemoveLocation(session)),
+            RemoveLocation = () => { var report = LockProgress.Current; return Task.Run(() => explorer.RemoveLocation(session, report)); },
             // Keep the controller (provider already released by RemoveLocation) so its gate keeps
             // serializing the next connect against any shell work still finishing.
             ClearCaches = () => Task.CompletedTask,

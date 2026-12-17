@@ -526,24 +526,45 @@ internal sealed class ExplorerViewerController : IDisposable
     public Task<string?> RemoveLocationAsync(VaultSession? lockedSession) =>
         ShellWork.RunOffCallerAsync(() => RemoveLocation(lockedSession));
 
-    public string? RemoveLocation(VaultSession? lockedSession)
+    public string? RemoveLocation(VaultSession? lockedSession) => RemoveLocation(lockedSession, null);
+
+    public string? RemoveLocation(VaultSession? lockedSession, Action<string>? progress)
     {
         _shellGate.Wait();
-        try { return RemoveLocationCore(lockedSession); }
+        try { return RemoveLocationCore(lockedSession, progress); }
         finally { _shellGate.Release(); }
     }
 
-    private string? RemoveLocationCore(VaultSession? lockedSession)
+    private string? RemoveLocationCore(VaultSession? lockedSession, Action<string>? progress = null)
     {
+        void Report(string step) { try { progress?.Invoke(step); } catch { /* UI only */ } }
         var provider = _provider;
         string? preserved = null;
+        Report("disconnecting Explorer");
         try { provider?.Disconnect(); } catch { /* ignore */ }
+        // Move the local tree aside first (instant rename). UnregisterSyncRoot then deletes the
+        // top-level entries of the sync-root folder recursively, and DeleteTree walked and deleted
+        // every one of the ~750k placeholders: minutes during which Lock looked stuck.
+        Report("removing cached files from this PC");
+        var aside = SyncRootRemoval.MoveAsideForRemoval(_syncRootPath);
         if (provider is not null)
         {
-            preserved = SyncRootRemoval.PreserveFiles(_syncRootPath, provider.DirtyFiles, AppPaths.UnsyncedFilesDir,
-                _vault.Name, DateTimeOffset.Now);
+            var source = aside ?? _syncRootPath;
+            try
+            {
+                preserved = SyncRootRemoval.PreserveFiles(source, provider.DirtyFiles.Select(f => RemapAside(f, aside)), AppPaths.UnsyncedFilesDir,
+                    _vault.Name, DateTimeOffset.Now);
+            }
+            catch
+            {
+                // Could not keep the unsynced files: put the tree back so nothing is lost, and fail as before.
+                if (aside is not null && !Directory.Exists(_syncRootPath))
+                    try { Directory.Move(aside, _syncRootPath); } catch { /* stays aside; launch cleanup keeps it */ }
+                throw;
+            }
             provider.ForgetDirtyFiles();
             try { provider.ClearCaches(lockedSession); } catch { /* ignore */ }
+            Report("unregistering the Explorer location");
             try { provider.UnregisterSyncRoot(_account); } catch (Exception ex) { _vm.LogLine("CfAPI unregister: " + ShortEx(ex)); }
             try { provider.CleanupOrphans(_account); } catch { /* ignore */ }
             try { provider.Dispose(); } catch { /* ignore */ }
@@ -559,13 +580,36 @@ internal sealed class ExplorerViewerController : IDisposable
             }
             catch { /* non-Windows / already clean */ }
         }
-        var ok = SyncRootRemoval.DeleteTree(_syncRootPath);
-        foreach (var old in SyncRootRemoval.LeftoverDirs(_syncRootPath))
-            ok &= SyncRootRemoval.DeleteTree(old);
+        bool ok;
+        if (aside is not null)
+        {
+            // Gone from the sync-root path already; delete the moved tree (and older leftovers) in the background.
+            ok = !Directory.Exists(_syncRootPath);
+            var toDelete = new List<string> { aside };
+            toDelete.AddRange(SyncRootRemoval.LeftoverDirs(_syncRootPath).Where(d => !string.Equals(d, aside, StringComparison.OrdinalIgnoreCase)));
+            _ = SyncRootRemoval.DeleteInBackgroundAsync(toDelete);
+        }
+        else
+        {
+            ok = SyncRootRemoval.DeleteTree(_syncRootPath);
+            foreach (var old in SyncRootRemoval.LeftoverDirs(_syncRootPath))
+                ok &= SyncRootRemoval.DeleteTree(old);
+        }
         if (!ok)
             throw new IOException("Some local files of this vault could not be deleted (in use?). They are retried at the next launch.");
-        _vm.LogLine("removed from this PC: " + _syncRootPath + (preserved is null ? "" : "; unsynced files kept in " + preserved));
+        _vm.LogLine("removed from this PC: " + _syncRootPath + (aside is null ? "" : " (moved aside, deleting in background)") + (preserved is null ? "" : "; unsynced files kept in " + preserved));
         return preserved;
+    }
+
+    /// <summary>Dirty-file path after the sync root was moved aside (same relative path under the moved folder).</summary>
+    private string RemapAside(string file, string? aside)
+    {
+        if (aside is null) return file;
+        var root = Path.GetFullPath(_syncRootPath).TrimEnd(Path.DirectorySeparatorChar);
+        var full = Path.GetFullPath(file);
+        return full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+            ? aside + full[root.Length..]
+            : file;
     }
 
     /// <summary>Disconnect + clear VM binding. Leaves sync root registered.</summary>

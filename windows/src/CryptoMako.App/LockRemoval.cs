@@ -41,8 +41,10 @@ public sealed class LockRemovalCoordinator
     {
         while (true)
         {
+            LockProgress.Report("waiting for uploads to finish");
             var pending = await WaitForPendingUploads().ConfigureAwait(false);
             if (pending <= 0) break;
+            LockProgress.Report($"waiting for your choice: {pending} change(s) not uploaded yet");
             switch (await AskWhenPending(pending).ConfigureAwait(false))
             {
                 case LockRemovalChoice.Wait:
@@ -50,14 +52,17 @@ public sealed class LockRemovalCoordinator
                 case LockRemovalChoice.CancelLock:
                     return LockRemovalOutcome.Cancelled;
                 case LockRemovalChoice.LockKeepingOnPc:
+                    LockProgress.Report("disconnecting Explorer (keeping files on this PC)");
                     await LockSession().ConfigureAwait(false);
                     return LockRemovalOutcome.LockedKeepingOnPc;
             }
         }
+        LockProgress.Report("disconnecting Explorer");
         await LockSession().ConfigureAwait(false);
         string? preserved;
         try
         {
+            LockProgress.Report("removing cached files from this PC");
             preserved = await RemoveLocation().ConfigureAwait(false);
         }
         catch (Exception ex)
