@@ -414,6 +414,8 @@ public sealed partial class MainWindow : Window
             WorkersSBox.Text = _vm.Preferences.SyncSmallPutConcurrency.ToString();
             WorkersMBox.Text = _vm.Preferences.SyncMediumPutConcurrency.ToString();
             WorkersLBox.Text = _vm.Preferences.SyncLargePutConcurrency.ToString();
+            DebugLogsCheck.IsChecked = _vm.Preferences.DebugLogsEnabled;
+            LogPathText.Text = AppLog.LogPath ?? "";
             ApplyTransferModeRadios(_vm.BackupTransferMode);
         }
         finally
@@ -456,6 +458,8 @@ public sealed partial class MainWindow : Window
         else
             _vm.BackupTransferMode = AppPreferences.BackupTransferModeBackup;
         _vm.Preferences.LimitSyncUploadBandwidth = LimitUploadCheck.IsChecked == true;
+        _vm.Preferences.DebugLogsEnabled = DebugLogsCheck.IsChecked == true;
+        AppLog.DebugEnabled = _vm.Preferences.DebugLogsEnabled;
         if (double.TryParse(UploadCapBox.Text, out var mbps))
             _vm.Preferences.SyncUploadCapMbps = mbps;
         if (int.TryParse(WorkersSBox.Text, out var s))
@@ -1307,4 +1311,29 @@ public sealed partial class MainWindow : Window
             RemoteHintText.Text = msg;
     }
 
+
+    private void OnDebugLogsClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var on = DebugLogsCheck.IsChecked == true;
+            _vm.Preferences.DebugLogsEnabled = on;
+            AppLog.DebugEnabled = on;
+            _vm.SavePreferencesOnly();
+            _vm.LogLine("Debug logs " + (on ? "enabled" : "disabled") + " (" + AppLog.LogPath + ")");
+        }
+        catch (Exception ex) { VmLog(ex); }
+    }
+
+    private void OnOpenLogsClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dir = AppLog.LogDirectory;
+            if (dir is null) return;
+            Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", "\"" + dir + "\"") { UseShellExecute = true });
+        }
+        catch (Exception ex) { VmLog(ex); }
+    }
 }
