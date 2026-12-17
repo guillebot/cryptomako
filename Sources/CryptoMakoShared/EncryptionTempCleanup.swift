@@ -16,7 +16,7 @@ public enum EncryptionTempCleanup: Sendable {
     /// files can run for a long time; a few hours avoids racing them.
     public static let minAge: TimeInterval = 6 * 60 * 60
 
-    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "enc-temp")
+    private static let log = CMLog(category: "enc-temp")
 
     private static let uuidPattern =
         #"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"#
@@ -63,7 +63,7 @@ public enum EncryptionTempCleanup: Sendable {
                 options: [.skipsHiddenFiles]
             )
         } catch {
-            log.error(
+            log.error?.error(
                 "enc temp list failed path=\(directory.path, privacy: .private(mask: .hash)) error=\(error.localizedDescription, privacy: .private(mask: .hash))"
             )
             return 0
@@ -85,13 +85,13 @@ public enum EncryptionTempCleanup: Sendable {
                 try fileManager.removeItem(at: url)
                 removed += 1
             } catch {
-                log.error(
+                log.error?.error(
                     "enc temp delete failed name=\(name, privacy: .private(mask: .hash)) error=\(error.localizedDescription, privacy: .private(mask: .hash))"
                 )
             }
         }
         if removed > 0 {
-            log.info("enc temp cleanup removed=\(removed)")
+            log.info?.info("enc temp cleanup removed=\(removed)")
         }
         return removed
     }

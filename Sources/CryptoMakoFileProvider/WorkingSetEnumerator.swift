@@ -138,11 +138,11 @@ actor CapabilityRefresher {
         retryTask = Task.detached {
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             if Task.isCancelled { return }
-            log.notice("capability refresh: re-signalling working set (\(why, privacy: .public))")
+            log.info?.notice("capability refresh: re-signalling working set (\(why, privacy: .public))")
             do {
                 try await NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet)
             } catch {
-                log.error("capability refresh: signalEnumerator failed: \(String(describing: error), privacy: .public)")
+                log.error?.error("capability refresh: signalEnumerator failed: \(LogRedaction.describe(error), privacy: .public)")
             }
         }
     }
@@ -156,7 +156,7 @@ actor CapabilityRefresher {
                   servedPartial: servedPartial
               )
         else { return false }
-        log.notice("capability refresh: snapshot from generation \(self.snapshotGeneration, privacy: .public) is older than request \(requestedGeneration, privacy: .public); recollecting")
+        log.info?.notice("capability refresh: snapshot from generation \(self.snapshotGeneration, privacy: .public) is older than request \(requestedGeneration, privacy: .public); recollecting")
         resetPass()
         snapshot = nil
         return true
@@ -182,13 +182,13 @@ actor CapabilityRefresher {
         guard !collecting, snapshot == nil else { return }
         if let last = lastFailureAt, Date().timeIntervalSince(last) < Self.retryBackoff,
            !CapabilityRefreshPlanner.bypassBackoff(generation: generation, lastFailureGeneration: lastFailureGeneration) {
-            log.notice("capability refresh: backing off after a failure (retry in \(Int(Self.retryBackoff - Date().timeIntervalSince(last)), privacy: .public)s)")
+            log.info?.notice("capability refresh: backing off after a failure (retry in \(Int(Self.retryBackoff - Date().timeIntervalSince(last)), privacy: .public)s)")
             return
         }
         collecting = true
         let domain = self.domain
         let files = self.files
-        log.notice("capability refresh: collecting materialized items (generation \(generation, privacy: .public))")
+        log.info?.notice("capability refresh: collecting materialized items (generation \(generation, privacy: .public))")
         Task.detached {
             do {
                 let started = Date()
@@ -197,14 +197,14 @@ actor CapabilityRefresher {
                 }
                 let snap = RefreshSnapshot(collected: set)
                 await self.finishCollecting(snap, generation: generation, failed: false)
-                log.notice("capability refresh: collected \(snap.itemCount, privacy: .public) item(s) needing update in \(snap.groups.count, privacy: .public) folder(s) (\(Int(Date().timeIntervalSince(started)), privacy: .public)s); signalling working set")
+                log.info?.notice("capability refresh: collected \(snap.itemCount, privacy: .public) item(s) needing update in \(snap.groups.count, privacy: .public) folder(s) (\(Int(Date().timeIntervalSince(started)), privacy: .public)s); signalling working set")
                 do {
                     try await NSFileProviderManager(for: domain)?.signalEnumerator(for: .workingSet)
                 } catch {
-                    log.error("capability refresh: signalEnumerator failed: \(String(describing: error), privacy: .public)")
+                    log.error?.error("capability refresh: signalEnumerator failed: \(LogRedaction.describe(error), privacy: .public)")
                 }
             } catch {
-                log.error("capability refresh: materialized enumeration failed: \(String(describing: error), privacy: .public)")
+                log.error?.error("capability refresh: materialized enumeration failed: \(LogRedaction.describe(error), privacy: .public)")
                 await self.finishCollecting(nil, generation: generation, failed: true)
                 CapabilityRefreshState.update(at: files.capabilityRefresh) { $0.lastStatus = "collect failed: \(error.localizedDescription)"; $0.lastStatusAt = Date() }
             }
@@ -238,7 +238,7 @@ actor CapabilityRefresher {
             pages += 1
             system.append(contentsOf: items)
             if pages % 20 == 0 {
-                log.notice("capability refresh: materialized pages=\(pages, privacy: .public) seen=\(system.count, privacy: .public)")
+                log.info?.notice("capability refresh: materialized pages=\(pages, privacy: .public) seen=\(system.count, privacy: .public)")
             }
             guard let next, !next.rawValue.isEmpty, pages < 100_000 else { break }
             page = next
@@ -247,15 +247,15 @@ actor CapabilityRefresher {
         let revision = FileProviderCapabilitySets.metadataRevision
         let list = st.needsAppScan(revision: revision) ? nil : AppMaterializedList.load(from: files.capabilityItems)
         let set = merge(system: system, appList: list)
-        log.notice("capability refresh: system materialized set pages=\(pages, privacy: .public) seen=\(set.systemSeen, privacy: .public) candidates=\(set.counters.count(.candidate), privacy: .public)")
-        log.notice("capability refresh: system filter: \(set.counters.filterLine, privacy: .public)")
+        log.info?.notice("capability refresh: system materialized set pages=\(pages, privacy: .public) seen=\(set.systemSeen, privacy: .public) candidates=\(set.counters.count(.candidate), privacy: .public)")
+        log.info?.notice("capability refresh: system filter: \(set.counters.filterLine, privacy: .public)")
         for line in set.samples.lines {
-            log.notice("capability refresh: sample \(line, privacy: .public)")
+            log.info?.notice("capability refresh: sample \(line, privacy: .public)")
         }
         if let list {
-            log.notice("capability refresh: app scan (\(list.entries.count, privacy: .public) entries from \(list.createdAt.description, privacy: .public)): \(set.counters.appLine, privacy: .public)")
+            log.info?.notice("capability refresh: app scan (\(list.entries.count, privacy: .public) entries from \(list.createdAt.description, privacy: .public)): \(set.counters.appLine, privacy: .public)")
         } else {
-            log.notice("capability refresh: no app scan list for \(revision, privacy: .public) yet (the app writes one after unlock; that bumps the generation and forces a new pass)")
+            log.info?.notice("capability refresh: no app scan list for \(revision, privacy: .public) yet (the app writes one after unlock; that bumps the generation and forces a new pass)")
         }
         return set
     }
@@ -499,7 +499,7 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
                 startedAt: plan.startedAt
             )
             if result.changed || result.failures > 0 {
-                log.notice("remote changes: \(plan.directories.count, privacy: .public) folder(s) polled, \(result.updated.count, privacy: .public) added/updated, \(result.deleted.count, privacy: .public) deleted, \(result.failures, privacy: .public) listing failure(s)")
+                log.info?.notice("remote changes: \(plan.directories.count, privacy: .public) folder(s) polled, \(result.updated.count, privacy: .public) added/updated, \(result.deleted.count, privacy: .public) deleted, \(result.failures, privacy: .public) listing failure(s)")
             }
             observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(next), moreComing: false)
         }
@@ -521,7 +521,7 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
             // A newer app request (scan list landed / menu) invalidates an older snapshot.
             _ = await refresher.dropIfStale(requestedGeneration: st.requestedGeneration)
             guard let snapshot = await refresher.snapshot else {
-                log.notice("capability refresh: needed (revision \(revision, privacy: .public), done=\(st.completedRevision ?? "none", privacy: .public) gen \(st.completedGeneration, privacy: .public)/\(st.requestedGeneration, privacy: .public)); starting collection")
+                log.info?.notice("capability refresh: needed (revision \(revision, privacy: .public), done=\(st.completedRevision ?? "none", privacy: .public) gen \(st.completedGeneration, privacy: .public)/\(st.requestedGeneration, privacy: .public)); starting collection")
                 await refresher.startCollecting(generation: st.requestedGeneration)
                 observer.finishEnumeratingChanges(upTo: anchor, moreComing: false)
                 return
@@ -534,7 +534,7 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
             do {
                 session = try await index.session()
             } catch {
-                log.error("capability refresh: vault not available in the extension (\(String(describing: error), privacy: .public)); will retry on next signal")
+                log.error?.error("capability refresh: vault not available in the extension (\(LogRedaction.describe(error), privacy: .public)); will retry on next signal")
                 CapabilityRefreshState.update(at: refresher.files.capabilityRefresh) { $0.lastStatus = "waiting: vault locked in Finder extension"; $0.lastStatusAt = Date() }
                 observer.finishEnumeratingChanges(upTo: anchor, moreComing: false)
                 return
@@ -568,7 +568,7 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
                 observer.didUpdate(Array(updated[i..<min(i + 500, updated.count)]))
                 i += 500
             }
-            log.notice("capability refresh: folders \(start, privacy: .public)..<\(end, privacy: .public) of \(snapshot.groups.count, privacy: .public): reported \(updated.count, privacy: .public) update(s) (\(pageCounters.matchLine, privacy: .public)), listing failures \(listFailures, privacy: .public)")
+            log.info?.notice("capability refresh: folders \(start, privacy: .public)..<\(end, privacy: .public) of \(snapshot.groups.count, privacy: .public): reported \(updated.count, privacy: .public) update(s) (\(pageCounters.matchLine, privacy: .public)), listing failures \(listFailures, privacy: .public)")
             if end < snapshot.groups.count {
                 await refresher.markServedPartial()
                 observer.finishEnumeratingChanges(
@@ -581,11 +581,11 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
             let passMatch = await refresher.matchCounters
             let updatedRoot = await refresher.updatedRootInPass
             let failed = await refresher.finishPass()
-            log.notice("capability refresh: pass match totals: \(passMatch.matchLine, privacy: .public)")
+            log.info?.notice("capability refresh: pass match totals: \(passMatch.matchLine, privacy: .public)")
             let retryAnchor = NSFileProviderSyncAnchor(Data("ws-retry|\(Date().timeIntervalSince1970)".utf8))
             if failed {
                 await refresher.noteRetry(generation: generation)
-                log.error("capability refresh: NOT complete — some folders could not be listed; retrying in \(Int(CapabilityRefresher.retryBackoff), privacy: .public)s")
+                log.error?.error("capability refresh: NOT complete — some folders could not be listed; retrying in \(Int(CapabilityRefresher.retryBackoff), privacy: .public)s")
                 CapabilityRefreshState.update(at: refresher.files.capabilityRefresh) { $0.lastStatus = "partial: some folders could not be listed, will retry"; $0.lastStatusAt = Date() }
                 observer.finishEnumeratingChanges(upTo: retryAnchor, moreComing: false)
                 return
@@ -605,14 +605,14 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
             switch outcome {
             case .retry(let why):
                 await refresher.noteRetry(generation: generation)
-                log.error("capability refresh: NOT complete — \(why, privacy: .public) (candidates \(stats.candidates, privacy: .public), updated \(stats.updatedNonRoot, privacy: .public), system seen \(stats.systemSeen, privacy: .public), app \(stats.appMaterialized.map(String.init) ?? "none", privacy: .public)); retrying in \(Int(CapabilityRefresher.retryBackoff), privacy: .public)s or on the next app signal")
+                log.error?.error("capability refresh: NOT complete — \(why, privacy: .public) (candidates \(stats.candidates, privacy: .public), updated \(stats.updatedNonRoot, privacy: .public), system seen \(stats.systemSeen, privacy: .public), app \(stats.appMaterialized.map(String.init) ?? "none", privacy: .public)); retrying in \(Int(CapabilityRefresher.retryBackoff), privacy: .public)s or on the next app signal")
                 CapabilityRefreshState.update(at: refresher.files.capabilityRefresh) { $0.lastStatus = "retrying: \(why)"; $0.lastStatusAt = Date() }
                 observer.finishEnumeratingChanges(upTo: retryAnchor, moreComing: false)
             case .complete(let why):
                 let done = CapabilityRefreshState.update(at: refresher.files.capabilityRefresh) {
                     $0.markCompleted(revision: revision, generation: generation, status: "done: \(why) (system \(stats.systemSeen), app \(stats.appMaterialized.map(String.init) ?? "none"))")
                 }
-                log.notice("capability refresh: pass complete — \(why, privacy: .public) (revision \(revision, privacy: .public), generation \(generation, privacy: .public))")
+                log.info?.notice("capability refresh: pass complete — \(why, privacy: .public) (revision \(revision, privacy: .public), generation \(generation, privacy: .public))")
                 observer.finishEnumeratingChanges(
                     upTo: NSFileProviderSyncAnchor(done.completedAnchor(revision: revision)),
                     moreComing: false

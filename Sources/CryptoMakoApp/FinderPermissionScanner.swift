@@ -4,7 +4,7 @@ import FileProvider
 import Foundation
 import OSLog
 
-private let scanLog = Logger(subsystem: "net.gschimmel.cryptomako", category: "finder-permissions")
+private let scanLog = CMLog(category: "finder-permissions")
 
 /// App-side source for the capability refresh: lists downloaded (non-dataless)
 /// files and listed folders under the CryptoMako Finder location and resolves
@@ -29,7 +29,7 @@ enum FinderPermissionScanner {
             return "could not find the Finder location: \(error.localizedDescription)"
         }
         let started = Date()
-        scanLog.notice("finder permissions: scanning \(root.path, privacy: .private(mask: .hash))")
+        scanLog.info?.notice("finder permissions: scanning \(root.path, privacy: .private(mask: .hash))")
         let found = await walk(root)
         var dirIds: [String: String] = [root.path: NSFileProviderItemIdentifier.rootContainer.rawValue]
         var entries: [AppMaterializedList.Entry] = []
@@ -65,11 +65,11 @@ enum FinderPermissionScanner {
             $0.recordAppScan(count: entries.count, revision: FileProviderCapabilitySets.metadataRevision)
         }
         let secs = Int(Date().timeIntervalSince(started))
-        scanLog.notice("finder permissions: \(fileCount, privacy: .public) downloaded file(s), \(entries.count - fileCount, privacy: .public) folder(s), unresolved \(unresolved, privacy: .public), \(secs, privacy: .public)s; requested generation \(st.requestedGeneration, privacy: .public); signalling working set")
+        scanLog.info?.notice("finder permissions: \(fileCount, privacy: .public) downloaded file(s), \(entries.count - fileCount, privacy: .public) folder(s), unresolved \(unresolved, privacy: .public), \(secs, privacy: .public)s; requested generation \(st.requestedGeneration, privacy: .public); signalling working set")
         do {
             try await manager.signalEnumerator(for: .workingSet)
         } catch {
-            scanLog.error("finder permissions: signalEnumerator failed: \(String(describing: error), privacy: .public)")
+            scanLog.error?.error("finder permissions: signalEnumerator failed: \(LogRedaction.describe(error), privacy: .public)")
         }
         return "found \(fileCount) downloaded file(s) in \(entries.count - fileCount) folder(s)"
     }

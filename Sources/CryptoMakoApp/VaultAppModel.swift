@@ -78,7 +78,7 @@ final class VaultAppModel: ObservableObject {
         Bundle.main.bundleURL.pathExtension == "app"
     }
 
-    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "vaults")
+    private static let log = CMLog(category: "vaults")
 
     // MARK: - Aggregates (menu bar, Backup tab)
 
@@ -137,19 +137,19 @@ final class VaultAppModel: ObservableObject {
             store = loaded
             switch outcome {
             case .migratedLegacyVault:
-                Self.log.notice("migration: single-vault settings became vault #1 (legacy files kept in place)")
+                Self.log.info?.notice("migration: single-vault settings became vault #1 (legacy files kept in place)")
             case .alreadyMigrated, .freshInstall:
                 break
             }
         } catch let unreadable as VaultProfilesStore.UnreadableError {
             // Show why and change nothing: no vaults are loaded, and adding one is refused,
             // so vaults.json is never overwritten while it can't be read.
-            Self.log.error("vaults.json unreadable: \(unreadable.reason, privacy: .public)")
+            Self.log.error?.error("vaults.json unreadable: \(unreadable.reason, privacy: .public)")
             vaultsFileUnreadable = true
             detail = unreadable.errorDescription ?? unreadable.reason
         } catch {
             // Never lose the single vault: run it from the legacy settings without vaults.json.
-            Self.log.error("migration: could not write vaults.json: \(error.localizedDescription, privacy: .public)")
+            Self.log.error?.error("migration: could not write vaults.json: \(LogRedaction.describe(error), privacy: .public)")
             if let legacy = VaultSettings.load(), legacy.hasAnyConnectionValue {
                 store = VaultProfilesStore(profiles: [VaultProfile(
                     name: VaultProfilesStore.legacyDomainDisplayName, settings: legacy, usesLegacyStorage: true
@@ -200,7 +200,7 @@ final class VaultAppModel: ObservableObject {
         {
             vault.adoptDomainIdentifier(id)
             try? persistProfiles()
-            Self.log.notice("migration: vault #1 keeps its existing Finder domain")
+            Self.log.info?.notice("migration: vault #1 keeps its existing Finder domain")
         }
     }
 
@@ -751,7 +751,7 @@ final class VaultAppModel: ObservableObject {
         func refuse(_ reason: String) {
             detail = reason
             backupStartError = BackupStartGate.startFailedMessage(reason, isSyncMode: isSyncMode)
-            Self.backupStartLog.error("backup start refused: \(reason, privacy: .public)")
+            Self.backupStartLog.error?.error("backup start refused: \(reason, privacy: .public)")
         }
         if backupSync.isRunning || !pendingBackupGroups.isEmpty {
             refuse(BackupStartGate.disabledReason(
@@ -812,7 +812,7 @@ final class VaultAppModel: ObservableObject {
         pendingBackupGroups = runnable.map { g in
             (g.vaultID, g.sources.compactMap { s in backupSources.first { $0.id == s.id } })
         }
-        Self.backupStartLog.info("backup start groups=\(runnable.count, privacy: .public) mode=\(isSyncMode ? "sync" : "backup", privacy: .public)")
+        Self.backupStartLog.info?.info("backup start groups=\(runnable.count, privacy: .public) mode=\(isSyncMode ? "sync" : "backup", privacy: .public)")
         runNextBackupGroup()
     }
 
@@ -855,7 +855,7 @@ final class VaultAppModel: ObservableObject {
         watchBackupSyncForFinderRefresh(vault: vault, token: token)
     }
 
-    nonisolated private static let backupStartLog = Logger(subsystem: "net.gschimmel.cryptomako", category: "backup-start")
+    nonisolated private static let backupStartLog = CMLog(category: "backup-start")
 
     func clearBackupStartError() {
         backupStartError = ""

@@ -64,7 +64,7 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
                 // Always a fresh S3 listing: never serve a folder from an older cache.
                 await index.invalidateListing()
                 let nodes = try await index.children(of: dirId)
-                log.info("enumerate dirId=\(dirId, privacy: .private(mask: .hash)) count=\(nodes.count)")
+                log.info?.info("enumerate dirId=\(dirId, privacy: .private(mask: .hash)) count=\(nodes.count)")
                 let items = Self.items(for: nodes, dirId: dirId, containerIdentifier: containerIdentifier)
                 observer.didEnumerate(items)
                 // This is now exactly what the system has for this folder: remote
@@ -72,7 +72,7 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
                 await tracker.recordEnumeration(dirId: dirId, containerId: containerIdentifier, items: items)
                 observer.finishEnumerating(upTo: nil)
             } catch {
-                log.error("enumerate failed dirId=\(dirId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private(mask: .hash))")
+                log.error?.error("enumerate failed dirId=\(dirId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private(mask: .hash))")
                 observer.finishEnumeratingWithError(error)
             }
         }
@@ -99,7 +99,7 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
                 await tracker.recordEnumeration(dirId: dirId, containerId: containerIdentifier, items: items)
                 observer.finishEnumeratingChanges(upTo: Self.makeAnchor(), moreComing: false)
             } catch {
-                log.error(
+                log.error?.error(
                     "enumerateChanges failed dirId=\(dirId, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private(mask: .hash))"
                 )
                 observer.finishEnumeratingWithError(error)

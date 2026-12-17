@@ -270,6 +270,7 @@ Canonical mark (all platforms): [`docs/assets/brand/`](docs/assets/brand/) — a
 | [docs/30-m2-file-provider.md](docs/30-m2-file-provider.md) | Finder extension |
 | [docs/40-m3-writes.md](docs/40-m3-writes.md) | Writes + Cryptomator health check |
 | [docs/50-security.md](docs/50-security.md) | Secrets, logging, threat model |
+| [docs/logging.md](docs/logging.md) | Log level setting (all platforms), what may be logged |
 | [docs/60-backup-fuse-rclone.md](docs/60-backup-fuse-rclone.md) | Backup Sync vs Finder |
 | [docs/architecture/overview.md](docs/architecture/overview.md) | Modules, unlock, listing |
 | [linux/README.md](linux/README.md) | Linux CLI / FUSE / `.deb` |

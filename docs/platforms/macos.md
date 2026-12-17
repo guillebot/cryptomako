@@ -77,3 +77,11 @@ the vault's Finder location is registered with a name ending in `.noindex`, so
 Spotlight does not index the vault or anything inside it. Finder shows the
 `.noindex` suffix in the location name. Turning it off restores the normal
 name. Nothing in the bucket changes.
+
+## Logging (next release after 1.2.13)
+
+**Settings → Logging** has a **Write diagnostic logs** switch and a **Level** picker (Errors, Warnings, Info, Debug). The default is Warnings. The setting is stored as `logLevel` in the app-group `app-preferences.json`. The app, the Finder (File Provider) extension, the Sync volume and the CLI read it live, so a change applies within about 2 seconds without relaunching anything.
+
+Entries go to the macOS unified log under subsystem `net.gschimmel.cryptomako`. You can view them in Console or with `log stream --predicate 'subsystem == "net.gschimmel.cryptomako"' --level debug`. **Export Logs…** saves the last 24 hours to a text file you choose, and **Open Console** opens Console. File names, paths, keys, tokens and passwords are not logged in the clear at any level. Private values show as `<private>` or a hash, including in exports.
+
+The shared contract for all platforms is in [../logging.md](../logging.md).

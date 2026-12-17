@@ -36,7 +36,7 @@ enum SMBBackupMount {
         }
     }
 
-    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "smb-backup")
+    private static let log = CMLog(category: "smb-backup")
 
     /// How long to wait for `/Volumes` after opening `smb://` via the system UI.
     private static let systemConnectPollTimeout: TimeInterval = 75
@@ -83,13 +83,13 @@ enum SMBBackupMount {
             let kept = URL(fileURLWithPath: source.path, isDirectory: true)
             source.bookmarkData = makeBookmark(for: kept) ?? source.bookmarkData
             source.smbURL = smb
-            log.info("SMB remounted \(smb, privacy: .private(mask: .hash)); kept path \(kept.path, privacy: .private(mask: .hash))")
+            log.info?.info("SMB remounted \(smb, privacy: .private(mask: .hash)); kept path \(kept.path, privacy: .private(mask: .hash))")
             return kept
         }
         source.path = mounted.path
         source.smbURL = smb
         source.bookmarkData = makeBookmark(for: mounted) ?? source.bookmarkData
-        log.info("SMB mounted \(smb, privacy: .private(mask: .hash)) → \(mounted.path, privacy: .private(mask: .hash))")
+        log.info?.info("SMB mounted \(smb, privacy: .private(mask: .hash)) → \(mounted.path, privacy: .private(mask: .hash))")
         return mounted
     }
 
@@ -104,7 +104,7 @@ enum SMBBackupMount {
         let normalized = try SMBSourceURL.normalize(smbURLString)
 
         if let existing = findExistingMount(forSMBURL: normalized) {
-            log.info("SMB already mounted \(normalized, privacy: .private(mask: .hash)) → \(existing.path, privacy: .private(mask: .hash))")
+            log.info?.info("SMB already mounted \(normalized, privacy: .private(mask: .hash)) → \(existing.path, privacy: .private(mask: .hash))")
             return existing
         }
 
@@ -121,7 +121,7 @@ enum SMBBackupMount {
             )
         } catch {
             lastError = error
-            log.info("NetFS NoUI mount failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
+            log.info?.info("NetFS NoUI mount failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
         }
 
         if allowSystemUI {
@@ -135,7 +135,7 @@ enum SMBBackupMount {
                 )
             } catch {
                 lastError = error
-                log.info("NetFS AllowUI mount failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
+                log.info?.info("NetFS AllowUI mount failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
             }
 
             // 3) Open smb:// via Finder/system Connect UI, then poll /Volumes (bounded timeout).
@@ -146,7 +146,7 @@ enum SMBBackupMount {
                 )
             } catch {
                 lastError = error
-                log.info("System connect poll failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
+                log.info?.info("System connect poll failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
             }
         }
 
@@ -261,7 +261,7 @@ enum SMBBackupMount {
             volumeRootPath: mounted.path,
             resolveSymlinks: true
         ) else {
-            log.error("SMB folder picker rejected path outside mounted volume")
+            log.error?.error("SMB folder picker rejected path outside mounted volume")
             return nil
         }
         return url
@@ -436,7 +436,7 @@ enum SMBBackupMount {
         }
 
         let openURL = connectURL(normalized: normalized, username: username)
-        log.info("Opening system SMB connect UI for \(openURL.absoluteString, privacy: .private(mask: .hash))")
+        log.info?.info("Opening system SMB connect UI for \(openURL.absoluteString, privacy: .private(mask: .hash))")
         let opened = NSWorkspace.shared.open(openURL)
         if !opened {
             throw MountError.mountFailed(
@@ -447,7 +447,7 @@ enum SMBBackupMount {
         let deadline = Date().addingTimeInterval(systemConnectPollTimeout)
         while Date() < deadline {
             if let existing = findExistingMount(forSMBURL: normalized) {
-                log.info("System connect mounted \(normalized, privacy: .private(mask: .hash)) → \(existing.path, privacy: .private(mask: .hash))")
+                log.info?.info("System connect mounted \(normalized, privacy: .private(mask: .hash)) → \(existing.path, privacy: .private(mask: .hash))")
                 return existing
             }
             Thread.sleep(forTimeInterval: systemConnectPollInterval)

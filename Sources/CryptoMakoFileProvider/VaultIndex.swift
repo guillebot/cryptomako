@@ -8,7 +8,7 @@ import OSLog
 /// The extension has no console of its own; `log stream --predicate
 /// 'subsystem == "net.gschimmel.cryptomako"'` is the only practical way to see
 /// why an unlock failed, since every failure has to surface as `notAuthenticated`.
-let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "fileprovider")
+let log = CMLog(category: "fileprovider")
 
 /// Owns the unlocked `VaultSession` and a `DirectoryIndex` for **one** File
 /// Provider domain. Each domain is one vault (`VaultProfile`, found by domain
@@ -40,7 +40,7 @@ actor VaultIndex {
         let unlocked = try await unlock()
         // The app may have locked while we were unlocking: re-check before caching.
         guard VaultLockState.cachedSessionValid(cachedToken: state.token, current: VaultLockState.load(from: resolve().files.lockState)) else {
-            log.notice("vault locked in the app during extension unlock; refusing")
+            log.info?.notice("vault locked in the app during extension unlock; refusing")
             throw NSFileProviderError(.notAuthenticated)
         }
         cachedSession = unlocked
@@ -77,7 +77,7 @@ actor VaultIndex {
         let state = resolved.known ? VaultLockState.load(from: resolved.files.lockState) : nil
         guard VaultLockState.extensionMayServe(state), let state else {
             if cachedSession != nil {
-                log.notice("vault locked in the app; dropping cached extension session")
+                log.info?.notice("vault locked in the app; dropping cached extension session")
             }
             cachedSession = nil
             cachedToken = nil
@@ -127,7 +127,7 @@ actor VaultIndex {
         guard let value = try? CredentialStore.readSharedOrLocal(account: account),
               !value.isEmpty
         else {
-            log.error("no vault password available")
+            log.error?.error("no vault password available")
             throw NSFileProviderError(.notAuthenticated)
         }
         return value
@@ -136,7 +136,7 @@ actor VaultIndex {
     private func unlock() async throws -> VaultSession {
         let resolved = resolve()
         guard resolved.known, let settings = resolved.settings else {
-            log.error("no vault claims this Finder domain; refusing")
+            log.error?.error("no vault claims this Finder domain; refusing")
             throw NSFileProviderError(.notAuthenticated)
         }
         let password = try vaultPassword(account: resolved.files.passwordAccount)
@@ -144,19 +144,19 @@ actor VaultIndex {
         // Product File Provider is remote-only. Local mode is for CLI/tests — mounting
         // a local vault would encourage CloudStorage materialization as if it were the vault.
         if settings.isLocal {
-            log.error("File Provider refuses Local storage mode (remote-only product)")
+            log.error?.error("File Provider refuses Local storage mode (remote-only product)")
             throw NSFileProviderError(.notAuthenticated)
         }
 
         guard settings.isComplete, let endpoint = URL(string: settings.endpoint) else {
-            log.error("settings incomplete for S3")
+            log.error?.error("settings incomplete for S3")
             throw NSFileProviderError(.notAuthenticated)
         }
         let secretKey: String
         do {
             secretKey = try CredentialStore.readSharedOrLocal(account: resolved.files.secretKeyAccount)
         } catch {
-            log.error("no S3 secret key available")
+            log.error?.error("no S3 secret key available")
             throw NSFileProviderError(.notAuthenticated)
         }
         let netPrefs = AppPreferences.load()
@@ -185,7 +185,7 @@ actor VaultIndex {
         do {
             session = try await VaultSession.unlock(location: location, passphrase: password, store: store)
         } catch {
-            log.error("S3 unlock failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
+            log.error?.error("S3 unlock failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
             throw NSFileProviderError(.notAuthenticated)
         }
         // The domain identifier is `cryptomako.<jti>`: never serve a different vault
@@ -193,7 +193,7 @@ actor VaultIndex {
         guard let jti = session.config.jti,
               AppIdentifiers.domainIdentifier(jti: jti) == domainIdentifier
         else {
-            log.error("vault id does not match this Finder domain; refusing")
+            log.error?.error("vault id does not match this Finder domain; refusing")
             try? await store.shutdown()
             throw NSFileProviderError(.notAuthenticated)
         }

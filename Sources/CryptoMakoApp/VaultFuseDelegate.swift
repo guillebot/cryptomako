@@ -7,7 +7,7 @@ import OSLog
 /// Cleartext vault filesystem for backup/sync tools (rclone).
 /// Implements CryptoMakoVaultFS (ObjC protocol); GM* types stay in CryptoMakoFuseHost.m.
 final class VaultFuseDelegate: NSObject, CryptoMakoVaultFS {
-    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "fuse")
+    private static let log = CMLog(category: "fuse")
     private let bridge: VaultFuseBridge
     private let openFiles = NSLock()
     private var states: [ObjectIdentifier: OpenState] = [:]
@@ -154,7 +154,7 @@ final class VaultFuseDelegate: NSObject, CryptoMakoVaultFS {
         }
         do { try commitIfNeeded(state) }
         catch {
-            Self.log.error("FUSE flush failed for \(path, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private(mask: .hash))")
+            Self.log.error?.error("FUSE flush failed for \(path, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private(mask: .hash))")
         }
     }
 
@@ -266,7 +266,7 @@ final class VaultFuseDelegate: NSObject, CryptoMakoVaultFS {
             state.eTag = written.eTag
             state.isNew = false
         } catch VaultError.conflict {
-            Self.log.notice("FUSE commit conflict for \(name, privacy: .private(mask: .hash)); saving a conflict copy")
+            Self.log.info?.notice("FUSE commit conflict for \(name, privacy: .private(mask: .hash)); saving a conflict copy")
             let copy = try bridge.call {
                 try await $0.saveConflictCopy(parentDirId: parentId, originalName: name, contentsURL: state.tempURL)
             }

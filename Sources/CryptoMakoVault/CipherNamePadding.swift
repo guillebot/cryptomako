@@ -1,3 +1,4 @@
+import CryptoMakoShared
 import Foundation
 import os
 
@@ -5,7 +6,7 @@ import os
 /// Windows CryptoMako (before 1.2.7) wrote them without padding, e.g.
 /// "3J-eFA2amSk9v6sUF8kqxP4w1T4v9LY.c9r". Readers accept both; writers keep padding.
 public enum CipherNamePadding {
-    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "vault")
+    private static let log = CMLog(category: "vault")
 
     /// Re-pads a base64url string (without ".c9r") to a multiple of 4 with "=".
     public static func padded(_ bare: String) -> String {
@@ -47,7 +48,7 @@ public enum CipherNamePadding {
             }
             let kept = out[i]
             let keepNew = (node.modified ?? .distantPast) > (kept.modified ?? .distantPast)
-            log.notice("Duplicate encrypted names for one file (padded and unpadded): showing \(keepNew ? node.ciphertextKey : kept.ciphertextKey, privacy: .public), hiding \(keepNew ? kept.ciphertextKey : node.ciphertextKey, privacy: .public)")
+            log.info?.notice("Duplicate encrypted names for one file (padded and unpadded): showing \(keepNew ? node.ciphertextKey : kept.ciphertextKey, privacy: .public), hiding \(keepNew ? kept.ciphertextKey : node.ciphertextKey, privacy: .public)")
             if keepNew {
                 var winner = node
                 var loser = kept

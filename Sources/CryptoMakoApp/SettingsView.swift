@@ -15,6 +15,7 @@ struct SettingsView: View {
     @State private var enabledDefaultDirs: Set<String> = []
     @State private var ready = false
     @State private var checkingUpdates = false
+    @State private var exportingLogs = false
 
     private let defaultDirCatalog = BackupSyncExcludes.defaultDirectoryNames.sorted()
     private let defaultFileCatalog = BackupSyncExcludes.defaultFileNames.sorted()
@@ -26,7 +27,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("Settings")
                         .appFont(.title2, weight: .semibold)
-                    Text("Text size, network, Backup/Sync mode, Sync workers & bandwidth, path excludes, and About. Vault endpoint / bucket / password stay on the Vault tab. Changes save automatically.")
+                    Text("Text size, network, Backup/Sync mode, Sync workers & bandwidth, path excludes, logging, and About. Vault endpoint / bucket / password stay on the Vault tab. Changes save automatically.")
                         .appFont(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -45,6 +46,7 @@ struct SettingsView: View {
                     excludesSection
                         .id(VaultAppModel.SettingsSection.excludes)
                     finderStorageSection
+                    loggingSection
 
                     if !statusMessage.isEmpty {
                         Text(statusMessage)
@@ -105,6 +107,51 @@ struct SettingsView: View {
                     .appFont(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: - Logging
+
+    /// Shared contract (docs/logging.md): prefs key logLevel, default warning, read live
+    /// by the app, the File Provider extension and the Sync volume.
+    private var loggingSection: some View {
+        GroupBox("Logging") {
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("Write diagnostic logs", isOn: Binding(
+                    get: { prefs.logLevel != .off },
+                    set: { prefs.logLevel = $0 ? .defaultLevel : .off }
+                ))
+                Picker("Level", selection: Binding(
+                    get: { prefs.logLevel == .off ? LogLevel.defaultLevel : prefs.logLevel },
+                    set: { prefs.logLevel = $0 }
+                )) {
+                    ForEach(LogLevel.selectable, id: \.self) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(prefs.logLevel == .off)
+                Text("Logs go to the macOS unified log (Console, subsystem net.gschimmel.cryptomako). Warnings is the default; Debug is for troubleshooting. File names, paths, keys, tokens and passwords are never written in the clear at any level. The app, Finder integration and the Sync volume pick up a change within a few seconds.")
+                    .appFont(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button(exportingLogs ? "Exporting…" : "Export Logs…") {
+                        exportingLogs = true
+                        Task { @MainActor in
+                            let message = await LogExporter.exportWithSavePanel()
+                            if !message.isEmpty { statusMessage = message }
+                            exportingLogs = false
+                        }
+                    }
+                    .disabled(exportingLogs)
+                    Button("Open Console") {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Console.app"))
+                    }
+                }
             }
             .padding(4)
             .frame(maxWidth: .infinity, alignment: .leading)

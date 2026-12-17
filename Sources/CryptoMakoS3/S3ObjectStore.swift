@@ -1,4 +1,5 @@
 import CryptoKit
+import CryptoMakoLogging
 import Foundation
 import Darwin
 import OSLog
@@ -182,7 +183,7 @@ public final class S3ObjectStore: ObjectStore {
     }
 
 
-    private static let putLog = Logger(subsystem: "net.gschimmel.cryptomako", category: "s3-put")
+    private static let putLog = CMLog(category: "s3-put")
     /// Attempts for a single PUT (1 initial + retries). Transient WireGuard/MinIO drops
     /// (-1005 mid-body) are common; fail-closed only after these are exhausted.
     private static let maxPutAttempts = 5
@@ -236,7 +237,7 @@ public final class S3ObjectStore: ObjectStore {
             do {
                 try await operation()
                 if attempt > 1 {
-                    Self.putLog.info("S3 PUT succeeded after retry key=\(key, privacy: .private(mask: .hash)) attempts=\(attempt)")
+                    Self.putLog.info?.info("S3 PUT succeeded after retry key=\(key, privacy: .private(mask: .hash)) attempts=\(attempt)")
                 }
                 return
             } catch is CancellationError {
@@ -254,7 +255,7 @@ public final class S3ObjectStore: ObjectStore {
                 let willRetry = transient && attempt < Self.maxPutAttempts
                 if willRetry {
                     let delay = putBackoffNanoseconds(attempt: attempt)
-                    Self.putLog.warning(
+                    Self.putLog.warning?.warning(
                         "S3 PUT transient failure key=\(key, privacy: .private(mask: .hash)) attempt=\(attempt)/\(Self.maxPutAttempts) error=\(self.describe(error), privacy: .private(mask: .hash)) backoffMs=\(delay / 1_000_000)"
                     )
                     try await Task.sleep(nanoseconds: delay)
@@ -334,7 +335,7 @@ public final class S3ObjectStore: ObjectStore {
             return try await putFile(key: key, fileURL: fileURL, headers: headers)
         } catch ObjectStoreError.transport(let message) where Self.rejectsConditionalHeaders(message) {
             conditionalUnsupported.withLock { $0 = true }
-            Self.putLog.notice("S3 provider rejects conditional uploads; checking the ETag with HEAD before each upload instead")
+            Self.putLog.info?.notice("S3 provider rejects conditional uploads; checking the ETag with HEAD before each upload instead")
             try await checkByHead(key: key, condition: condition)
             return try await putFile(key: key, fileURL: fileURL, headers: [:])
         }
@@ -386,7 +387,7 @@ public final class S3ObjectStore: ObjectStore {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            Self.putLog.notice("server-side copy unavailable (\(error.localizedDescription, privacy: .private(mask: .hash))); copying through the app")
+            Self.putLog.info?.notice("server-side copy unavailable (\(error.localizedDescription, privacy: .private(mask: .hash))); copying through the app")
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("cryptomako-copy-\(UUID().uuidString).c9r")
             defer { try? FileManager.default.removeItem(at: tmp) }
             try await getObject(key: source, to: tmp)
