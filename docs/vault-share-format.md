@@ -41,6 +41,9 @@ UTF-8, a single object:
 | secretAccessKey | string | no | "" |
 | vaultPassword | string | no | "" |
 
+- "endpoint" must be an `https://` URL with a host and without a user name or
+  password. Every CryptoMako client refuses other endpoints when it connects,
+  and readers should reject them at import.
 - **Unknown keys are ignored** on read.
 - Key order is not significant. Writers may sort keys.
 - "pathStyle": false (virtual-hosted-style URLs) is carried in the string. The
