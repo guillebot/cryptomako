@@ -12,14 +12,23 @@ let package = Package(
         .library(name: "CryptoMakoVault", targets: ["CryptoMakoVault"]),
         .library(name: "CryptoMakoS3", targets: ["CryptoMakoS3"]),
         .library(name: "CryptoMakoShared", targets: ["CryptoMakoShared"]),
+        .library(name: "CryptoMakoLogging", targets: ["CryptoMakoLogging"]),
     ],
     dependencies: [
         .package(url: "https://github.com/cryptomator/cryptolib-swift.git", .upToNextMinor(from: "1.1.0")),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.5.0"),
     ],
     targets: [
+        // Shared log-level switch (prefs key logLevel) and redaction; no dependencies.
+        .target(
+            name: "CryptoMakoLogging",
+            swiftSettings: [
+                .enableUpcomingFeature("StrictConcurrency"),
+            ]
+        ),
         .target(
             name: "CryptoMakoS3",
+            dependencies: ["CryptoMakoLogging"],
             // Already warning-clean; fail the build if new noise lands here.
             swiftSettings: [
                 .unsafeFlags(["-warnings-as-errors"]),
@@ -27,6 +36,7 @@ let package = Package(
         ),
         .target(
             name: "CryptoMakoShared",
+            dependencies: ["CryptoMakoLogging"],
             swiftSettings: [
                 .enableUpcomingFeature("StrictConcurrency"),
             ]
@@ -66,6 +76,7 @@ let package = Package(
                 "CryptoMakoVault",
                 "CryptoMakoS3",
                 "CryptoMakoShared",
+                "CryptoMakoLogging",
                 // Working-set refresh mapping (metadata-only update rules).
                 "CryptoMakoFileProvider",
             ]

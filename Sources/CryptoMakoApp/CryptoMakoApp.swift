@@ -269,7 +269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 final class ActivationPolicyController {
     static let shared = ActivationPolicyController()
-    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "activation-policy")
+    private static let log = CMLog(category: "activation-policy")
 
     private var observers: [NSObjectProtocol] = []
     private var reconcileScheduled = false
@@ -351,7 +351,7 @@ final class ActivationPolicyController {
     private func apply(_ mode: AppActivationMode) {
         let policy: NSApplication.ActivationPolicy = mode == .regular ? .regular : .accessory
         guard NSApp.activationPolicy() != policy else { return }
-        Self.log.info("Activation policy -> \(mode == .regular ? "regular" : "accessory", privacy: .public)")
+        Self.log.info?.info("Activation policy -> \(mode == .regular ? "regular" : "accessory", privacy: .public)")
         NSApp.setActivationPolicy(policy)
         if mode == .regular, let icon = BrandIcon.image {
             // Re-assert after the switch so the Dock tile shows the brand icon.
@@ -388,7 +388,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     /// Pinned so edits to the scene's root modifier chain no longer orphan the saved frame.
     static let frameAutosaveName = "CryptoMakoMainWindow"
 
-    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "main-window")
+    private static let log = CMLog(category: "main-window")
 
     private weak var window: NSWindow?
     private var occlusionObserver: NSObjectProtocol?
@@ -421,7 +421,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         if bringToFront() { return }
         DispatchQueue.main.async { [self] in
             if bringToFront() { return }
-            Self.log.error("No main window to show; keeping regular activation policy for Dock reopen")
+            Self.log.error?.error("No main window to show; keeping regular activation policy for Dock reopen")
             ActivationPolicyController.shared.awaitWindow()
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -521,7 +521,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
                 _ = window.setFrameUsingName(derived)
             }
             if !window.setFrameAutosaveName(pinned) {
-                Self.log.error("Could not pin frame autosave name")
+                Self.log.error?.error("Could not pin frame autosave name")
             }
             if hasPinnedFrame {
                 _ = window.setFrameUsingName(pinned)
@@ -534,7 +534,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             mainScreen: screens.first
         )
         if validated != window.frame {
-            Self.log.info("Corrected restored main window frame")
+            Self.log.info?.info("Corrected restored main window frame")
             window.setFrame(validated, display: true)
         }
         window.saveFrame(usingName: window.frameAutosaveName)

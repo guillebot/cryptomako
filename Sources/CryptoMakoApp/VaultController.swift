@@ -179,7 +179,7 @@ final class VaultController: ObservableObject, Identifiable {
     private(set) var activeSession: VaultSession?
     private var activeStore: (any ObjectStore)?
 
-    static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "vault")
+    static let log = CMLog(category: "vault")
 
     init(profile: VaultProfile, app: VaultAppModel?) {
         self.id = profile.id
@@ -399,7 +399,7 @@ final class VaultController: ObservableObject, Identifiable {
         Task {
             let swept = FuseTempFiles.sweep()
             if swept > 0 {
-                Self.log.notice("lock: removed \(swept, privacy: .public) FUSE temp file(s)")
+                Self.log.info?.notice("lock: removed \(swept, privacy: .public) FUSE temp file(s)")
             }
             if let storeToClose, let s3 = storeToClose as? S3ObjectStore {
                 try? await s3.shutdown()
@@ -458,7 +458,7 @@ final class VaultController: ObservableObject, Identifiable {
             detail = "Locked without removing from this Mac. " + Self.lockFinderNote
             await disconnectFinder(waitForRemoteIdle: false)
         case .lockedRemovalFailed(let why):
-            Self.log.error("lock: removing the domain failed: \(why, privacy: .public)")
+            Self.log.error?.error("lock: removing the domain failed: \(LogRedaction.scrub(why), privacy: .public)")
             detail = "Locked, but removing \(name) from this Mac failed (\(why)). Finder is disconnected instead."
             await disconnectFinder(waitForRemoteIdle: false)
         }
@@ -490,7 +490,7 @@ final class VaultController: ObservableObject, Identifiable {
                 try await manager.waitForStabilization()
             } catch {
                 // Disconnected or unsupported: nothing more will sync; removal preserves dirty data.
-                Self.log.notice("lock: waitForStabilization: \(error.localizedDescription, privacy: .public)")
+                Self.log.info?.notice("lock: waitForStabilization: \(LogRedaction.describe(error), privacy: .public)")
             }
         }
         return settled ? 0 : max(TransferMetrics.load(vaultID: id).inFlight, 1)
@@ -580,7 +580,7 @@ final class VaultController: ObservableObject, Identifiable {
         let othersBusy = TransferMetrics.load().inFlight > 0
             || (app.map { a in a.vaults.contains { a.isBackupRunning(into: $0.id) } } ?? false)
         let swept = NoTracesTempFiles.sweep(othersBusy: othersBusy) + FuseTempFiles.sweep()
-        if swept > 0 { Self.log.notice("no traces: removed \(swept, privacy: .public) temp file(s)") }
+        if swept > 0 { Self.log.info?.notice("no traces: removed \(swept, privacy: .public) temp file(s)") }
         Self.resetQuickLookThumbnails()
         listingLines = []
         finderURL = nil
@@ -599,7 +599,7 @@ final class VaultController: ObservableObject, Identifiable {
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         do { try p.run() } catch {
-            log.error("no traces: qlmanage -r cache failed: \(error.localizedDescription, privacy: .public)")
+            log.error?.error("no traces: qlmanage -r cache failed: \(LogRedaction.describe(error), privacy: .public)")
         }
     }
 
@@ -637,7 +637,7 @@ final class VaultController: ObservableObject, Identifiable {
               mine.displayName != domainDisplayName
         else { return }
         if let why = finderRenameBlocker {
-            Self.log.notice("\(reason, privacy: .public): Finder keeps \(mine.displayName, privacy: .public) for now: \(why, privacy: .public)")
+            Self.log.info?.notice("\(reason, privacy: .public): Finder keeps \(mine.displayName, privacy: .public) for now: \(why, privacy: .public)")
             detail = "Saved. Finder renames this vault's location when uploads finish; unlock or mount again later to apply it."
             return
         }
@@ -650,7 +650,7 @@ final class VaultController: ObservableObject, Identifiable {
                     : "Shown in Spotlight again. Finder → Locations → \(domainDisplayName)."
             }
         } catch {
-            Self.log.error("\(reason, privacy: .public): re-adding the domain failed: \(error.localizedDescription, privacy: .public)")
+            Self.log.error?.error("\(reason, privacy: .public): re-adding the domain failed: \(LogRedaction.describe(error), privacy: .public)")
             if reason == "spotlight" {
                 detail = "Saved, but Finder couldn't rename this vault's location: \(error.localizedDescription)"
             }
@@ -664,7 +664,7 @@ final class VaultController: ObservableObject, Identifiable {
         if waitForRemoteIdle {
             let drained = await TransferMetrics.waitUntilIdle(vaultID: id, timeoutSeconds: 45, quietSeconds: 0.75) { _ in }
             if !drained {
-                Self.log.notice("lock: uploads still in flight after 45s; disconnecting anyway (they resume after Unlock)")
+                Self.log.info?.notice("lock: uploads still in flight after 45s; disconnecting anyway (they resume after Unlock)")
             }
         }
         guard let domainID = domainIdentifier,
@@ -682,7 +682,7 @@ final class VaultController: ObservableObject, Identifiable {
             }
         }
         if !failures.isEmpty {
-            Self.log.error("lock: Finder disconnect failed: \(failures.joined(separator: "; "), privacy: .public)")
+            Self.log.error?.error("lock: Finder disconnect failed: \(LogRedaction.scrub(failures.joined(separator: "; ")), privacy: .public)")
             if status == .locked {
                 detail = "Locked, but Finder did not disconnect (\(failures.joined(separator: "; "))). CryptoMako still refuses to open files until you unlock."
             }
@@ -702,7 +702,7 @@ final class VaultController: ObservableObject, Identifiable {
                 try await manager.reconnect()
                 reconnected = true
             } catch {
-                Self.log.error("unlock: Finder reconnect failed: \(error.localizedDescription, privacy: .public)")
+                Self.log.error?.error("unlock: Finder reconnect failed: \(LogRedaction.describe(error), privacy: .public)")
             }
         }
         return reconnected
@@ -893,7 +893,7 @@ final class VaultController: ObservableObject, Identifiable {
             if let newDomainID, newDomainID != previousDomainID {
                 domainIdentifier = newDomainID
                 if let previousDomainID {
-                    Self.log.notice("unlock: vault id changed; previous Finder domain left disconnected")
+                    Self.log.info?.notice("unlock: vault id changed; previous Finder domain left disconnected")
                     Task { await Self.disconnect(domainID: previousDomainID, reason: "This Finder location belongs to a vault that is no longer configured here.") }
                 }
             }
@@ -918,7 +918,7 @@ final class VaultController: ObservableObject, Identifiable {
             activeStore = store
             // Let the File Provider extension serve this vault again (new token).
             if VaultLockState.markUnlocked(at: files.lockState) == nil {
-                Self.log.error("unlock: could not write the app-group lock state; Finder stays locked")
+                Self.log.error?.error("unlock: could not write the app-group lock state; Finder stays locked")
             }
             if let previousStore, let s3 = previousStore as? S3ObjectStore {
                 try? await s3.shutdown()
@@ -1066,14 +1066,14 @@ final class VaultController: ObservableObject, Identifiable {
               mine.displayName != domainDisplayName
         else { return }
         if let why = finderRenameBlocker {
-            Self.log.notice("rename: Finder keeps \(mine.displayName, privacy: .public) for now: \(why, privacy: .public)")
+            Self.log.info?.notice("rename: Finder keeps \(mine.displayName, privacy: .public) for now: \(why, privacy: .public)")
             return
         }
         do {
             try await NSFileProviderManager.add(domain)
             await refreshMountState()
         } catch {
-            Self.log.error("rename: re-adding the domain failed: \(error.localizedDescription, privacy: .public)")
+            Self.log.error?.error("rename: re-adding the domain failed: \(LogRedaction.describe(error), privacy: .public)")
         }
     }
 
@@ -1315,7 +1315,7 @@ final class VaultController: ObservableObject, Identifiable {
             detail = "\(what). Finder → Locations → \(newShown)."
             return .renamed
         } catch {
-            Self.log.error("rename: re-adding the domain failed: \(error.localizedDescription, privacy: .public)")
+            Self.log.error?.error("rename: re-adding the domain failed: \(LogRedaction.describe(error), privacy: .public)")
             detail = "\(what), but Finder still shows \(oldShown)."
             return .finderKeptOldName(error.localizedDescription)
         }
@@ -1491,11 +1491,11 @@ final class VaultController: ObservableObject, Identifiable {
         }
         do {
             let folder = try await VaultKeyBackup.write(store: store, location: location, vaultName: name, into: parent)
-            Self.log.notice("key backup: saved for vault \(self.id, privacy: .public)")
+            Self.log.info?.notice("key backup: saved for vault \(self.id, privacy: .public)")
             detail = "Saved the vault key files of \(name) to \(folder.lastPathComponent)."
             return .saved(folder)
         } catch {
-            Self.log.error("key backup failed: \(error.localizedDescription, privacy: .public)")
+            Self.log.error?.error("key backup failed: \(LogRedaction.describe(error), privacy: .public)")
             return .failed(error.localizedDescription)
         }
     }

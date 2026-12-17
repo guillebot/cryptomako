@@ -19,7 +19,7 @@ public struct BackupFileFingerprint: Codable, Equatable, Sendable {
 
 /// Local index of successfully synced (or trusted-already-remote) backup files.
 public struct BackupSyncState: Codable, Equatable, Sendable {
-    private static let log = Logger(subsystem: "net.gschimmel.cryptomako", category: "backup-state")
+    private static let log = CMLog(category: "backup-state")
 
     /// Key: "\(vaultFolderName)/\(relativePath)"
     public var files: [String: BackupFileFingerprint]
@@ -51,7 +51,7 @@ public struct BackupSyncState: Codable, Equatable, Sendable {
             let data = try Data(contentsOf: url)
             return try JSONDecoder().decode(BackupSyncState.self, from: data)
         } catch {
-            log.error(
+            log.error?.error(
                 "backup index load failed path=\(url.path, privacy: .private(mask: .hash)) error=\(error.localizedDescription, privacy: .private(mask: .hash))"
             )
             throw error
@@ -74,7 +74,7 @@ public struct BackupSyncState: Codable, Equatable, Sendable {
             let data = try JSONEncoder().encode(self)
             try data.write(to: url, options: .atomic)
         } catch {
-            Self.log.error(
+            Self.log.error?.error(
                 "backup index save failed path=\(url.path, privacy: .private(mask: .hash)) error=\(error.localizedDescription, privacy: .private(mask: .hash))"
             )
             throw error

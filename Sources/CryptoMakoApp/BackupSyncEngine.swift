@@ -127,7 +127,7 @@ final class BackupSyncEngine: ObservableObject {
         )
     }
 
-    nonisolated private static let syncLog = Logger(subsystem: "net.gschimmel.cryptomako", category: "backup-sync")
+    nonisolated private static let syncLog = CMLog(category: "backup-sync")
 
     private var task: Task<Void, Never>?
     /// Identifies the in-flight run so a cancelled previous task cannot mark the new one failed.
@@ -276,7 +276,7 @@ final class BackupSyncEngine: ObservableObject {
                         bandwidthLimiter.applyPreferences()
                     }
                     let after = bandwidthLimiter.bytesPerSecond
-                    Self.syncLog.info("bandwidth cap live-reload before=\(before) after=\(after) B/s")
+                    Self.syncLog.info?.info("bandwidth cap live-reload before=\(before) after=\(after) B/s")
                     // Do not reset job-BW / strip meters on cap change. In-flight puts
                     // that finish right after unlimited dump a large byte batch into a
                     // short window and invent multi-Gbps; SlidingByteRateMeter adapts
@@ -295,9 +295,9 @@ final class BackupSyncEngine: ObservableObject {
                         ? "No sources"
                         : "Preparing vault folder Backups…"
                 }
-                Self.syncLog.info("ensureDirectoryPath start path=Backups")
+                Self.syncLog.info?.info("ensureDirectoryPath start path=Backups")
                 _ = try await session.ensureDirectoryPath("Backups")
-                Self.syncLog.info("ensureDirectoryPath done path=Backups")
+                Self.syncLog.info?.info("ensureDirectoryPath done path=Backups")
 
                 var files = 0
                 var bytes: Int64 = 0
@@ -324,9 +324,9 @@ final class BackupSyncEngine: ObservableObject {
                         isSMB: isSMB,
                         expectedSMBURL: source.smbURL
                     )
-                    Self.syncLog.info("ensureDirectoryPath start path=\(vaultRoot, privacy: .private(mask: .hash))")
+                    Self.syncLog.info?.info("ensureDirectoryPath start path=\(vaultRoot, privacy: .private(mask: .hash))")
                     let leafDirId = try await session.ensureDirectoryPath(vaultRoot)
-                    Self.syncLog.info("ensureDirectoryPath done path=\(vaultRoot, privacy: .private(mask: .hash))")
+                    Self.syncLog.info?.info("ensureDirectoryPath done path=\(vaultRoot, privacy: .private(mask: .hash))")
                     let transferMode = AppPreferences.load().backupTransferMode
                     let result = try await self.uploadTree(
                         localRoot: root,
@@ -695,7 +695,7 @@ final class BackupSyncEngine: ObservableObject {
         let mediumWorkers = workers.medium
         let largeWorkers = workers.large
         let workerCount = workers.total
-        Self.syncLog.info(
+        Self.syncLog.info?.info(
             "put workers small=\(smallWorkers) medium=\(mediumWorkers) large=\(largeWorkers) smb=\(isSMB) network=\(isNetworkSource) capped=\(workers.isCapped)"
         )
         let workersLabel = workers.isCapped
@@ -801,7 +801,7 @@ final class BackupSyncEngine: ObservableObject {
                 }
                 if Self.isIsolatablePutTransportFailure(error) {
                     let detail = error.localizedDescription
-                    Self.syncLog.error(
+                    Self.syncLog.error?.error(
                         "put isolated transport failure path=\(job.relativePath, privacy: .private(mask: .hash)) err=\(detail, privacy: .private(mask: .hash))"
                     )
                     putFailures.note(path: job.relativePath, detail: detail)
@@ -836,14 +836,14 @@ final class BackupSyncEngine: ObservableObject {
                 }
                 try await group.waitForAll()
             }
-            Self.syncLog.info("drainTier done tier=\(label) limit=\(limit) jobs=\(jobs.count)")
+            Self.syncLog.info?.info("drainTier done tier=\(label) limit=\(limit) jobs=\(jobs.count)")
         }
 
         /// Upload phase. Precondition: `plan.isFinished` — the scan completed and the
         /// source was still reachable. Never runs concurrently with the enumerator.
         func uploadPlanned(_ plan: BackupScanPlan) async throws -> Count {
             precondition(plan.isFinished, "upload phase started before the scan finished")
-            Self.syncLog.info(
+            Self.syncLog.info?.info(
                 "upload phase start toUploadFiles=\(plan.toUpload.files) toUploadBytes=\(plan.toUpload.bytes) small=\(plan.small.count)/\(smallWorkers) medium=\(plan.medium.count)/\(mediumWorkers) large=\(plan.large.count)/\(largeWorkers) workers=\(workerCount)"
             )
             await MainActor.run {
@@ -868,7 +868,7 @@ final class BackupSyncEngine: ObservableObject {
             }
             let snap = counter.snapshot()
             let failures = putFailures.snapshot()
-            Self.syncLog.info(
+            Self.syncLog.info?.info(
                 "upload phase done files=\(snap.files) bytes=\(snap.bytes) failedPuts=\(failures.count)"
             )
             if failures.count > 0 {
@@ -983,7 +983,7 @@ final class BackupSyncEngine: ObservableObject {
         let enumSnap = enumerationErrors.snapshot()
         if enumSnap.count > 0 {
             let detail = enumSnap.first.map { $0.localizedDescription } ?? "unknown"
-            Self.syncLog.error(
+            Self.syncLog.error?.error(
                 "scan aborted errors=\(enumSnap.count) detail=\(detail, privacy: .private(mask: .hash))"
             )
             // Failed scan: no uploads, no prune.
@@ -992,7 +992,7 @@ final class BackupSyncEngine: ObservableObject {
         scanCompleted = true
         let skipped = Count(files: plan.skipped.files, bytes: plan.skipped.bytes)
         let toUpload = plan.toUpload
-        Self.syncLog.info(
+        Self.syncLog.info?.info(
             "scan done discovered=\(plan.discovered.files) skipped=\(skipped.files) toUploadFiles=\(toUpload.files) toUploadBytes=\(toUpload.bytes) localFilesRetained=\(localFiles.count)"
         )
         // Scan complete: the UI now shows the exact files/bytes still to transfer
@@ -1020,7 +1020,7 @@ final class BackupSyncEngine: ObservableObject {
                 try box.save(force: true)
             } catch {
                 saveFailure = error
-                Self.syncLog.error(
+                Self.syncLog.error?.error(
                     "backup index durability save failed after sync error save=\(error.localizedDescription, privacy: .private(mask: .hash))"
                 )
             }
@@ -1050,7 +1050,7 @@ final class BackupSyncEngine: ObservableObject {
                 self.phase = .pruning
                 self.currentPath = "Comparing vault Backups/\(vaultFolderName)/ to local tree…"
             }
-            Self.syncLog.info(
+            Self.syncLog.info?.info(
                 "sync orphan prune start vaultFolder=\(vaultFolderName, privacy: .private(mask: .hash)) localFiles=\(localFiles.count)"
             )
             let deleted = try await deleteVaultOrphans(
@@ -1065,7 +1065,7 @@ final class BackupSyncEngine: ObservableObject {
                 self.filesDeleted += deleted
                 self.publishProgress()
             }
-            Self.syncLog.info(
+            Self.syncLog.info?.info(
                 "sync orphan prune done vaultFolder=\(vaultFolderName, privacy: .private(mask: .hash)) deleted=\(deleted)"
             )
         } else {

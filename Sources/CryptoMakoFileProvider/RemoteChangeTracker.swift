@@ -51,7 +51,7 @@ actor RemoteChangeTracker {
     /// every folder it shows is enumerated again (and recorded here).
     func claimSeeding(anchorKind: RemoteChangeLedger.AnchorKind) -> Bool {
         if anchorKind == .otherEpoch, ledger.seeded {
-            log.notice("remote changes: working-set anchor is from another ledger; re-importing")
+            log.info?.notice("remote changes: working-set anchor is from another ledger; re-importing")
             ledger.seeded = false
         }
         guard !ledger.seeded else { return false }
@@ -66,9 +66,9 @@ actor RemoteChangeTracker {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             do {
                 try await NSFileProviderManager(for: domain)?.reimportItems(below: .rootContainer)
-                log.notice("remote changes: asked the system to re-import the domain (ledger seeding)")
+                log.info?.notice("remote changes: asked the system to re-import the domain (ledger seeding)")
             } catch {
-                log.error("remote changes: reimportItems failed: \(String(describing: error), privacy: .public)")
+                log.error?.error("remote changes: reimportItems failed: \(LogRedaction.describe(error), privacy: .public)")
             }
         }
     }

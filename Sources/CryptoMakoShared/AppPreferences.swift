@@ -70,6 +70,12 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     /// vault files online-only). Off by default; older files decode as `.default`.
     public var autoEviction: AutoEvictionPolicy
 
+    /// Prefs key `logLevel` (shared contract, docs/logging.md): off | error | warning |
+    /// info | debug. Default `warning`. Read live by every process through
+    /// `LogLevelGate`, so the File Provider extension and the Sync volume follow a change
+    /// within a couple of seconds. Older or unknown values decode as `warning`.
+    public var logLevel: LogLevel
+
     public init(
         proxyMode: ProxyMode = .system,
         proxyHost: String = "",
@@ -83,7 +89,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         syncLargePutConcurrency: Int = 4,
         textSize: TextSize = .standard,
         capSMBPutWorkers: Bool = true,
-        autoEviction: AutoEvictionPolicy = .default
+        autoEviction: AutoEvictionPolicy = .default,
+        logLevel: LogLevel = .defaultLevel
     ) {
         self.proxyMode = proxyMode
         self.proxyHost = proxyHost
@@ -98,6 +105,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.textSize = textSize
         self.capSMBPutWorkers = capSMBPutWorkers
         self.autoEviction = autoEviction
+        self.logLevel = logLevel
     }
 
     public static let `default` = AppPreferences()
@@ -110,6 +118,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case textSize
         case capSMBPutWorkers
         case autoEviction
+        case logLevel
     }
 
     public init(from decoder: Decoder) throws {
@@ -127,6 +136,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         textSize = try c.decodeIfPresent(TextSize.self, forKey: .textSize) ?? .standard
         capSMBPutWorkers = try c.decodeIfPresent(Bool.self, forKey: .capSMBPutWorkers) ?? true
         autoEviction = try c.decodeIfPresent(AutoEvictionPolicy.self, forKey: .autoEviction) ?? .default
+        logLevel = (try? c.decodeIfPresent(LogLevel.self, forKey: .logLevel)) ?? .defaultLevel
     }
 
     /// Clamp worker knobs to safe ranges (fail-closed: never zero / never unbounded).
@@ -192,6 +202,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(copy).write(to: url, options: .atomic)
+        LogLevelGate.shared.invalidate()
         // Pass the rate in userInfo so Sync does not depend on a post-write disk
         // reload (and so a stale in-memory copy elsewhere cannot undo the cap).
         let rate = copy.syncUploadBytesPerSecond ?? 0

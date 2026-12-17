@@ -5,7 +5,7 @@ import FileProvider
 import Foundation
 import OSLog
 
-private let reclaimLog = Logger(subsystem: "net.gschimmel.cryptomako", category: "SpaceReclaimer")
+private let reclaimLog = CMLog(category: "SpaceReclaimer")
 
 /// "Free up space": make downloaded vault files online-only again by asking
 /// fileproviderd to evict them (`NSFileProviderManager.evictItem`).
@@ -128,11 +128,11 @@ final class SpaceReclaimer: ObservableObject {
                     case .failed(let msg):
                         summary.failed += 1
                         if summary.firstError == nil { summary.firstError = msg }
-                        reclaimLog.error("evict failed: \(msg, privacy: .public)")
+                        reclaimLog.error?.error("evict failed: \(LogRedaction.scrub(msg), privacy: .public)")
                     }
                     if summary.shouldAbortEarly {
                         let reason = summary.firstError ?? "unknown error"
-                        reclaimLog.error("reclaim aborted after \(summary.failed) failures, nothing evicted")
+                        reclaimLog.error?.error("reclaim aborted after \(summary.failed) failures, nothing evicted")
                         throw ReclaimError.message(
                             "stopped after \(summary.failed) files failed and none were freed. First error: \(reason)"
                         )
@@ -145,7 +145,7 @@ final class SpaceReclaimer: ObservableObject {
                 }
                 var line = "\(label): " + summary.line(formatBytes: TransferSnapshot.formatBytes)
                 if cancelFlag.isSet { line += " (cancelled)" }
-                reclaimLog.info("reclaim done evicted=\(summary.evictedFiles) freed=\(summary.bytesFreed) failed=\(summary.failed) skipped=\(summary.skippedTotal)")
+                reclaimLog.info?.info("reclaim done evicted=\(summary.evictedFiles) freed=\(summary.bytesFreed) failed=\(summary.failed) skipped=\(summary.skippedTotal)")
                 await MainActor.run {
                     self?.phase = .finished(line)
                     self?.lastRunAt = Date()

@@ -5,7 +5,7 @@
 | Crypto | `cryptolib-swift` only | same |
 | Passphrase | environment | Keychain + optional biometry |
 | S3 secret | environment | Keychain |
-| Logs | no keys, no JWT, no passphrase | no cleartext names in crash reports |
+| Logs | no keys, no JWT, no passphrase | same at every level; no cleartext names or paths in public log text ([logging.md](logging.md)) |
 | License | AGPLv3 | AGPLv3 |
 | Audit | `make security` + GitHub CI | same, block release on HIGH+ |
 | S3 transport | tests may inject HTTP | production clients require HTTPS, no URL userinfo |
@@ -37,6 +37,14 @@ make sbom                             # optional CycloneDX SBOM in .build/
 ```
 
 Document accepted findings in `.trivyignore` with a reason and review date.
+
+## Logging
+
+- Users choose the level in Settings (prefs key `logLevel`: off, error, warning, info or debug; default warning). The rules below apply at every level, Debug included. See [logging.md](logging.md).
+- Cleartext names, paths and parent identifiers are logged only as `.private(mask: .hash)`. Ciphertext keys, counts, sizes and status codes may be public.
+- Error text from the OS or a library goes through `LogRedaction.describe(error)` or `LogRedaction.scrub(_:)` before it is logged as public text. This removes quoted names, paths, URLs (only scheme and host are kept), JWTs, AWS key IDs and long tokens.
+- Never log passwords, masterkeys, the vault JWT, S3 secrets, presigned URLs or share strings, even as private.
+- **Export Logs…** uses `log show`. Private values stay redacted, and the file is written with mode 0600.
 
 ## Input validation
 

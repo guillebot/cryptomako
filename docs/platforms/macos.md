@@ -124,3 +124,11 @@ pending item to the existing remote folder instead of failing with "already
 exists". A file with the same name is linked only when its content is
 identical; otherwise a conflict copy is kept. Remote content is never
 overwritten.
+
+## Logging (next release after 1.2.13)
+
+**Settings → Logging** has a **Write diagnostic logs** switch and a **Level** picker (Errors, Warnings, Info, Debug). The default is Warnings. The setting is stored as `logLevel` in the app-group `app-preferences.json`. The app, the Finder (File Provider) extension, the Sync volume and the CLI read it live, so a change applies within about 2 seconds without relaunching anything.
+
+Entries go to the macOS unified log under subsystem `net.gschimmel.cryptomako`. You can view them in Console or with `log stream --predicate 'subsystem == "net.gschimmel.cryptomako"' --level debug`. **Export Logs…** saves the last 24 hours to a text file you choose, and **Open Console** opens Console. File names, paths, keys, tokens and passwords are not logged in the clear at any level. Private values show as `<private>` or a hash, including in exports.
+
+The shared contract for all platforms is in [../logging.md](../logging.md).

@@ -133,7 +133,7 @@ extension VaultController {
             }.value
             try data.write(to: url, options: [.atomic])
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            Self.log.notice("export: wrote encrypted vault export for \(self.id, privacy: .public)")
+            Self.log.info?.notice("export: wrote encrypted vault export for \(self.id, privacy: .public)")
             done.messageText = "Exported \(name)"
             done.informativeText = "\(url.path)\n\nThe file is encrypted with the export passphrase. Move it to the other Mac and use Import Vault… there. Delete it afterwards."
             done.addButton(withTitle: "OK")
