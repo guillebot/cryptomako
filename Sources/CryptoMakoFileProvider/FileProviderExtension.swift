@@ -98,7 +98,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             case .root:
                 completionHandler(VaultItem.root(displayName: domain.displayName), nil)
             case .directory(let dirId, let knownParent):
-                await tracker.touch(dirId: dirId)
+                await tracker.touch(dirId: dirId, containerId: identifier)
                 let info = try await index.directoryInfo(dirId: dirId, hintParent: knownParent)
                 guard let info else {
                     throw NSFileProviderError(.noSuchItem)
