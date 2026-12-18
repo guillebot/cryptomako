@@ -237,10 +237,24 @@ final class FileProviderExtensionTests: XCTestCase {
         let v11 = try await names(folder.itemIdentifier)
         XCTAssertEqual(v11, ["new.txt"])
 
-        let edited = try await modify(TemplateItem(id: moved.0.itemIdentifier, parent: folder.itemIdentifier, filename: "new.txt", type: .data), fields: [.contents], contents: try file("version two"))
+        let base = try XCTUnwrap(moved.0.itemVersion?.contentVersion).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let edited = try await modify(TemplateItem(id: moved.0.itemIdentifier, parent: folder.itemIdentifier, filename: "new.txt", type: .data), fields: [.contents], contents: try file("version two"), base: base)
         let (url, _) = try await fetch(edited.0.itemIdentifier)
         defer { try? FileManager.default.removeItem(at: url) }
         XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "version two")
+    }
+
+    /// Security review M4: an edit with no known server version ("0") must not
+    /// overwrite the existing file; the server copy stays and ours becomes a conflict copy.
+    func testEditWithVersionZeroKeepsTheServerCopy() async throws {
+        let f = try await create("shared.txt", contents: try file("server"))
+        let result = try await modify(TemplateItem(id: f.itemIdentifier, parent: .rootContainer, filename: "shared.txt", type: .data), fields: [.contents], contents: try file("blind edit"), base: "0")
+        XCTAssertTrue(result.1, "conflict reported as pending re-fetch")
+        let (url, _) = try await fetch(f.itemIdentifier)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "server")
+        let all = try await names()
+        XCTAssertEqual(all.count, 2, "ours saved beside the server copy: \(all)")
     }
 
     func testRenameOntoATakenNameIsACollision() async throws {

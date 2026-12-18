@@ -17,7 +17,10 @@ icon:
 	./scripts/export-icon.sh
 
 run:
-	swift run CryptoMako
+	# The app is built by Xcode from project.yml (it is not a SwiftPM target).
+	xcodegen generate
+	xcodebuild -project CryptoMako.xcodeproj -scheme CryptoMako -configuration Debug -derivedDataPath .build/xcode-run build
+	open .build/xcode-run/Build/Products/Debug/CryptoMako.app
 
 sbom:
 	@mkdir -p .build
