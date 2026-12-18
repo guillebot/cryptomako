@@ -80,7 +80,11 @@ internal sealed class ExplorerViewerController : IDisposable
 
     private async Task ConnectSerializedAsync(CancellationToken ct)
     {
-        await _shellGate.WaitAsync(ct).ConfigureAwait(false);
+        if (!await _shellGate.WaitAsync(0, ct).ConfigureAwait(false))
+        {
+            _vm.LogLine("CfAPI connect waiting: earlier Explorer work for this vault (lock removal / unregister) is still finishing");
+            await _shellGate.WaitAsync(ct).ConfigureAwait(false);
+        }
         try
         {
             await ConnectCoreAsync(ct).ConfigureAwait(false);
@@ -309,7 +313,11 @@ internal sealed class ExplorerViewerController : IDisposable
             if ((Directory.Exists(path) || File.Exists(path)) && _vault.RemoveWhenLocked)
             {
                 // "Remove from this PC when locked": never keep an old cleartext copy aside.
-                if (!SyncRootRemoval.DeleteTree(path))
+                // Rename aside (instant) and delete in the background instead of walking every placeholder here.
+                var aside = Directory.Exists(path) ? SyncRootRemoval.MoveAsideForRemoval(path) : null;
+                if (aside is not null)
+                    _ = SyncRootRemoval.DeleteInBackgroundAsync(new[] { aside });
+                else if (!SyncRootRemoval.DeleteTree(path))
                     _vm.LogLine("CfAPI: old SyncRoot could not be fully deleted (retried at launch)");
             }
             if (Directory.Exists(path) || File.Exists(path))
@@ -535,13 +543,37 @@ internal sealed class ExplorerViewerController : IDisposable
 
     private string? RemoveLocationCore(VaultSession? lockedSession)
     {
+        // The vault was unlocked again while this removal waited (behind an earlier removal, or while
+        // the user unlocked right after Lock): never delete the location of an unlocked vault, and never
+        // keep the shell gate busy so the connect that follows the unlock can run.
+        if (_vault.IsUnlocked)
+        {
+            _vm.LogLine("CfAPI: skipped removing from this PC - the vault is unlocked again");
+            return null;
+        }
         var provider = _provider;
         string? preserved = null;
         try { provider?.Disconnect(); } catch { /* ignore */ }
+        // Move the local tree aside first: a directory rename is instant even for a mirrored backup of
+        // hundreds of thousands of placeholders. Deleting in place (Unregister walking the folder, then
+        // DeleteTree) held the per-vault shell gate for many minutes, so Unlock never connected Explorer
+        // and Connect Explorer clicks queued behind it with no result.
+        var aside = SyncRootRemoval.MoveAsideForRemoval(_syncRootPath);
         if (provider is not null)
         {
-            preserved = SyncRootRemoval.PreserveFiles(_syncRootPath, provider.DirtyFiles, AppPaths.UnsyncedFilesDir,
-                _vault.Name, DateTimeOffset.Now);
+            var source = aside ?? _syncRootPath;
+            try
+            {
+                preserved = SyncRootRemoval.PreserveFiles(source, provider.DirtyFiles.Select(f => RemapAside(f, aside)), AppPaths.UnsyncedFilesDir,
+                    _vault.Name, DateTimeOffset.Now);
+            }
+            catch
+            {
+                // Could not keep the unsynced files: put the tree back so nothing is lost, and fail as before.
+                if (aside is not null && !Directory.Exists(_syncRootPath))
+                    try { Directory.Move(aside, _syncRootPath); } catch { /* stays aside; launch cleanup keeps it */ }
+                throw;
+            }
             provider.ForgetDirtyFiles();
             try { provider.ClearCaches(lockedSession); } catch { /* ignore */ }
             try { provider.UnregisterSyncRoot(_account); } catch (Exception ex) { _vm.LogLine("CfAPI unregister: " + ShortEx(ex)); }
@@ -559,13 +591,36 @@ internal sealed class ExplorerViewerController : IDisposable
             }
             catch { /* non-Windows / already clean */ }
         }
-        var ok = SyncRootRemoval.DeleteTree(_syncRootPath);
-        foreach (var old in SyncRootRemoval.LeftoverDirs(_syncRootPath))
-            ok &= SyncRootRemoval.DeleteTree(old);
+        bool ok;
+        if (aside is not null)
+        {
+            // Already gone from the sync-root path; delete the moved tree and older leftovers in the background.
+            ok = !Directory.Exists(_syncRootPath);
+            var toDelete = new List<string> { aside };
+            toDelete.AddRange(SyncRootRemoval.LeftoverDirs(_syncRootPath).Where(d => !string.Equals(d, aside, StringComparison.OrdinalIgnoreCase)));
+            _ = SyncRootRemoval.DeleteInBackgroundAsync(toDelete);
+        }
+        else
+        {
+            ok = SyncRootRemoval.DeleteTree(_syncRootPath);
+            foreach (var old in SyncRootRemoval.LeftoverDirs(_syncRootPath))
+                ok &= SyncRootRemoval.DeleteTree(old);
+        }
         if (!ok)
             throw new IOException("Some local files of this vault could not be deleted (in use?). They are retried at the next launch.");
-        _vm.LogLine("removed from this PC: " + _syncRootPath + (preserved is null ? "" : "; unsynced files kept in " + preserved));
+        _vm.LogLine("removed from this PC: " + _syncRootPath + (aside is null ? "" : " (moved aside, deleting in background)") + (preserved is null ? "" : "; unsynced files kept in " + preserved));
         return preserved;
+    }
+
+    /// <summary>Dirty-file path after the sync root was moved aside (same relative path under the moved folder).</summary>
+    private string RemapAside(string file, string? aside)
+    {
+        if (aside is null) return file;
+        var root = Path.GetFullPath(_syncRootPath).TrimEnd(Path.DirectorySeparatorChar);
+        var full = Path.GetFullPath(file);
+        return full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+            ? aside + full[root.Length..]
+            : file;
     }
 
     /// <summary>Disconnect + clear VM binding. Leaves sync root registered.</summary>
