@@ -41,8 +41,13 @@ actor RemoteChangeTracker {
         ledger.save(to: url)
     }
 
-    func touch(dirId: String) {
-        ledger.touch(dirId: dirId, at: Date())
+    /// `containerId`: exact identifier Finder knows this folder under (directory
+    /// lookups); lets an evicted folder be re-added with the right parent.
+    func touch(dirId: String, containerId: NSFileProviderItemIdentifier? = nil) {
+        if ledger.touch(dirId: dirId, containerId: containerId?.rawValue, at: Date()) {
+            // A re-added folder must survive an extension restart before the next poll.
+            ledger.save(to: url)
+        }
     }
 
     // MARK: Seeding (upgrade from <= 1.2.8, lost ledger)
@@ -86,6 +91,7 @@ actor RemoteChangeTracker {
         guard RemotePollPolicy.shouldRun(elapsedSinceLastPass: elapsed, force: force) else { return nil }
         passRunning = true
         let now = Date()
+        ledger.restoreTopLevelDirectories(at: now)
         lastPassAt = now
         return PassPlan(directories: ledger.directoriesToPoll(), startedAt: now)
     }

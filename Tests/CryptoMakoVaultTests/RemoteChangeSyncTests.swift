@@ -62,16 +62,17 @@ final class RemoteChangeSyncTests: XCTestCase {
         XCTAssertEqual(ledger.directoriesToPoll(limit: 2).map(\.dirId), ["", "B"])
     }
 
-    func testTouchOfUnknownFolderIsIgnored() {
+    func testTouchOfUnknownFolderWithoutAKnownContainerIsIgnored() {
         var ledger = RemoteChangeLedger(epoch: "E")
-        ledger.touch(dirId: "nope", at: t0)
-        XCTAssertTrue(ledger.dirs.isEmpty)
+        XCTAssertFalse(ledger.touch(dirId: "nope", at: t0))
+        XCTAssertTrue(ledger.dirs.isEmpty, "no parent identifier known: never guess one")
     }
 
     func testLedgerIsBounded() {
         var ledger = RemoteChangeLedger(epoch: "E")
         for i in 0..<(RemoteChangeLedger.maxDirectories + 20) {
-            ledger.record(dirId: "d\(i)", containerId: "d:/d\(i)", children: [:], at: t0.addingTimeInterval(Double(i)))
+            // Nested folders (`d:/x` would be a pinned top-level folder).
+            ledger.record(dirId: "d\(i)", containerId: "d:P/d\(i)", children: [:], at: t0.addingTimeInterval(Double(i)))
         }
         XCTAssertEqual(ledger.dirs.count, RemoteChangeLedger.maxDirectories)
         XCTAssertNil(ledger.dirs["d0"], "least recently active folders are forgotten first")
@@ -140,5 +141,170 @@ final class RemoteChangeSyncTests: XCTestCase {
         XCTAssertTrue(RemotePollPolicy.shouldRun(elapsedSinceLastPass: 5, force: true))
         XCTAssertTrue(RemotePollPolicy.shouldRun(elapsedSinceLastPass: 15, force: false))
         XCTAssertLessThanOrEqual(RemotePollPolicy.appKeepAlive, RemotePollPolicy.idleInterval)
+    }
+
+    // MARK: Top-level pinning and re-seeding (Backups/backupsfotosarte not showing)
+
+    private func deep(_ ledger: inout RemoteChangeLedger, count: Int, from start: TimeInterval = 100) {
+        for i in 0..<count {
+            ledger.record(dirId: "deep\(i)", containerId: "d:P/deep\(i)", children: [:], at: t0.addingTimeInterval(start + Double(i)))
+        }
+    }
+
+    func testTopLevelFolderSurvivesEvictionByDeepSubfolders() {
+        var ledger = RemoteChangeLedger(epoch: "E")
+        ledger.record(dirId: "", containerId: "root", children: [
+            "d:/BACKUPS": RemoteChangeDiff.directoryVersion(name: "Backups"),
+            "f:/readme": RemoteChangeDiff.fileVersion(name: "readme", eTag: "e", size: 1),
+        ], at: t0)
+        ledger.record(dirId: "BACKUPS", containerId: "d:/BACKUPS", children: [:], at: t0)
+        deep(&ledger, count: RemoteChangeLedger.maxDirectories + 50)
+        XCTAssertNotNil(ledger.dirs[""], "root stays pinned")
+        XCTAssertNotNil(ledger.dirs["BACKUPS"], "direct children of the root stay pinned")
+        XCTAssertNil(ledger.dirs["deep0"], "deep folders are still evicted LRU")
+        XCTAssertLessThanOrEqual(ledger.dirs.count, RemoteChangeLedger.maxDirectories)
+    }
+
+    func testTopLevelFolderEnumeratedBeforeRootIsPinnedByItsContainer() {
+        var ledger = RemoteChangeLedger(epoch: "E")
+        ledger.record(dirId: "BACKUPS", containerId: "d:/BACKUPS", children: [:], at: t0)
+        deep(&ledger, count: RemoteChangeLedger.maxDirectories + 5)
+        XCTAssertNotNil(ledger.dirs["BACKUPS"])
+    }
+
+    func testTopLevelFoldersAreNotStarvedOutOfPolling() {
+        var ledger = RemoteChangeLedger(epoch: "E")
+        ledger.record(dirId: "", containerId: "root", children: [
+            "d:/BACKUPS": RemoteChangeDiff.directoryVersion(name: "Backups"),
+            "d:/DOCS": RemoteChangeDiff.directoryVersion(name: "Documents"),
+        ], at: t0)
+        ledger.record(dirId: "BACKUPS", containerId: "d:/BACKUPS", children: [:], at: t0)
+        ledger.record(dirId: "DOCS", containerId: "d:/DOCS", children: [:], at: t0)
+        // Plenty of deep folders, all active after Backups.
+        deep(&ledger, count: 200)
+        for i in 0..<200 { ledger.touch(dirId: "deep\(i)", at: t0.addingTimeInterval(1000 + Double(i))) }
+        let polled = ledger.directoriesToPoll().map(\.dirId)
+        XCTAssertEqual(polled.count, RemoteChangeLedger.maxPolledDirectories)
+        XCTAssertEqual(polled.first, "")
+        XCTAssertTrue(polled.contains("BACKUPS"), "Backups must get a polling slot")
+        XCTAssertTrue(polled.contains("DOCS"))
+        XCTAssertEqual(Set(polled.prefix(3)), ["", "BACKUPS", "DOCS"])
+    }
+
+    func testManyTopLevelFoldersTakeTurns() {
+        var ledger = RemoteChangeLedger(epoch: "E")
+        var rootChildren: [String: String] = [:]
+        for i in 0..<3 { rootChildren["d:/T\(i)"] = RemoteChangeDiff.directoryVersion(name: "T\(i)") }
+        ledger.record(dirId: "", containerId: "root", children: rootChildren, at: t0)
+        for i in 0..<3 {
+            ledger.record(dirId: "T\(i)", containerId: "d:/T\(i)", children: [:], at: t0.addingTimeInterval(Double(i)))
+        }
+        // Limit 2: root + the least recently listed top-level folder.
+        XCTAssertEqual(ledger.directoriesToPoll(limit: 2).map(\.dirId), ["", "T0"])
+        ledger.record(dirId: "T0", containerId: "d:/T0", children: [:], at: t0.addingTimeInterval(50))
+        XCTAssertEqual(ledger.directoriesToPoll(limit: 2).map(\.dirId), ["", "T1"])
+    }
+
+    func testEvictedTopLevelFolderIsRestoredAndItsNewRemoteChildIsAnAdd() {
+        // State left by <= 1.2.13: root lists Backups, but Backups itself was evicted.
+        var ledger = RemoteChangeLedger(epoch: "E")
+        ledger.record(dirId: "", containerId: "root", children: [
+            "d:/BACKUPS": RemoteChangeDiff.directoryVersion(name: "Backups"),
+        ], at: t0)
+        ledger.dirs["BACKUPS"] = nil
+        XCTAssertFalse(ledger.directoriesToPoll().map(\.dirId).contains("BACKUPS"))
+        XCTAssertTrue(ledger.restoreTopLevelDirectories(at: t0.addingTimeInterval(5)))
+        let backups = ledger.dirs["BACKUPS"]
+        XCTAssertEqual(backups?.containerId, "d:/BACKUPS")
+        XCTAssertEqual(backups?.children, [:])
+        XCTAssertTrue(ledger.directoriesToPoll().map(\.dirId).contains("BACKUPS"))
+        // Remote Backups/ now has backupsfotosfamilia and the new backupsfotosarte.
+        let current = [
+            "d:BACKUPS/FAM": RemoteChangeDiff.directoryVersion(name: "backupsfotosfamilia"),
+            "d:BACKUPS/ARTE": RemoteChangeDiff.directoryVersion(name: "backupsfotosarte"),
+        ]
+        let d = RemoteChangeDiff.diff(known: backups?.children ?? [:], current: current)
+        XCTAssertEqual(d.upserted, ["d:BACKUPS/ARTE", "d:BACKUPS/FAM"])
+        XCTAssertTrue(d.deleted.isEmpty, "a folder not listed yet never reports deletes")
+        XCTAssertFalse(ledger.restoreTopLevelDirectories(at: t0.addingTimeInterval(6)), "idempotent")
+    }
+
+    func testTouchReAddsAnEvictedFolderFinderLooksAt() {
+        var ledger = RemoteChangeLedger(epoch: "E")
+        // Finder looks up the folder itself: its identifier is the container.
+        XCTAssertTrue(ledger.touch(dirId: "DEEP", containerId: "d:P/DEEP", at: t0))
+        XCTAssertEqual(ledger.dirs["DEEP"]?.containerId, "d:P/DEEP")
+        XCTAssertEqual(ledger.dirs["DEEP"]?.children, [:])
+        XCTAssertFalse(ledger.touch(dirId: "DEEP", containerId: "d:P/DEEP", at: t0.addingTimeInterval(1)), "known folder: just touched")
+        XCTAssertEqual(ledger.dirs["DEEP"]?.activeAt, t0.addingTimeInterval(1))
+
+        // Finder looks up a file inside an evicted folder: recover the parent
+        // identifier from the parent's recorded listing.
+        ledger.record(dirId: "P", containerId: "d:/P", children: [
+            "d:P/Q": RemoteChangeDiff.directoryVersion(name: "Q"),
+        ], at: t0)
+        XCTAssertTrue(ledger.touch(dirId: "Q", at: t0))
+        XCTAssertEqual(ledger.dirs["Q"]?.containerId, "d:P/Q")
+        XCTAssertTrue(ledger.directoriesToPoll().map(\.dirId).contains("Q"))
+    }
+
+    func testForgottenTopLevelFolderIsNotRestored() {
+        var ledger = RemoteChangeLedger(epoch: "E")
+        ledger.record(dirId: "", containerId: "root", children: [
+            "d:/BACKUPS": RemoteChangeDiff.directoryVersion(name: "Backups"),
+        ], at: t0)
+        ledger.record(dirId: "BACKUPS", containerId: "d:/BACKUPS", children: [:], at: t0)
+        XCTAssertEqual(ledger.topLevel?["BACKUPS"], "d:/BACKUPS")
+        // Backups deleted remotely: root no longer lists it, the poll forgets it.
+        ledger.record(dirId: "", containerId: "root", children: [:], at: t0.addingTimeInterval(1))
+        ledger.forget(dirIds: ["BACKUPS"])
+        ledger.restoreTopLevelDirectories(at: t0.addingTimeInterval(2))
+        XCTAssertNil(ledger.dirs["BACKUPS"])
+    }
+
+    func testAliasedTopLevelFolderIsRememberedAcrossEviction() {
+        var ledger = RemoteChangeLedger(epoch: "E")
+        ledger.record(dirId: "", containerId: "root", children: [
+            "a:ALIAS": RemoteChangeDiff.directoryVersion(name: "Backups"),
+        ], at: t0)
+        ledger.record(dirId: "BACKUPS", containerId: "a:ALIAS", children: [:], at: t0)
+        XCTAssertEqual(ledger.topLevel?["BACKUPS"], "a:ALIAS")
+        deep(&ledger, count: RemoteChangeLedger.maxDirectories + 5)
+        XCTAssertNotNil(ledger.dirs["BACKUPS"], "remembered aliased top-level folder stays pinned")
+        ledger.dirs["BACKUPS"] = nil
+        ledger.restoreTopLevelDirectories(at: t0)
+        XCTAssertEqual(ledger.dirs["BACKUPS"]?.containerId, "a:ALIAS")
+    }
+
+    func testDecodesLedgerWrittenByV1213() throws {
+        // Exact shape written by 1.2.13: no topLevel key, dates as seconds since 2001.
+        let json = """
+        {"epoch":"2AF8BD07-C3FD-477A-9E7D-24A7DF7A1969","version":1,"seq":7,"seeded":true,
+         "dirs":{
+          "":{"dirId":"","containerId":"NSFileProviderRootContainerItemIdentifier",
+              "children":{"d:/3E2C05BD-3894-4B4D-960A-41C1A8ED2D14":"d|abc"},
+              "listedAt":819301789.511439,"activeAt":819301789.511439},
+          "A05B3002-0341-4211-9592-587B58BBE7F8":{"dirId":"A05B3002-0341-4211-9592-587B58BBE7F8",
+              "containerId":"d:213F66CA-2EDB-48E9-B518-85CFB452DFBF/A05B3002-0341-4211-9592-587B58BBE7F8",
+              "children":{},"listedAt":819290788.625212,"activeAt":819290788.625212}
+         }}
+        """
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rcs-old-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("fileprovider-remote-changes.json")
+        try Data(json.utf8).write(to: url)
+        let ledger = try XCTUnwrap(RemoteChangeLedger.load(from: url), "old ledgers must still load")
+        XCTAssertEqual(ledger.seq, 7)
+        XCTAssertTrue(ledger.seeded)
+        XCTAssertNotNil(ledger.dirs["A05B3002-0341-4211-9592-587B58BBE7F8"])
+        // The evicted top-level folder from the root listing is back, not listed yet.
+        let restored = try XCTUnwrap(ledger.dirs["3E2C05BD-3894-4B4D-960A-41C1A8ED2D14"])
+        XCTAssertEqual(restored.containerId, "d:/3E2C05BD-3894-4B4D-960A-41C1A8ED2D14")
+        XCTAssertEqual(restored.children, [:])
+        XCTAssertTrue(ledger.directoriesToPoll().map(\.dirId).contains("3E2C05BD-3894-4B4D-960A-41C1A8ED2D14"))
+        // Round trip keeps the new field.
+        ledger.save(to: url)
+        XCTAssertEqual(RemoteChangeLedger.load(from: url)?.topLevel?["3E2C05BD-3894-4B4D-960A-41C1A8ED2D14"], "d:/3E2C05BD-3894-4B4D-960A-41C1A8ED2D14")
     }
 }

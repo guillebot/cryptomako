@@ -98,40 +98,164 @@ public struct RemoteChangeLedger: Codable, Equatable, Sendable {
     /// (upgrade from <= 1.2.8 or lost ledger: we cannot know what the system has).
     public var seeded: Bool = false
     public var dirs: [String: KnownDirectory] = [:]
+    /// Top-level folders (direct children of the vault root), dirId → the exact
+    /// `itemIdentifier` they are known under. They are pinned: never evicted, and
+    /// polled before deeper folders. Optional so ledgers written by <= 1.2.13
+    /// (no such key) still decode. Aliased identifiers (`a:…`) cannot be mapped back
+    /// to a dirId from the root listing alone, so what was learned is remembered here.
+    public var topLevel: [String: String]?
+
+    /// Root container identifier (`NSFileProviderItemIdentifier.rootContainer`).
+    public static let rootContainerId = "NSFileProviderRootContainerItemIdentifier"
 
     public init(epoch: String = UUID().uuidString) {
         self.epoch = epoch
+    }
+
+    // MARK: Folder identifiers
+
+    /// dirId and parent of a natural directory identifier: `d:<parent>/<dirId>`
+    /// (empty parent = direct child of the vault root). Legacy `d:<dirId>` has no
+    /// known parent. nil for the root, files and aliases.
+    static func parseDirectoryIdentifier(_ raw: String) -> (dirId: String, parentDirId: String?)? {
+        guard raw.hasPrefix("d:") else { return nil }
+        let rest = raw.dropFirst(2)
+        guard !rest.isEmpty else { return nil }
+        if let slash = rest.firstIndex(of: "/") {
+            let dirId = String(rest[rest.index(after: slash)...])
+            guard !dirId.isEmpty else { return nil }
+            return (dirId, String(rest[rest.startIndex..<slash]))
+        }
+        return (String(rest), nil)
+    }
+
+    /// Top-level folder dirId → identifier, read from the root's recorded children.
+    private var topLevelFromRoot: [String: String] {
+        guard let root = dirs[""] else { return [:] }
+        var out: [String: String] = [:]
+        for (child, version) in root.children where version.hasPrefix("d|") {
+            if let parsed = Self.parseDirectoryIdentifier(child), parsed.parentDirId == "" {
+                out[parsed.dirId] = child
+            }
+        }
+        return out
+    }
+
+    /// Every top-level folder we know of: from the root listing, from folders
+    /// enumerated under a `d:/<dirId>` container, plus remembered ones that the root
+    /// listing still shows (covers aliased identifiers).
+    public var topLevelDirectories: [String: String] {
+        var out = topLevelFromRoot
+        let rootChildren = dirs[""]?.children
+        for (id, container) in topLevel ?? [:] where out[id] == nil {
+            if rootChildren == nil || rootChildren?[container] != nil { out[id] = container }
+        }
+        for d in dirs.values where !d.dirId.isEmpty && out[d.dirId] == nil {
+            if let parsed = Self.parseDirectoryIdentifier(d.containerId), parsed.parentDirId == "" {
+                out[d.dirId] = d.containerId
+            } else if d.containerId.hasPrefix("a:"), rootChildren?[d.containerId]?.hasPrefix("d|") == true {
+                out[d.dirId] = d.containerId
+            }
+        }
+        return out
+    }
+
+    /// Container identifier to list `dirId` under, if it can be known exactly:
+    /// remembered/root-listed top-level folder, or a child of any recorded folder.
+    func knownContainerId(for dirId: String) -> String? {
+        if dirId.isEmpty { return Self.rootContainerId }
+        if let c = topLevelDirectories[dirId] { return c }
+        for d in dirs.values {
+            for child in d.children.keys where Self.parseDirectoryIdentifier(child)?.dirId == dirId {
+                return child
+            }
+        }
+        return nil
+    }
+
+    /// Re-adds top-level folders that were evicted (or never recorded), as
+    /// "not listed yet": empty `children`, so the first poll reports every remote
+    /// child as added and can never report a delete. Returns true if anything changed.
+    @discardableResult
+    public mutating func restoreTopLevelDirectories(at now: Date) -> Bool {
+        var changed = false
+        let top = topLevelDirectories
+        for (id, container) in top where dirs[id] == nil {
+            dirs[id] = KnownDirectory(dirId: id, containerId: container, children: [:], listedAt: .distantPast, activeAt: now)
+            changed = true
+        }
+        // Forget remembered folders the root listing no longer shows (deleted or moved).
+        let stored: [String: String]? = top.isEmpty ? nil : top
+        if stored != topLevel {
+            topLevel = stored
+            changed = true
+        }
+        if changed { prune() }
+        return changed
     }
 
     /// Records a fresh listing (enumeration or committed poll) of one folder.
     public mutating func record(dirId: String, containerId: String, children: [String: String], at now: Date) {
         let active = max(dirs[dirId]?.activeAt ?? now, now)
         dirs[dirId] = KnownDirectory(dirId: dirId, containerId: containerId, children: children, listedAt: now, activeAt: active)
+        restoreTopLevelDirectories(at: now)
         prune()
     }
 
     /// Finder looked at this folder (or an item in it): poll it first.
-    public mutating func touch(dirId: String, at now: Date) {
-        guard var d = dirs[dirId] else { return }
-        d.activeAt = max(d.activeAt, now)
-        dirs[dirId] = d
+    ///
+    /// A folder that was evicted (or never recorded) is re-added as "not listed yet"
+    /// so the next poll checks it; before, opening it in Finder was a no-op and it
+    /// stayed invisible to remote-change detection. `containerId` is the exact
+    /// identifier Finder knows the folder under, when the caller has it. Without a
+    /// container identifier the folder is only re-added when it can be recovered
+    /// from a recorded listing, because children reported under a wrong parent
+    /// identifier would desync Finder.
+    /// Returns true when the ledger's folder set changed (caller persists it).
+    @discardableResult
+    public mutating func touch(dirId: String, containerId: String? = nil, at now: Date) -> Bool {
+        if var d = dirs[dirId] {
+            d.activeAt = max(d.activeAt, now)
+            dirs[dirId] = d
+            return false
+        }
+        var container = containerId.flatMap { $0.isEmpty ? nil : $0 }
+        if let c = container, c.hasPrefix("f:") { container = nil }
+        if container == nil { container = knownContainerId(for: dirId) }
+        guard let container else { return false }
+        dirs[dirId] = KnownDirectory(dirId: dirId, containerId: container, children: [:], listedAt: .distantPast, activeAt: now)
+        restoreTopLevelDirectories(at: now)
+        prune()
+        return true
     }
 
     /// Forget a folder (deleted remotely) and every folder below it that we know.
     public mutating func forget(dirIds: Set<String>) {
-        for id in dirIds { dirs[id] = nil }
+        for id in dirIds {
+            dirs[id] = nil
+            topLevel?[id] = nil
+        }
     }
 
-    /// Folders to list on a poll pass: most recently active first, root always.
+    /// Folders to list on a poll pass: root first, then top-level folders (least
+    /// recently listed first, so they take turns when there are many), then deeper
+    /// folders most recently active first. Top-level folders such as `Backups`
+    /// (Backup Sync destinations) are therefore never starved by deep subfolders.
     public func directoriesToPoll(limit: Int = RemoteChangeLedger.maxPolledDirectories) -> [KnownDirectory] {
-        let sorted = dirs.values.sorted {
-            if $0.dirId.isEmpty != $1.dirId.isEmpty { return $0.dirId.isEmpty }
-            if $0.activeAt != $1.activeAt { return $0.activeAt > $1.activeAt }
-            return $0.dirId < $1.dirId
+        let top = Set(topLevelDirectories.keys)
+        func rank(_ d: KnownDirectory) -> Int { d.dirId.isEmpty ? 0 : (top.contains(d.dirId) ? 1 : 2) }
+        let sorted = dirs.values.sorted { a, b in
+            let ra = rank(a), rb = rank(b)
+            if ra != rb { return ra < rb }
+            if ra == 1, a.listedAt != b.listedAt { return a.listedAt < b.listedAt }
+            if a.activeAt != b.activeAt { return a.activeAt > b.activeAt }
+            return a.dirId < b.dirId
         }
         return Array(sorted.prefix(max(limit, 0)))
     }
 
+    /// Keeps at most `maxDirectories` folders: root and top-level folders first,
+    /// then the most recently active deeper folders.
     private mutating func prune() {
         guard dirs.count > Self.maxDirectories else { return }
         let keep = directoriesToPoll(limit: Self.maxDirectories)
@@ -168,7 +292,10 @@ public struct RemoteChangeLedger: Codable, Equatable, Sendable {
               let ledger = try? JSONDecoder().decode(RemoteChangeLedger.self, from: data),
               ledger.version == formatVersion
         else { return nil }
-        return ledger
+        var healed = ledger
+        // Ledgers written by <= 1.2.13 may have lost top-level folders to eviction.
+        healed.restoreTopLevelDirectories(at: Date())
+        return healed
     }
 
     public func save(to url: URL?) {
