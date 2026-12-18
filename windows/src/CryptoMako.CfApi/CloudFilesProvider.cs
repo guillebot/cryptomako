@@ -40,7 +40,7 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
     public int InFlightWriteBacks => Volatile.Read(ref _inFlightWriteBacks);
 
     /// <summary>Local files whose upload failed and that still exist (absolute paths).</summary>
-    public IReadOnlyList<string> DirtyFiles => _dirtyFiles.Keys.Where(File.Exists).ToList();
+    public IReadOnlyList<string> DirtyFiles => _dirtyFiles.Keys.Where(f => File.Exists(f) && !IsUnchangedPlaceholder(f)).ToList();
 
     /// <summary>Changes not yet in the vault: in-flight write-backs + failed ones still on disk.</summary>
     public int PendingUploads => InFlightWriteBacks + DirtyFiles.Count;
@@ -656,8 +656,14 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
         var session = Session;
         if (session is null) return 0;
         var ok = 0;
-        foreach (var fsPath in DirtyFiles)
+        foreach (var fsPath in _dirtyFiles.Keys.Where(File.Exists).ToList())
         {
+            // Never changed (or dehydrated again): nothing of this PC's to upload.
+            if (IsUnchangedPlaceholder(fsPath))
+            {
+                _dirtyFiles.TryRemove(fsPath, out _);
+                continue;
+            }
             var vaultPath = TryMapFsPathToVaultCleartext(SyncRootPath, fsPath);
             if (vaultPath is null) continue;
             byte[]? clear = null;
@@ -1265,6 +1271,74 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
 
 
     /// <summary>
+    /// True when the local file holds no unsynced change: it is a dehydrated placeholder
+    /// (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: no local content), or Cloud Files reports it in sync.
+    /// Files that are not placeholders (created locally, or replaced by a plain file on save) are
+    /// never "unchanged" here, so real local edits are still uploaded / preserved.
+    /// </summary>
+    public static bool IsUnchangedPlaceholder(string fsPath)
+    {
+        try
+        {
+            if (!File.Exists(fsPath)) return false;
+            var attrs = File.GetAttributes(fsPath);
+            if ((attrs & FileAttributes.ReparsePoint) == 0) return false;
+            const FileAttributes RecallOnDataAccess = (FileAttributes)0x00400000;
+            if ((attrs & RecallOnDataAccess) != 0) return true;
+            return TryGetPlaceholderInSync(fsPath) == true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Cloud Files in-sync state of a placeholder; null when it cannot be read.</summary>
+    public static bool? TryGetPlaceholderInSync(string absoluteFsPath)
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17134))
+            return null;
+        try
+        {
+            var openHr = CfOpenFileWithOplock(
+                absoluteFsPath,
+                CF_OPEN_FILE_FLAGS.CF_OPEN_FILE_FLAG_NONE,
+                out var protectedHandle);
+            if (openHr.Failed || protectedHandle is null || protectedHandle.IsInvalid)
+                return null;
+            using (protectedHandle)
+            {
+                var win32 = CfGetWin32HandleFromProtectedHandle(protectedHandle);
+                if (win32 == HFILE.NULL || win32.IsNull)
+                    return null;
+                var size = Marshal.SizeOf<CF_PLACEHOLDER_STANDARD_INFO>() + 4096;
+                var buf = Marshal.AllocHGlobal(size);
+                try
+                {
+                    var hr = CfGetPlaceholderInfo(
+                        win32,
+                        CF_PLACEHOLDER_INFO_CLASS.CF_PLACEHOLDER_INFO_STANDARD,
+                        buf,
+                        (uint)size,
+                        out var returned);
+                    if (hr.Failed || returned == 0)
+                        return null;
+                    var info = Marshal.PtrToStructure<CF_PLACEHOLDER_STANDARD_INFO>(buf);
+                    return info.InSyncState == CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_IN_SYNC;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
     /// NOTIFY_FILE_CLOSE_COMPLETION: completion-only (no deny ACK). Write-back hydrated
     /// cleartext â†’ vault put (remote 2xx). On success mark in-sync; on failure leave dirty (fail-closed).
     /// Skips closes flagged DELETED (NOTIFY_DELETE owns vault delete).
@@ -1285,6 +1359,18 @@ public sealed class CloudFilesProvider : IDisposable, IExplorerViewer
             return;
         if (!File.Exists(fsPath) || Directory.Exists(fsPath))
             return;
+
+        // Read-only opens (media players, thumbnails, copy-out) close hydrated files that were never
+        // changed, and a dehydrated placeholder has no local content at all. Neither is a local change:
+        // uploading them again is pointless, and for files over 2 GiB it cannot work (the whole file is
+        // read into one byte[], and the download fails with "maximum buffer size: 2147483647").
+        // Such closes used to mark the file dirty, so Lock with "Remove from this PC when locked"
+        // waited 45 s and then asked "hasn't finished uploading" forever.
+        if (IsUnchangedPlaceholder(fsPath))
+        {
+            provider._dirtyFiles.TryRemove(fsPath, out _);
+            return;
+        }
 
         byte[]? clear = null;
         Interlocked.Increment(ref provider._inFlightWriteBacks);

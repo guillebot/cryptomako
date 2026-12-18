@@ -69,6 +69,41 @@ public static class SyncRootRemoval
         }
     }
 
+    /// <summary>
+    /// Fast "delete" of a big local tree: renames <paramref name="path"/> to "&lt;path&gt;-removed-&lt;stamp&gt;"
+    /// (a directory rename, instant even for hundreds of thousands of placeholders) and returns that
+    /// folder so the caller can delete it in the background. Returns null when <paramref name="path"/>
+    /// does not exist or cannot be renamed (caller falls back to <see cref="DeleteTree"/>).
+    /// </summary>
+    public static string? MoveAsideForRemoval(string path, DateTimeOffset? now = null)
+    {
+        if (!Directory.Exists(path)) return null;
+        var stamp = (now ?? DateTimeOffset.UtcNow).ToString("yyyyMMddHHmmssfff", System.Globalization.CultureInfo.InvariantCulture);
+        for (var n = 0; n < 100; n++)
+        {
+            var aside = path + "-removed-" + stamp + (n == 0 ? "" : "-" + n);
+            if (Directory.Exists(aside)) continue;
+            try
+            {
+                Directory.Move(path, aside);
+                return aside;
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+        return null;
+    }
+
+    /// <summary>Best-effort background delete of a folder moved aside by <see cref="MoveAsideForRemoval"/>.</summary>
+    public static Task DeleteInBackgroundAsync(IEnumerable<string> paths) =>
+        Task.Run(() =>
+        {
+            foreach (var p in paths)
+            {
+                try { DeleteTree(p); } catch { /* retried at launch */ }
+            }
+        });
+
     /// <summary>Earlier copies of this sync root (<c>&lt;root&gt;-dead-*</c> from reconnects, <c>&lt;root&gt;-removed-*</c>).</summary>
     public static IReadOnlyList<string> LeftoverDirs(string syncRootPath)
     {

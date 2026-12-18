@@ -68,6 +68,7 @@ public sealed partial class MainWindow : Window
         BucketBox.TextChanged += (_, _) => UpdateFieldWarnings();
         UpdateFieldWarnings();
         _vm.PropertyChanged += OnVmPropertyChanged;
+        _vm.LockActivity.Changed += OnLockActivityChanged;
         RefreshStatusStrip();
 
         // Backup progress, log lines and other view-model changes arrive from worker threads.
@@ -192,7 +193,10 @@ public sealed partial class MainWindow : Window
 
         // Compact vault state lives in the top-bar StatusBarText (no large badges).
         RefreshVaultStatusText();
-        VaultStateText.Text = _vm.VaultProfiles.Count == 0
+        var lockText = _vm.LockActivity.Text;
+        VaultStateText.Text = !string.IsNullOrEmpty(lockText)
+            ? $"{_vm.ActiveVaultName}: {lockText}"
+            : _vm.VaultProfiles.Count == 0
             ? "No vault saved yet: use Add Vault… (or Save settings for vault #1)"
             : $"{_vm.ActiveVaultName}: {_vm.Selected.StateLabel}   ({_vm.StatusTrayLabel})";
 
@@ -219,14 +223,17 @@ public sealed partial class MainWindow : Window
         var unlocked = _vm.IsUnlocked;
         var explorer = _vm.IsExplorerViewerConnected;
 
-        UnlockButton.IsEnabled = !unlocked;
-        LockButton.IsEnabled = unlocked;
+        var locking = _vm.LockActivity.IsLocking;
+        UnlockButton.IsEnabled = !unlocked && !locking;
+        LockButton.IsEnabled = unlocked && !locking;
+        LockButton.Content = locking ? "Locking…" : "Lock";
+        LockAllButton.Content = locking ? "Locking…" : "Lock All";
 
         // Connect needs an unlocked vault and an idle (disconnected) viewer.
         ConnectExplorerButton.IsEnabled = unlocked && !explorer;
         DisconnectExplorerButton.IsEnabled = explorer && !_disconnectingExplorer;
 
-        LockAllButton.IsEnabled = _vm.UnlockedCount > 0;
+        LockAllButton.IsEnabled = _vm.UnlockedCount > 0 && !locking;
         // Backup sources go to their own destination vault: Sync needs at least one unlocked vault.
         SyncNowButton.IsEnabled = _vm.AnyUnlocked && !_vm.IsBackupSyncRunning;
         CancelBackupSyncButton.Visibility = _vm.IsBackupSyncRunning ? Visibility.Visible : Visibility.Collapsed;
@@ -244,8 +251,29 @@ public sealed partial class MainWindow : Window
         RefreshTransferModeUi();
     }
 
+    /// <summary>Lock progress arrives from worker threads: apply it on the UI thread right away.</summary>
+    private void OnLockActivityChanged()
+    {
+        if (DispatcherQueue.HasThreadAccess) RefreshLockUi();
+        else DispatcherQueue.TryEnqueue(RefreshLockUi);
+    }
+
+    private void RefreshLockUi()
+    {
+        RefreshCommandEnablement();
+        RefreshVaultStatusText();
+    }
+
     private void RefreshVaultStatusText()
     {
+        // While a Lock runs, the status line shows what the lock is doing ("Locking… …").
+        var locking = _vm.LockActivity.Text;
+        if (!string.IsNullOrEmpty(locking))
+        {
+            StatusBarText.Text = locking;
+            VaultStateText.Text = $"{_vm.ActiveVaultName}: {locking}";
+            return;
+        }
         // StatusBarText already shows _vm.Status; prefix a short vault/explorer cue when helpful.
         var core = _vm.Status ?? "";
         if (_vm.Busy && !core.Contains("busy", StringComparison.OrdinalIgnoreCase))
