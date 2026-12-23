@@ -465,48 +465,49 @@ final class VaultController: ObservableObject, Identifiable {
         return outcome
     }
 
-    /// 0 when nothing is pending. Bounded: 45s for this vault's uploads, then 30s for
-    /// fileproviderd to hand over changes it still holds.
+    /// 0 when nothing is pending. Bounded: waits for this vault's uploads, then a brief
+    /// non-blocking grace period for fileproviderd to hand over any freshly-saved local edit.
     private func pendingChangesAfterWait(context: LockRemovalContext) async -> Int {
         // Once locked the extension refuses uploads, so waiting cannot help; removal
         // preserves whatever is dirty.
         guard isUnlocked else { return 0 }
-        let uploadWait = context == .sleep ? LeaveNoTraces.Trigger.sleep.uploadWait : LeaveNoTraces.Trigger.manual.uploadWait
-        let drained = await TransferMetrics.waitUntilIdle(vaultID: id, timeoutSeconds: uploadWait, quietSeconds: 0.75) { [weak self] snap in
-            Task { @MainActor in
-                guard let self else { return }
-                let mine = snap.counters(forVault: self.id)
-                if mine.inFlight > 0 {
-                    self.detail = "Locking — waiting for \(mine.inFlight) upload\(mine.inFlight == 1 ? "" : "s") before removing \(self.name) from this Mac…"
+        let trigger: LeaveNoTraces.Trigger = switch context {
+        case .lock: .manual
+        case .quit: .quit
+        case .sleep: .sleep
+        case .launch: .cleanup
+        }
+        let uploadWait = trigger.uploadWait
+        let stabilizationWait = trigger.stabilizationWait
+        let vaultID = id
+        let result = await LockPendingUploads.waitAndResolve(
+            stabilizationTimeout: stabilizationWait,
+            waitForUploads: { [weak self] in
+                await TransferMetrics.waitUntilIdle(vaultID: vaultID, timeoutSeconds: uploadWait, quietSeconds: 0.75) { [weak self] snap in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        let mine = snap.counters(forVault: self.id)
+                        if mine.inFlight > 0 {
+                            self.detail = "Locking — waiting for \(mine.inFlight) upload\(mine.inFlight == 1 ? "" : "s") before removing \(self.name) from this Mac…"
+                        }
+                    }
+                }
+            },
+            inFlightCount: { TransferMetrics.load(vaultID: vaultID).inFlight },
+            waitForStabilization: { [weak self] in
+                guard let manager = await self?.ownDomainManager() else { return }
+                do {
+                    try await manager.waitForStabilization()
+                } catch {
+                    // Disconnected or unsupported: nothing more will sync; removal preserves dirty data.
+                    Self.log.info?.notice("lock: waitForStabilization: \(LogRedaction.describe(error), privacy: .public)")
                 }
             }
+        )
+        if result.stabilizationTimedOut && result.pendingCount == 0 {
+            Self.log.info?.notice("lock: waitForStabilization timed out after \(Int(stabilizationWait), privacy: .public)s with 0 uploads in flight; proceeding with .preserveDirtyUserData")
         }
-        if !drained {
-            return max(TransferMetrics.load(vaultID: id).inFlight, 1)
-        }
-        guard let manager = await ownDomainManager() else { return 0 }
-        let settled = await Self.withTimeout(seconds: context == .sleep ? 5 : 30) {
-            do {
-                try await manager.waitForStabilization()
-            } catch {
-                // Disconnected or unsupported: nothing more will sync; removal preserves dirty data.
-                Self.log.info?.notice("lock: waitForStabilization: \(LogRedaction.describe(error), privacy: .public)")
-            }
-        }
-        return settled ? 0 : max(TransferMetrics.load(vaultID: id).inFlight, 1)
-    }
-
-    private static func withTimeout(seconds: Double, _ work: @escaping @Sendable () async -> Void) async -> Bool {
-        await withTaskGroup(of: Bool.self) { group in
-            group.addTask { await work(); return true }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                return false
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
-        }
+        return result.pendingCount
     }
 
     private func ownDomainManager() async -> NSFileProviderManager? {

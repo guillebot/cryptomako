@@ -143,4 +143,91 @@ final class LockRemovalTests: XCTestCase {
         let names = files.finderCacheFiles.map(\.lastPathComponent)
         XCTAssertEqual(Set(names), ["capability-refresh-v2-v1.json", "capability-refresh-items-v1.json", "fileprovider-remote-changes-v1.json"])
     }
+
+    func testStabilizationTimeoutWithZeroInFlightProceedsToLock() async {
+        let start = Date()
+        let result = await LockPendingUploads.waitAndResolve(
+            stabilizationTimeout: 0.1,
+            waitForUploads: { true },
+            inFlightCount: { 0 },
+            waitForStabilization: {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 5.0) {
+                        cont.resume()
+                    }
+                }
+            }
+        )
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertEqual(result, LockPendingUploads.Result(pendingCount: 0, stabilizationTimedOut: true))
+        XCTAssertLessThan(elapsed, 1.0, "Hung stabilization must time out promptly and allow lock to proceed when no uploads are in flight")
+    }
+
+    func testStabilizationTimeoutWithActiveUploadsReportsRealCount() async {
+        let counter = InFlightBox([0, 3])
+        let start = Date()
+        let result = await LockPendingUploads.waitAndResolve(
+            stabilizationTimeout: 0.1,
+            waitForUploads: { true },
+            inFlightCount: { counter.next() },
+            waitForStabilization: {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 5.0) {
+                        cont.resume()
+                    }
+                }
+            }
+        )
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertEqual(result, LockPendingUploads.Result(pendingCount: 3, stabilizationTimedOut: true))
+        XCTAssertLessThan(elapsed, 1.0)
+    }
+
+    func testUploadsNotDrainedSkipsStabilizationAndReportsPending() async {
+        let stabilizationCalled = InFlightBox([0])
+        let result = await LockPendingUploads.waitAndResolve(
+            stabilizationTimeout: 0.1,
+            waitForUploads: { false },
+            inFlightCount: { 2 },
+            waitForStabilization: {
+                stabilizationCalled.set(1)
+            }
+        )
+        XCTAssertEqual(result, LockPendingUploads.Result(pendingCount: 2, stabilizationTimedOut: false))
+        XCTAssertEqual(stabilizationCalled.peek(), 0)
+    }
+
+    func testStabilizationSettlingWithZeroInFlightReturnsZeroWithoutTimeout() async {
+        let result = await LockPendingUploads.waitAndResolve(
+            stabilizationTimeout: 2.0,
+            waitForUploads: { true },
+            inFlightCount: { 0 },
+            waitForStabilization: {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        )
+        XCTAssertEqual(result, LockPendingUploads.Result(pendingCount: 0, stabilizationTimedOut: false))
+    }
+}
+
+private final class InFlightBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Int]
+    init(_ values: [Int]) { self.values = values }
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        if values.count > 1 { return values.removeFirst() }
+        return values.first ?? 0
+    }
+    func set(_ v: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        values = [v]
+    }
+    func peek() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return values.first ?? 0
+    }
 }
