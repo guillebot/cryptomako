@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.2.14
+
+### macOS
+- **Lock & Erase ("Leave no traces when locked"):** bounded File Provider
+  stabilization waits with a non-blocking timeout and re-checked in-flight
+  uploads so Lock & Erase no longer hangs or falsely reports pending changes
+  when File Provider is busy. (#159)
+- **Non-S3 HTTP 404 error reporting:** detect non-S3 404 responses (such as
+  HTML pages or reverse-proxy errors) and surface the HTTP 404 status, server
+  detail, and endpoint/proxy guidance instead of "cannot find d/". (#160)
+- **Logging settings:** added on/off toggle and log level setting using the
+  shared `logLevel` contract. (#152)
+- **Security and reliability:** fail-closed production review fixes and content
+  size checks (H2, H4). (#149, #151)
+
+### Windows
+- WinFsp Phase 1: ranged object reads and streaming chunked vault file reader. (#156)
+- Multipart uploads for large backup files, XML body hash signing for
+  `CompleteMultipartUpload`, persistent `app.log`, and Debug logs checkbox. (#147, #148)
+- Single instance, reliable tray icon, non-blocking Explorer connect/unregister/delete,
+  healthy sync root reuse, and `CryptoMako - <vault>` naming for vault #1. (#141, #142, #144, #146)
+
 ## 1.2.13
 
 ### macOS
