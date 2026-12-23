@@ -250,6 +250,94 @@ final class S3ObjectStoreTests: XCTestCase {
         }
     }
 
+    func testNonS3HTML404OnListImmediateIsNotReportedAsMissingObject() async throws {
+        let nginx404 = "<html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1></center><hr><center>nginx/1.27.4</center></body></html>"
+        MockURLProtocol.handler = { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 404,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Server": "nginx/1.27.4",
+                ]
+            )!
+            return (response, Data(nginx404.utf8))
+        }
+        do {
+            _ = try await store.listImmediate(prefix: "d/")
+            XCTFail("expected transport error for non-S3 404")
+        } catch ObjectStoreError.transport(let message) {
+            XCTAssertTrue(message.contains("HTTP 404 for d/ (GET)"), message)
+            XCTAssertTrue(message.contains("NonS3Response"), message)
+            XCTAssertTrue(message.contains("nginx/1.27.4"), message)
+            XCTAssertFalse(message.contains("<"), message)
+        }
+    }
+
+    func testNonS3PlainText404OnListImmediateIsNotReportedAsMissingObject() async throws {
+        MockURLProtocol.handler = { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 404,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/plain; charset=utf-8"]
+            )!
+            return (response, Data("404 page not found\n".utf8))
+        }
+        do {
+            _ = try await store.listImmediate(prefix: "d/")
+            XCTFail("expected transport error for plain-text non-S3 404")
+        } catch ObjectStoreError.transport(let message) {
+            XCTAssertTrue(message.contains("HTTP 404 for d/ (GET)"), message)
+            XCTAssertTrue(message.contains("NonS3Response: 404 page not found"), message)
+        }
+    }
+
+    func testNonS3HTML404OnHeadIsNotReportedAsMissingObject() async throws {
+        MockURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "HEAD")
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 404,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "text/html",
+                    "Server": "nginx/1.27.4",
+                ]
+            )!
+            return (response, Data())
+        }
+        do {
+            _ = try await store.headObject(key: "vault.cryptomator")
+            XCTFail("expected transport error for HTML HEAD 404")
+        } catch ObjectStoreError.transport(let message) {
+            XCTAssertTrue(message.contains("HTTP 404 for vault.cryptomator (HEAD)"), message)
+            XCTAssertTrue(message.contains("NonS3Response: text/html (nginx/1.27.4)"), message)
+        }
+    }
+
+    func testRealS3EmptyHead404RemainsNotFound() async throws {
+        for headers in [["Content-Type": "application/xml"], [:]] {
+            MockURLProtocol.handler = { request in
+                XCTAssertEqual(request.httpMethod, "HEAD")
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 404,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: headers
+                )!
+                return (response, Data())
+            }
+            do {
+                _ = try await store.headObject(key: "vault.cryptomator")
+                XCTFail("expected notFound")
+            } catch ObjectStoreError.notFound(let key) {
+                XCTAssertEqual(key, "vault.cryptomator")
+            }
+        }
+    }
+
     // MARK: 1.2.8 conditional uploads and server-side copy
 
     private func tempFile(_ text: String) throws -> URL {

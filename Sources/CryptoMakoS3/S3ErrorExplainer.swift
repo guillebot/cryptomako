@@ -147,7 +147,8 @@ public enum S3ErrorExplainer {
         let what = [detail.method, detail.key].compactMap { $0 }.joined(separator: " ")
         let reference = " (S3 \(detail.code ?? "HTTP \(detail.status ?? 0)")\(what.isEmpty ? "" : " on \(what)"))"
         // A 403 without a body (HEAD) is treated like AccessDenied.
-        let code = detail.code ?? (detail.status == 403 ? "AccessDenied" : nil)
+        // A 404 that reached transport without an S3 error code is a non-S3 HTTP 404.
+        let code = detail.code ?? (detail.status == 403 ? "AccessDenied" : detail.status == 404 ? "NonS3Response" : nil)
         switch code {
         case "AccessDenied"?:
             if detail.method == "DELETE" {
@@ -173,6 +174,11 @@ public enum S3ErrorExplainer {
             return "The server rejected the request because this Mac's clock and the server's clock differ too much\(reference). Fix the date and time on either side."
         case "InvalidBucketName"?:
             return "\(name.prefix(1).uppercased() + name.dropFirst()) isn't a valid bucket name\(reference)."
+        case "NonS3Response"?:
+            let detailSuffix = detail.message.map { ": \($0)" } ?? ""
+            let target = what.isEmpty ? "" : " on \(what)"
+            return "The endpoint returned HTTP 404\(target) that is not an S3 API response\(detailSuffix). "
+                + "Check the endpoint URL, hostname/Host header routing, and reverse proxy configuration to make sure it forwards to your S3 server."
         default:
             var summary = [detail.code, detail.message].compactMap { $0 }.joined(separator: ": ")
             while summary.hasSuffix(".") { summary.removeLast() }

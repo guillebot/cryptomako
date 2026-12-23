@@ -114,4 +114,110 @@ final class VaultCreatorTests: XCTestCase {
         XCTAssertEqual(s.config.format, 8)
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("vault.cryptomator").path))
     }
+
+    private func makeMockS3Store() throws -> S3ObjectStore {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        return try S3ObjectStore(
+            settings: S3Settings(
+                endpoint: URL(string: "http://127.0.0.1:9000")!,
+                region: "us-east-1",
+                bucket: "vault",
+                accessKey: "k",
+                secretKey: "s",
+                pathStyle: true
+            ),
+            session: session
+        )
+    }
+
+    func testProbeSurfacesNonS3HTML404OnHead() async throws {
+        defer { MockURLProtocol.handler = nil }
+        let store = try makeMockS3Store()
+        var methods: [String] = []
+        MockURLProtocol.handler = { request in
+            methods.append(request.httpMethod ?? "?")
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 404,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "text/html",
+                    "Server": "nginx/1.27.4",
+                ]
+            )!
+            return (response, Data())
+        }
+        do {
+            _ = try await VaultCreator.probe(store: store, location: location())
+            XCTFail("expected non-S3 404 error from probe")
+        } catch {
+            let explained = S3ErrorExplainer.humanReadable(error, bucket: "vault")
+            XCTAssertTrue(explained.contains("HTTP 404"), explained)
+            XCTAssertTrue(explained.contains("not an S3 API response"), explained)
+            XCTAssertTrue(explained.contains("reverse proxy"), explained)
+            XCTAssertFalse(explained.contains("object not found"), explained)
+        }
+        XCTAssertEqual(methods, ["HEAD"], "should fail immediately on HTML HEAD 404")
+    }
+
+    func testProbeSurfacesNonS3404OnListImmediate() async throws {
+        defer { MockURLProtocol.handler = nil }
+        let store = try makeMockS3Store()
+        MockURLProtocol.handler = { request in
+            if request.httpMethod == "HEAD" {
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 404,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "text/plain"]
+                )!
+                return (response, Data())
+            }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 404,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/html", "Server": "nginx/1.27.4"]
+            )!
+            return (response, Data("<html><body><h1>404 Not Found</h1></body></html>".utf8))
+        }
+        do {
+            _ = try await VaultCreator.probe(store: store, location: location())
+            XCTFail("expected non-S3 404 error from listImmediate")
+        } catch {
+            let explained = S3ErrorExplainer.humanReadable(error, bucket: "vault")
+            XCTAssertTrue(explained.contains("HTTP 404"), explained)
+            XCTAssertTrue(explained.contains("GET d/"), explained)
+            XCTAssertTrue(explained.contains("not an S3 API response"), explained)
+            XCTAssertFalse(explained.contains("object not found"), explained)
+        }
+    }
+
+    func testProbeTreatsRealS3EmptyHead404AndEmptyListingAsEmpty() async throws {
+        defer { MockURLProtocol.handler = nil }
+        let store = try makeMockS3Store()
+        MockURLProtocol.handler = { request in
+            if request.httpMethod == "HEAD" {
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 404,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/xml"]
+                )!
+                return (response, Data())
+            }
+            let xml = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/xml"]
+            )!
+            return (response, Data(xml.utf8))
+        }
+        let probe = try await VaultCreator.probe(store: store, location: location())
+        XCTAssertEqual(probe, .empty)
+    }
 }

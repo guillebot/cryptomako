@@ -142,8 +142,16 @@ public final class S3ObjectStore: ObjectStore {
         } catch {
             throw ObjectStoreError.transport(describe(error))
         }
+        let errorBody: Data?
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode),
+           let handle = try? FileHandle(forReadingFrom: tempURL) {
+            defer { try? handle.close() }
+            errorBody = try? handle.read(upToCount: 4096)
+        } else {
+            errorBody = nil
+        }
         do {
-            try check(response, key: key, body: nil, method: "GET")
+            try check(response, key: key, body: errorBody, method: "GET")
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
             throw error
@@ -482,10 +490,16 @@ public final class S3ObjectStore: ObjectStore {
         case 200...299:
             return
         case 404:
-            // A missing bucket is a configuration error, not a missing object.
-            let code = body.flatMap(S3ErrorBody.parse)?.code
-            guard code == "NoSuchBucket" else { throw ObjectStoreError.notFound(key) }
-            throw ObjectStoreError.transport("HTTP 404 for \(key) (\(method))\(Self.errorDetail(body))")
+            // A missing bucket or a non-S3 reverse-proxy/web-server 404 is a
+            // configuration error, not a missing object.
+            let parsed = body.flatMap(S3ErrorBody.parse)
+            if parsed?.code == "NoSuchBucket" {
+                throw ObjectStoreError.transport("HTTP 404 for \(key) (\(method))\(Self.errorDetail(body))")
+            }
+            if Self.isNonS3NotFound(response: http, body: body, parsedError: parsed) {
+                throw ObjectStoreError.transport("HTTP 404 for \(key) (\(method))\(Self.nonS3Detail(response: http, body: body))")
+            }
+            throw ObjectStoreError.notFound(key)
         case 412:
             throw ObjectStoreError.preconditionFailed(key)
         case 409 where body.flatMap(S3ErrorBody.parse)?.code == "ConditionalRequestConflict":
@@ -507,6 +521,54 @@ public final class S3ObjectStore: ObjectStore {
             .components(separatedBy: .newlines).joined(separator: " ")
             .trimmingCharacters(in: .whitespaces)
         return text.isEmpty ? "" : " " + text
+    }
+
+    private static func isHTMLContentType(_ response: HTTPURLResponse) -> Bool {
+        guard let raw = response.value(forHTTPHeaderField: "Content-Type") else { return false }
+        let mediaType = raw.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return mediaType == "text/html" || mediaType == "application/xhtml+xml"
+    }
+
+    /// True when an HTTP 404 clearly came from a non-S3 server (e.g. nginx, Apache,
+    /// Traefik, or another reverse proxy) rather than an S3-compatible API.
+    /// Real S3 providers return either <Error><Code>NoSuchKey</Code>...</Error> XML
+    /// on GET or an empty non-HTML body on HEAD.
+    private static func isNonS3NotFound(
+        response: HTTPURLResponse,
+        body: Data?,
+        parsedError: S3ErrorBody?
+    ) -> Bool {
+        if parsedError != nil { return false }
+        if isHTMLContentType(response) { return true }
+        guard let body, !body.isEmpty else { return false }
+        let trimmed = String(decoding: body.prefix(512), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty
+    }
+
+    /// Tag-free summary of a non-S3 404 response for S3ErrorExplainer.
+    private static func nonS3Detail(response: HTTPURLResponse, body: Data?) -> String {
+        let server = response.value(forHTTPHeaderField: "Server")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let serverPart = (server?.isEmpty == false) ? " (\(server!))" : ""
+        if isHTMLContentType(response) {
+            return " NonS3Response: text/html\(serverPart)"
+        }
+        if let body, !body.isEmpty {
+            let raw = String(decoding: body.prefix(256), as: UTF8.self)
+            let stripped = raw.replacingOccurrences(of: #"(?:<[^>]*>)|[<>]"#, with: " ", options: .regularExpression)
+            let collapsed = stripped
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if !collapsed.isEmpty {
+                let excerpt = collapsed.count > 120 ? String(collapsed.prefix(120)) : collapsed
+                return " NonS3Response: \(excerpt)\(serverPart)"
+            }
+        }
+        return serverPart.isEmpty ? " NonS3Response" : " NonS3Response:\(serverPart)"
     }
 
     /// Never interpolate the request: it carries the Authorization header.
