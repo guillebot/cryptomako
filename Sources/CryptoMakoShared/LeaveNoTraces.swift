@@ -57,6 +57,15 @@ public enum LeaveNoTraces {
             case .cleanup: return 0
             }
         }
+        /// Brief grace period for fileproviderd to hand over any freshly-saved local
+        /// change after in-flight uploads drain (seconds).
+        public var stabilizationWait: TimeInterval {
+            switch self {
+            case .manual, .quit: return 8
+            case .sleep: return 5
+            case .cleanup: return 0
+            }
+        }
     }
 }
 

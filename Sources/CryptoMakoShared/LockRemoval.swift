@@ -110,3 +110,50 @@ public enum PreservedUserData {
         return items.contains { $0.lastPathComponent != ".DS_Store" }
     }
 }
+
+/// Pure, AppKit/FileProvider-free pending-upload resolution used before Lock & Erase.
+///
+/// 1. Waits for real uploads to drain (`waitForUploads`). If they do not drain (or uploads
+///    are still in flight), returns the positive pending count so the user is prompted.
+/// 2. Gives `fileproviderd` a bounded grace period (`waitForStabilization`, using a true
+///    non-blocking timeout) in case a freshly-saved local edit hasn't been handed to the
+///    extension yet.
+/// 3. Re-checks real in-flight uploads afterward. If stabilization timed out with 0
+///    uploads in flight (e.g. another app is reading/materializing files or Spotlight is
+///    indexing), returns 0 so Lock & Erase proceeds to `remove(_, mode: .preserveDirtyUserData)`.
+public enum LockPendingUploads {
+    public struct Result: Equatable, Sendable {
+        public let pendingCount: Int
+        public let stabilizationTimedOut: Bool
+
+        public init(pendingCount: Int, stabilizationTimedOut: Bool) {
+            self.pendingCount = pendingCount
+            self.stabilizationTimedOut = stabilizationTimedOut
+        }
+    }
+
+    public static func waitAndResolve(
+        stabilizationTimeout: TimeInterval,
+        waitForUploads: @Sendable () async -> Bool,
+        inFlightCount: @Sendable () -> Int,
+        waitForStabilization: (@Sendable () async -> Void)?
+    ) async -> Result {
+        let drained = await waitForUploads()
+        let afterDrain = inFlightCount()
+        if !drained {
+            return Result(pendingCount: max(afterDrain, 1), stabilizationTimedOut: false)
+        }
+        if afterDrain > 0 {
+            return Result(pendingCount: afterDrain, stabilizationTimedOut: false)
+        }
+        guard let waitForStabilization else {
+            return Result(pendingCount: 0, stabilizationTimedOut: false)
+        }
+        let settled = await AsyncTimeout.run(seconds: stabilizationTimeout, operation: waitForStabilization)
+        let afterStabilization = inFlightCount()
+        if afterStabilization > 0 {
+            return Result(pendingCount: afterStabilization, stabilizationTimedOut: !settled)
+        }
+        return Result(pendingCount: 0, stabilizationTimedOut: !settled)
+    }
+}
