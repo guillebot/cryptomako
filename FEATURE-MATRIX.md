@@ -1,8 +1,8 @@
 # Feature matrix
 
-Status for v1.2.13. Only features merged on each platform's `main` are marked yes.
+Status for v1.2.14. Only features merged on each platform's `main` are marked yes.
 
-| Feature | macOS 1.2.13 | Linux | Windows 1.2.13 (main) | iOS 1.0 (112) | Android (main, active) |
+| Feature | macOS 1.2.14 | Linux | Windows 1.2.14 (main) | iOS 1.0 (112) | Android (main, active) |
 |---|---|---|---|---|---|
 | Share vault (text + QR) | yes | no (planned) | yes (#129) | yes | yes |
 | Scan QR / paste share string | paste only | no (planned) | yes, paste (#129) | yes | yes |
