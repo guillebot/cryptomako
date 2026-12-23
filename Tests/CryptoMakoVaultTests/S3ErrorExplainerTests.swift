@@ -70,6 +70,28 @@ final class S3ErrorExplainerTests: XCTestCase {
         XCTAssertTrue(bucket.contains("Bucket “vualt” doesn't exist"), bucket)
     }
 
+    func testNonS3NotFoundExplains404AndReverseProxyRouting() {
+        let getText = S3ErrorExplainer.humanReadable(
+            ObjectStoreError.transport("HTTP 404 for d/ (GET) NonS3Response: text/html (nginx/1.27.4)"),
+            bucket: "vault"
+        )
+        XCTAssertTrue(getText.contains("HTTP 404"), getText)
+        XCTAssertTrue(getText.contains("not an S3 API response"), getText)
+        XCTAssertTrue(getText.contains("nginx/1.27.4"), getText)
+        XCTAssertTrue(getText.contains("endpoint URL"), getText)
+        XCTAssertTrue(getText.contains("Host header"), getText)
+        XCTAssertTrue(getText.contains("reverse proxy"), getText)
+        XCTAssertFalse(getText.contains("<"), getText)
+
+        let rawHtml404 = S3ErrorExplainer.humanReadable(
+            ObjectStoreError.transport("HTTP 404 for d/ (GET) <html><title>404 Not Found</title></html>"),
+            bucket: "vault"
+        )
+        XCTAssertTrue(rawHtml404.contains("HTTP 404"), rawHtml404)
+        XCTAssertTrue(rawHtml404.contains("not an S3 API response"), rawHtml404)
+        XCTAssertFalse(rawHtml404.contains("<"), rawHtml404)
+    }
+
     func testUnknownCodeAndNonHTTPErrorsPassThrough() {
         let other = S3ErrorExplainer.humanReadable(
             ObjectStoreError.transport("HTTP 503 for k (PUT) SlowDown: Please reduce your request rate."), bucket: "vault")
