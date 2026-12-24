@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.2.15
+
+### macOS
+- **Backup start & offline-launch reconnect race:** surfaced missing/locked
+  session and source-preparation errors in `backupStartError` + `.error` logs
+  instead of silently dropping backup groups; fixed the offline-launch
+  reconnect race in `VaultController` so reconnect edges during a busy launch
+  unlock are preserved; aligned Backup tab gates, rclone error handling, and
+  `BackupSyncEngine` error logging. (#162)
+- **File Provider remote-change ledger:** pinned top-level folders (such as
+  `Backups/`) in `RemoteChangeLedger` and healed evicted folders when Finder
+  opens them so large vaults no longer hide new top-level folders. (#158)
+- **Security follow-ups & tooling:** failed directory listings on read errors
+  (M3), prevented blind overwrites on version-0 metadata (M4), updated Keychain
+  items in place (M5), fixed `LogRedaction` NSError handling, added `make run`,
+  and documented security review decisions. (#154)
+
 ## 1.2.14
 
 ### macOS
