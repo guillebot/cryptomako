@@ -65,6 +65,25 @@ final class VaultAppModel: ObservableObject {
     private var autoEvictionTask: Task<Void, Never>?
     private var didLoadOnce = false
     private var vaultObservers: [String: AnyCancellable] = [:]
+    private var vaultStatusObservers: [String: AnyCancellable] = [:]
+    let backupStatusWriter = BackupStatusWriter()
+    private var lastRunBySourceID: [String: BackupStatusLastRun] = [:]
+    private var activeBackupRun: ActiveBackupRunTracker?
+    private var backupStatusRefreshTask: Task<Void, Never>?
+
+    private struct ActiveBackupRunTracker {
+        let runId: String
+        let startedAt: Date
+        let engine: BackupStatusEngine
+        let vaultID: String
+        let vaultName: String
+        let destinationEndpoint: String?
+        let destinationBucket: String?
+        let destinationPrefix: String?
+        let sources: [BackupSource]
+        let mode: BackupStatusTransferMode
+        let token: Int?
+    }
     var selectedTab: MainTab {
         get { tabSelection.selection }
         set { tabSelection.selection = newValue }
@@ -130,6 +149,7 @@ final class VaultAppModel: ObservableObject {
             return
         }
         didLoadOnce = true
+        lastRunBySourceID = backupStatusWriter.loadLastRunsBySource()
         // Fail closed until this launch unlocks: the extension must not unlock on its own.
         // (Each vault re-marks its own lock file in bootstrap; this covers the
         // legacy file even if vaults.json cannot be read.)
@@ -168,6 +188,7 @@ final class VaultAppModel: ObservableObject {
         for vault in vaults {
             vault.bootstrap(autoUnlock: true)
         }
+        writeBackupStatusSnapshot()
         Task {
             await self.adoptLegacyDomainIfNeeded()
             // Locked at launch (no auto reconnect): keep Finder disconnected, as 1.0.23 did,
@@ -186,6 +207,7 @@ final class VaultAppModel: ObservableObject {
             }
             await self.disconnectOrphanDomains()
             await self.refreshMountState()
+            self.writeBackupStatusSnapshot()
         }
         refreshTransfers()
         startAutoEvictionScheduler()
@@ -222,10 +244,22 @@ final class VaultAppModel: ObservableObject {
 
     func observeVaults() {
         vaultObservers = [:]
+        vaultStatusObservers = [:]
         for vault in vaults {
             // Forward each vault's changes so the menu bar and window lists refresh.
             vaultObservers[vault.id] = vault.objectWillChange
                 .sink { [weak self] _ in self?.objectWillChange.send() }
+            // Refresh status.json on meaningful vault state/config changes (debounced).
+            vaultStatusObservers[vault.id] = Publishers.MergeMany(
+                vault.$status.map { _ in () }.eraseToAnyPublisher(),
+                vault.$isMounted.map { _ in () }.eraseToAnyPublisher(),
+                vault.$finderURL.map { _ in () }.eraseToAnyPublisher(),
+                vault.$endpointReachable.map { _ in () }.eraseToAnyPublisher(),
+                vault.$name.map { _ in () }.eraseToAnyPublisher(),
+                vault.$settings.map { _ in () }.eraseToAnyPublisher()
+            )
+            .dropFirst(6)
+            .sink { [weak self] _ in self?.scheduleBackupStatusSnapshot() }
         }
     }
 
@@ -247,6 +281,7 @@ final class VaultAppModel: ObservableObject {
         if let legacy = next.legacyProfile {
             try legacy.settings.save()
         }
+        writeBackupStatusSnapshot()
     }
 
     // MARK: - Add / remove vaults
@@ -479,6 +514,16 @@ final class VaultAppModel: ObservableObject {
         rcloneLog = ""
         detail = "rclone sync into FUSE mount…"
         let mountPath = FuseMountController.preferredMountURL.path
+        let statusMode: BackupStatusTransferMode = isSyncMode ? .sync : .backup
+        let rcloneTracker = makeActiveRunTracker(
+            engine: .rclone,
+            vault: vault,
+            sources: sources,
+            mode: statusMode,
+            token: nil
+        )
+        activeBackupRun = rcloneTracker
+        writeBackupStatusSnapshot()
         Task.detached { [weak self] in
             // Wait briefly for mount notification
             for _ in 0..<50 {
@@ -487,13 +532,22 @@ final class VaultAppModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             guard await MainActor.run(body: { self?.fuseMount.isMounted ?? false }) else {
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     let msg = self?.fuseMount.lastError ?? "FUSE mount did not come up."
                     self?.refuseBackupStart(msg, isSyncMode: isSyncMode)
+                    self?.finalizeBackupRun(
+                        tracker: rcloneTracker,
+                        outcome: .failed,
+                        filesUploaded: 0,
+                        filesDeleted: 0,
+                        bytesUploaded: 0,
+                        error: msg
+                    )
                 }
                 return
             }
             var failures = 0
+            var lastErrorMessage: String?
             for source in sources {
                 do {
                     let code = try RcloneDriver.copy(
@@ -510,6 +564,7 @@ final class VaultAppModel: ObservableObject {
                     }
                     if code != 0 {
                         failures += 1
+                        lastErrorMessage = "rclone exited with status \(code)"
                     } else {
                         let sid = source.id
                         await MainActor.run {
@@ -518,15 +573,26 @@ final class VaultAppModel: ObservableObject {
                     }
                 } catch {
                     failures += 1
+                    lastErrorMessage = BackupStatusRedaction.redact(error: error)
                     await MainActor.run {
                         self?.detail = error.localizedDescription
                     }
                 }
             }
-            await MainActor.run {
-                self?.detail = failures == 0
+            let finalFailures = failures
+            let finalError = lastErrorMessage
+            await MainActor.run { [weak self] in
+                self?.detail = finalFailures == 0
                     ? "rclone finished into \(mountPath) (remote puts via FUSE)."
-                    : "rclone finished with \(failures) failure(s) — see log."
+                    : "rclone finished with \(finalFailures) failure(s) — see log."
+                self?.finalizeBackupRun(
+                    tracker: rcloneTracker,
+                    outcome: finalFailures == 0 ? .succeeded : .failed,
+                    filesUploaded: 0,
+                    filesDeleted: 0,
+                    bytesUploaded: 0,
+                    error: finalFailures == 0 ? nil : (finalError ?? "rclone finished with \(finalFailures) failure(s)")
+                )
             }
         }
     }
@@ -534,12 +600,13 @@ final class VaultAppModel: ObservableObject {
     // MARK: - Backup sources
 
     func persistBackupSources() {
-        var store = BackupSourcesStore(sources: backupSources)
+        let store = BackupSourcesStore(sources: backupSources)
         do {
             try store.save()
         } catch {
             detail = "Could not save backup sources: \(error.localizedDescription)"
         }
+        writeBackupStatusSnapshot()
     }
 
     /// Stamp a source after one complete successful run (native Sync or rclone+FUSE).
@@ -871,9 +938,18 @@ final class VaultAppModel: ObservableObject {
         lastBackupVaultName = vault.name
         backupRunToken &+= 1
         let token = backupRunToken
+        let statusMode: BackupStatusTransferMode = mode == .sync ? .sync : .backup
+        activeBackupRun = makeActiveRunTracker(
+            engine: .native,
+            vault: vault,
+            sources: sources,
+            mode: statusMode,
+            token: token
+        )
         backupSync.sync(sources: sources, session: session, stateURL: vault.files.backupSyncState) { [weak self] sourceID in
             self?.markBackupSourceFullySynced(sourceID)
         }
+        writeBackupStatusSnapshot()
         watchBackupSyncForFinderRefresh(vault: vault, token: token)
     }
 
@@ -915,6 +991,7 @@ final class VaultAppModel: ObservableObject {
                 }
             }
             if token == self.backupRunToken {
+                self.finalizeActiveNativeBackupRun(expectedToken: token)
                 if case .finished = self.backupSync.state {
                     // Keep pendingBackupGroups intact until we advance after Finder refresh.
                 } else {
@@ -1090,5 +1167,238 @@ extension VaultAppModel {
         vault.bootstrap(autoUnlock: false)
         return (vault, plan.notes)
     }
-}
 
+    // MARK: - Machine-readable backup status (status.json + runs.jsonl)
+
+    private func makeActiveRunTracker(
+        engine: BackupStatusEngine,
+        vault: VaultController,
+        sources: [BackupSource],
+        mode: BackupStatusTransferMode,
+        token: Int?
+    ) -> ActiveBackupRunTracker {
+        ActiveBackupRunTracker(
+            runId: UUID().uuidString,
+            startedAt: Date(),
+            engine: engine,
+            vaultID: vault.id,
+            vaultName: vault.name,
+            destinationEndpoint: vault.settings.isLocal ? nil : vault.settings.endpoint,
+            destinationBucket: vault.settings.isLocal ? nil : vault.settings.bucket,
+            destinationPrefix: vault.settings.isLocal ? nil : vault.settings.normalizedPrefix,
+            sources: sources,
+            mode: mode,
+            token: token
+        )
+    }
+
+    private func finalizeActiveNativeBackupRun(expectedToken: Int) {
+        guard let tracker = activeBackupRun,
+              tracker.engine == .native,
+              tracker.token == expectedToken
+        else {
+            return
+        }
+        let outcome: BackupStatusRunOutcome
+        let filesUploaded: Int
+        let bytesUploaded: Int64
+        let errorMessage: String?
+        switch backupSync.state {
+        case .finished(let files, let bytes):
+            outcome = .succeeded
+            filesUploaded = files
+            bytesUploaded = bytes
+            errorMessage = nil
+        case .failed(let message):
+            if message == "Cancelled" {
+                outcome = .cancelled
+                errorMessage = nil
+            } else {
+                outcome = .failed
+                errorMessage = message
+            }
+            filesUploaded = backupSync.filesUploaded
+            bytesUploaded = backupSync.bytesUploaded
+        case .idle, .running:
+            outcome = .cancelled
+            filesUploaded = backupSync.filesUploaded
+            bytesUploaded = backupSync.bytesUploaded
+            errorMessage = nil
+        }
+        finalizeBackupRun(
+            tracker: tracker,
+            outcome: outcome,
+            filesUploaded: filesUploaded,
+            filesDeleted: backupSync.filesDeleted,
+            bytesUploaded: bytesUploaded,
+            error: errorMessage
+        )
+    }
+
+    private func finalizeBackupRun(
+        tracker: ActiveBackupRunTracker,
+        outcome: BackupStatusRunOutcome,
+        filesUploaded: Int,
+        filesDeleted: Int,
+        bytesUploaded: Int64,
+        error: String?
+    ) {
+        let finishedAt = Date()
+        let record = BackupRunRecord(
+            runId: tracker.runId,
+            host: ProcessInfo.processInfo.hostName,
+            platform: .macos,
+            appVersion: AppVersion.displayString,
+            engine: tracker.engine,
+            startedAt: tracker.startedAt,
+            finishedAt: finishedAt,
+            status: outcome,
+            vaultId: tracker.vaultID,
+            vaultName: tracker.vaultName,
+            destinationEndpoint: tracker.destinationEndpoint,
+            destinationBucket: tracker.destinationBucket,
+            destinationPrefix: tracker.destinationPrefix,
+            sources: tracker.sources.map { s in
+                BackupRunSourceSummary(
+                    id: s.id,
+                    label: s.vaultFolderName,
+                    kind: s.isSMB ? .smb : .local,
+                    sourcePath: s.path,
+                    destinationFolder: "Backups/\(s.vaultFolderName)",
+                    mode: tracker.mode
+                )
+            },
+            filesUploaded: filesUploaded,
+            filesDeleted: filesDeleted,
+            bytesUploaded: bytesUploaded,
+            error: error
+        )
+        backupStatusWriter.appendRunBestEffort(record)
+        let lastRun = record.asLastRun
+        for source in tracker.sources {
+            lastRunBySourceID[source.id] = lastRun
+        }
+        if activeBackupRun?.runId == tracker.runId {
+            activeBackupRun = nil
+        }
+        writeBackupStatusSnapshot()
+    }
+
+    func scheduleBackupStatusSnapshot() {
+        backupStatusRefreshTask?.cancel()
+        backupStatusRefreshTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+            self?.writeBackupStatusSnapshot()
+        }
+    }
+
+    func writeBackupStatusSnapshot() {
+        backupStatusRefreshTask?.cancel()
+        backupStatusRefreshTask = nil
+        let snapshot = buildBackupStatusSnapshot()
+        backupStatusWriter.writeStatusBestEffort(snapshot)
+    }
+
+    private func buildBackupStatusSnapshot(now: Date = Date()) -> BackupStatusSnapshot {
+        let transferMode: BackupStatusTransferMode = AppPreferences.load().backupTransferMode == .sync ? .sync : .backup
+        let statusVaults = vaults.map { v -> BackupStatusVault in
+            let isLocal = v.settings.isLocal
+            return BackupStatusVault(
+                id: v.id,
+                name: v.name,
+                storageMode: isLocal ? .local : .s3,
+                endpoint: isLocal ? nil : v.settings.endpoint,
+                bucket: isLocal ? nil : v.settings.bucket,
+                prefix: isLocal ? nil : v.settings.normalizedPrefix,
+                localPath: isLocal ? v.settings.localVaultPath : nil,
+                unlocked: v.isUnlocked,
+                mounted: v.isMounted,
+                mountPath: v.isMounted ? v.finderURL?.path : nil,
+                status: Self.statusString(for: v.pill)
+            )
+        }
+        let storeSnapshot = currentStore
+        let statusSources = backupSources.map { s -> BackupStatusSource in
+            let destID = BackupDestinations.effectiveVaultID(for: s, store: storeSnapshot)
+            let destVault = vault(id: destID)
+            let smb: (server: String?, share: String?) = s.isSMB ? BackupStatusRedaction.parseSMBHostAndShare(from: s.smbURL) : (server: nil, share: nil)
+            return BackupStatusSource(
+                id: s.id,
+                label: s.vaultFolderName,
+                kind: s.isSMB ? .smb : .local,
+                sourcePath: s.path,
+                smbServer: smb.server,
+                smbShare: smb.share,
+                destinationVaultId: destID,
+                destinationVaultName: destVault?.name,
+                destinationFolder: "Backups/\(s.vaultFolderName)",
+                mode: transferMode,
+                lastFullSyncAt: s.lastFullSyncAt,
+                lastRun: lastRunBySourceID[s.id]
+            )
+        }
+        let active: BackupStatusActiveRun? = activeBackupRun.map { tracker in
+            switch tracker.engine {
+            case .native:
+                return BackupStatusActiveRun(
+                    runId: tracker.runId,
+                    startedAt: tracker.startedAt,
+                    engine: .native,
+                    vaultId: tracker.vaultID,
+                    vaultName: tracker.vaultName,
+                    sourceIds: tracker.sources.map(\.id),
+                    mode: tracker.mode,
+                    phase: Self.phaseString(for: backupSync.phase),
+                    filesUploaded: backupSync.filesUploaded,
+                    filesDeleted: backupSync.filesDeleted,
+                    bytesUploaded: backupSync.bytesUploaded,
+                    totalFiles: backupSync.walkFinished ? backupSync.filesToUpload : nil,
+                    totalBytes: backupSync.walkFinished ? backupSync.bytesToUpload : nil
+                )
+            case .rclone:
+                return BackupStatusActiveRun(
+                    runId: tracker.runId,
+                    startedAt: tracker.startedAt,
+                    engine: .rclone,
+                    vaultId: tracker.vaultID,
+                    vaultName: tracker.vaultName,
+                    sourceIds: tracker.sources.map(\.id),
+                    mode: tracker.mode,
+                    phase: "running"
+                )
+            }
+        }
+        return BackupStatusSnapshot(
+            updatedAt: now,
+            host: ProcessInfo.processInfo.hostName,
+            platform: .macos,
+            appVersion: AppVersion.displayString,
+            vaults: statusVaults,
+            sources: statusSources,
+            activeRun: active
+        )
+    }
+
+    private static func statusString(for pill: VaultController.Pill) -> String {
+        switch pill {
+        case .locked: return "locked"
+        case .unlocking: return "unlocking"
+        case .unlocked: return "unlocked"
+        case .mounted: return "mounted"
+        case .offline: return "offline"
+        case .error: return "error"
+        }
+    }
+
+    private static func phaseString(for phase: BackupSyncEngine.Phase) -> String {
+        switch phase {
+        case .idle: return "idle"
+        case .preparing: return "preparing"
+        case .walking: return "scanning"
+        case .uploading: return "uploading"
+        case .pruning: return "pruning"
+        case .finishing: return "finishing"
+        }
+    }
+}
