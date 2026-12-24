@@ -27,13 +27,13 @@ One vault format, one security model, across:
 
 Not a Cryptomator fork — ciphertext stays on the bucket; decryption is in‑process. Licensed **AGPLv3** (including paid distribution).
 
-## Release ([v1.2.14](https://github.com/guillebot/cryptomako/releases/tag/v1.2.14))
+## Release ([v1.2.15](https://github.com/guillebot/cryptomako/releases/tag/v1.2.15))
 
 | Platform | Asset on the release |
 |----------|----------------------|
-| **macOS** | Notarized `CryptoMako-1.2.14.dmg` (also `CryptoMako-1.2.14.zip`). Install with Homebrew (below) or the DMG. |
-| **Linux** | `cryptomako_1.2.14_amd64.deb`: CLI, FUSE mount and Backup Sync |
-| **Windows** | `CryptoMako-1.2.14-win-x64-cli.zip`, `CryptoMako-1.2.14-win-x64-desktop.zip`, `SHA256SUMS-win-x64.txt` |
+| **macOS** | Notarized `CryptoMako-1.2.15.dmg` (also `CryptoMako-1.2.15.zip`). Install with Homebrew (below) or the DMG. |
+| **Linux** | `cryptomako_1.2.15_amd64.deb`: CLI, FUSE mount and Backup Sync |
+| **Windows** | `CryptoMako-1.2.15-win-x64-cli.zip`, `CryptoMako-1.2.15-win-x64-desktop.zip`, `SHA256SUMS-win-x64.txt` |
 
 What changed in each release: [CHANGELOG.md](CHANGELOG.md).
 
@@ -49,7 +49,7 @@ Tap: [guillebot/homebrew-cryptomako](https://github.com/guillebot/homebrew-crypt
 
 ```bash
 # Linux
-sudo dpkg -i cryptomako_1.2.14_amd64.deb
+sudo dpkg -i cryptomako_1.2.15_amd64.deb
 ```
 
 ## What it does
