@@ -186,12 +186,12 @@ public final class VaultSession: @unchecked Sendable {
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             guard folderName.hasSuffix(".c9s") else { continue }
             let folderPrefix = common.hasSuffix("/") ? common : common + "/"
-            guard let nameBytes = try? await store.getObject(key: folderPrefix + "name.c9s") else { continue }
+            guard let nameBytes = try await getIfPresent(folderPrefix + "name.c9s") else { continue }
             let longName = String(data: nameBytes, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let cipherBare = longName.hasSuffix(".c9r") ? String(longName.dropLast(4)) : longName
             // Only count as a file if contents exist (dirs also use .c9s).
-            guard (try? await store.headObject(key: folderPrefix + "contents.c9r")) != nil else { continue }
+            guard try await headIfPresent(folderPrefix + "contents.c9r") != nil else { continue }
             guard let clear = try? withCryptor({
                 try Self.validated(cryptor.decryptFileName(CipherNamePadding.padded(cipherBare), dirId: Data(dirId.utf8)))
             }) else { continue }
@@ -424,7 +424,7 @@ public final class VaultSession: @unchecked Sendable {
         } catch {
             return nil
         }
-        if let dirBytes = try? await store.getObject(key: folderPrefix + "dir.c9r"),
+        if let dirBytes = try await getIfPresent(folderPrefix + "dir.c9r"),
            let childId = String(data: dirBytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         {
             return VaultNode(
@@ -438,7 +438,7 @@ public final class VaultSession: @unchecked Sendable {
                 eTag: nil
             )
         }
-        if (try? await store.getObject(key: folderPrefix + "symlink.c9r")) != nil {
+        if try await getIfPresent(folderPrefix + "symlink.c9r") != nil {
             return VaultNode(
                 cleartextName: clear,
                 kind: .symlink,
@@ -454,10 +454,7 @@ public final class VaultSession: @unchecked Sendable {
     }
 
     private func nodeForShortened(cipherName: String, parentDirId: String, folderPrefix: String) async throws -> VaultNode? {
-        let nameBytes: Data
-        do {
-            nameBytes = try await store.getObject(key: folderPrefix + "name.c9s")
-        } catch {
+        guard let nameBytes = try await getIfPresent(folderPrefix + "name.c9s") else {
             return nil
         }
         let longName = String(data: nameBytes, encoding: .utf8)?
@@ -474,7 +471,7 @@ public final class VaultSession: @unchecked Sendable {
         } catch {
             return nil
         }
-        if let dirBytes = try? await store.getObject(key: folderPrefix + "dir.c9r"),
+        if let dirBytes = try await getIfPresent(folderPrefix + "dir.c9r"),
            let childId = String(data: dirBytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         {
             return VaultNode(
@@ -489,7 +486,7 @@ public final class VaultSession: @unchecked Sendable {
             )
         }
         let contentsKey = folderPrefix + "contents.c9r"
-        if let meta = try? await store.headObject(key: contentsKey) {
+        if let meta = try await headIfPresent(contentsKey) {
             return VaultNode(
                 cleartextName: clear,
                 kind: .file,
@@ -501,7 +498,7 @@ public final class VaultSession: @unchecked Sendable {
                 eTag: meta.eTag
             )
         }
-        if (try? await store.getObject(key: folderPrefix + "symlink.c9r")) != nil {
+        if try await getIfPresent(folderPrefix + "symlink.c9r") != nil {
             return VaultNode(
                 cleartextName: clear,
                 kind: .symlink,
@@ -539,5 +536,38 @@ public final class VaultSession: @unchecked Sendable {
 
     private func split(_ path: String) -> [String] {
         normalized(path).split(separator: "/").map(String.init)
+    }
+}
+
+// MARK: - Reads that tell "missing" from "failed" (security review M3)
+
+extension VaultSession {
+    /// GET that returns nil only when the object does not exist. Any other error
+    /// (timeout, 5xx, access denied) is thrown, so a listing fails visibly instead of
+    /// silently hiding the folder or file behind a dir.c9r / name.c9s read.
+    func getIfPresent(_ key: String) async throws -> Data? {
+        do {
+            return try await store.getObject(key: key)
+        } catch ObjectStoreError.notFound {
+            return nil
+        } catch VaultError.store(.notFound) {
+            return nil
+        }
+    }
+
+    /// HEAD with the same rule as `getIfPresent`.
+    func headIfPresent(_ key: String) async throws -> ListedObject? {
+        do {
+            return try await store.headObject(key: key)
+        } catch ObjectStoreError.notFound {
+            return nil
+        } catch VaultError.store(.notFound) {
+            return nil
+        }
+    }
+
+    /// True when an object exists at `key`; errors other than "not found" are thrown.
+    public func objectExists(key: String) async throws -> Bool {
+        try await headIfPresent(key) != nil
     }
 }

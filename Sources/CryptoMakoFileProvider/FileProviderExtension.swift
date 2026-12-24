@@ -368,8 +368,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             // version the system edited; then the rename. Never a second copy.
             if changedFields.contains(.contents), let newContents, node.kind == .file {
                 let base = String(data: version.contentVersion, encoding: .utf8) ?? "0"
-                let condition: PutCondition = base == "0" || base.isEmpty ? .none : .ifMatch(base)
+                let key = node.ciphertextKey
                 do {
+                    let condition = try await Self.contentEditCondition(baseVersion: base) {
+                        try await session.objectExists(key: key)
+                    }
                     node = try await session.createOrOverwriteFile(
                         parentDirId: node.parentDirId,
                         cleartextName: node.cleartextName,
@@ -411,6 +414,24 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             log.error?.error("modifyItem failed (no remote commit): \(error.localizedDescription, privacy: .private(mask: .hash))")
             completionHandler(nil, [], false, error)
         })
+    }
+
+    /// Upload condition for a content edit (security review M4). A real base version
+    /// becomes If-Match. Version "0" (or empty) means the system never had a server
+    /// version for the item, so nothing proves the edit was made on top of what is in the
+    /// bucket now: upload only while the object is still missing (If-None-Match), and
+    /// report an existing object as a conflict (a conflict copy is saved) instead of
+    /// overwriting it.
+    static func contentEditCondition(
+        baseVersion: String,
+        remoteExists: () async throws -> Bool
+    ) async throws -> PutCondition {
+        let base = baseVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard base == "0" || base.isEmpty else { return .ifMatch(base) }
+        if try await remoteExists() {
+            throw VaultError.conflict("no known server version for an existing object")
+        }
+        return .ifNoneMatch
     }
 
     /// Current vault node behind an identifier (after alias resolution).

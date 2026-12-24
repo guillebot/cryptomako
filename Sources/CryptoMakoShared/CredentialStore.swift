@@ -27,17 +27,46 @@ public enum CredentialStore {
         }
     }
 
+    /// Keychain calls behind `save` (tests inject a fake).
+    struct KeychainOps: Sendable {
+        var add: @Sendable ([String: Any]) -> OSStatus
+        var update: @Sendable ([String: Any], [String: Any]) -> OSStatus
+        var delete: @Sendable ([String: Any]) -> OSStatus
+
+        static let system = KeychainOps(
+            add: { SecItemAdd($0 as CFDictionary, nil) },
+            update: { SecItemUpdate($0 as CFDictionary, $1 as CFDictionary) },
+            delete: { SecItemDelete($0 as CFDictionary) }
+        )
+    }
+
     public static func save(_ value: String, account: String, useAccessGroup: Bool = true) throws {
-        // Drop any classic (ACL) copy so we do not keep prompting on old items.
-        deleteClassic(account: account, useAccessGroup: useAccessGroup)
-        var query = baseQuery(account: account, useAccessGroup: useAccessGroup)
-        SecItemDelete(query as CFDictionary)
-        query[kSecValueData as String] = Data(value.utf8)
-        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(query as CFDictionary, nil)
+        try save(value, account: account, useAccessGroup: useAccessGroup, ops: .system)
+    }
+
+    /// Updates the item in place and adds it only when it is missing (security review
+    /// M5). Nothing is deleted first, so a failed write keeps the previous secret.
+    /// Old classic (ACL) copies are removed only after the new value is stored.
+    static func save(_ value: String, account: String, useAccessGroup: Bool, ops: KeychainOps) throws {
+        let query = baseQuery(account: account, useAccessGroup: useAccessGroup)
+        let attributes: [String: Any] = [
+            kSecValueData as String: Data(value.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        var status = ops.update(query, attributes)
+        if status == errSecItemNotFound {
+            var addQuery = query
+            addQuery.merge(attributes) { _, new in new }
+            status = ops.add(addQuery)
+            if status == errSecDuplicateItem {
+                // Another process added it in between: update that one.
+                status = ops.update(query, attributes)
+            }
+        }
         guard status == errSecSuccess else {
             throw StoreError.unhandled(status)
         }
+        deleteClassic(account: account, useAccessGroup: useAccessGroup, ops: ops)
     }
 
     public static func read(account: String, useAccessGroup: Bool = true) throws -> String {
@@ -143,7 +172,7 @@ public enum CredentialStore {
         throw StoreError.notFound
     }
 
-    private static func deleteClassic(account: String, useAccessGroup: Bool) {
+    private static func deleteClassic(account: String, useAccessGroup: Bool, ops: KeychainOps = .system) {
         for group in classicAccessGroupVariants(useAccessGroup: useAccessGroup) {
             var query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
@@ -153,7 +182,7 @@ public enum CredentialStore {
             if let group {
                 query[kSecAttrAccessGroup as String] = group
             }
-            SecItemDelete(query as CFDictionary)
+            _ = ops.delete(query)
         }
     }
 

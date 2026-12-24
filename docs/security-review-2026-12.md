@@ -10,13 +10,16 @@ Date: 2026-12-17. The tools ran on a MacBook (macOS 27.3, Swift 6.4.4, Go 1.27.4
 
 ## Summary
 
-| Severity | Open | Fixed in this review |
-|---|---|---|
-| Critical | 0 | 0 |
-| High | 1 (H3, needs a decision) | 3 (H1, H2, H4) |
-| Medium | 6 | 2 |
-| Low | 5 | 2 |
-| Info | 6 | – |
+| Severity | Open | Fixed | Accepted or planned |
+|---|---|---|---|
+| Critical | 0 | 0 | – |
+| High | 0 | 3 (H1, H2, H4) | 1 (H3, planned for 1.3.0) |
+| Medium | 0 | 5 (M1–M5) | 3 (M6, M7, M8 accepted) |
+| Low | 4 (L3, L4, L6, L7) | 3 (L1, L2, L5) | – |
+| Info | 6 | – | – |
+
+Status as of 2026-12-17. Fixes landed in #149, #151 and #152, and the M3, M4 and M5
+follow-ups are in the follow-up PR. See "Decisions (2026-12-17)" below.
 
 Nothing here was exploitable from the network without control of the S3 bucket or the Mac. The
 threat model treats the bucket as untrusted ([50-security.md](50-security.md)). The most
@@ -38,7 +41,8 @@ could crash the File Provider. In both, a failed local write could also be repor
 | cryptolib-swift releases | changelog | 2.0.0 and 3.0.0 fix I/O failures reported as success and crashes on truncated or malformed input (H3/H4) |
 | gitleaks 8.30.1 `git` | 328 commits | no leaks |
 | gitleaks `dir` | working tree | 111 hits, none tracked: 109 are cryptolib-swift test vectors in `.build/`, `.derivedData-dev/` and `release/dist/` checkouts, 1 is the gitignored `fixtures/vault/`, 1 is the gitignored `.grafana-sa-token` (I3) |
-| gosec v2.29.0 | `linux/` | not run: the module download from proxy.golang.org timed out (TLS handshake). CI runs it, and CodeQL covers Go |
+| gosec (local, 2026-12-17) | `linux/` (50 files, 9,674 lines) | 26 findings (4 HIGH, 22 MEDIUM), all triaged as not exploitable: see "gosec triage" below |
+| trivy `image` (2026-12-17) | `linux/Dockerfile` image | not run: Docker is not running on the MacBook, and we did not start it. CI runs it on every PR |
 
 ## High
 
@@ -59,7 +63,7 @@ That version has 4 reachable stdlib issues in net/http, http2 and encoding/json,
 `config.ParseAppPreferences` and the sync state reach.
 **Fix:** `toolchain go1.27.5` in `linux/go.mod`. govulncheck now reports 0.
 
-### H3: cryptolib-swift is two major versions behind (open, needs a decision)
+### H3: cryptolib-swift is two major versions behind (planned for 1.3.0)
 
 CryptoMako pins `cryptolib-swift` `.upToNextMinor(from: "1.1.0")` (May 2022). 2.0.0 (2026-10-13)
 and 3.0.0 (2026-10-18) fix:
@@ -107,7 +111,7 @@ ciphertext from every listing. A new folder's `dir.c9r` was written in parallel 
 `dirid.c9r`. Now `dir.c9r` goes last on create, contents go first on delete, and sibling keys
 replace only the last path component.
 
-### M3: a transient error while reading `dir.c9r` or `name.c9s` hides an entry (open)
+### M3: a transient error while reading `dir.c9r` or `name.c9s` hides an entry (fixed, follow-up PR)
 `VaultSession.list` uses `try?` for those reads, so one failed GET drops the folder from that
 listing. The working-set diff can then report it as deleted, and Finder removes its local copies.
 Nothing in the bucket is lost, and pending uploads stay with fileproviderd, but the folder
@@ -116,31 +120,31 @@ disappears until the next poll.
 `try?` only for `notFound`. This changes Finder-visible behavior during outages, so it should
 go in its own PR with tests.
 
-### M4: an edit with an unknown base version overwrites without a condition (open, decision)
+### M4: an edit with an unknown base version overwrites without a condition (fixed, follow-up PR)
 `modifyItem` uses `If-Match` only when the base `contentVersion` is a real ETag. For "0" or empty
 it uploads unconditionally, so an edit can overwrite another device's newer upload.
 **Recommendation:** use `.ifMatch` with the ETag from a fresh listing when the system's base
 version is unknown, or save a conflict copy.
 
-### M5: `CredentialStore.save` deletes before it adds (open)
+### M5: `CredentialStore.save` deletes before it adds (fixed, follow-up PR)
 If `SecItemAdd` fails, for example with interaction not allowed, the old secret is already
 gone. **Recommendation:** `SecItemUpdate` first, then `SecItemAdd` on `errSecItemNotFound`.
 This needs a signed build to test the access-group path; left for a dedicated PR.
 
-### M6: the host app is not sandboxed and disables library validation (accepted, documented)
+### M6: the host app is not sandboxed and disables library validation (accepted by Guillermo, 2026-12-17)
 This is needed for macFUSE (signed by another team) and Homebrew `rclone`. The hardened runtime
 still blocks `DYLD_*` variables, and the File Provider extension is sandboxed and keeps library
 validation. **Recommendation:** keep the macFUSE code in a separate helper later, so the main
 app can drop `disable-library-validation`.
 
-### M7: GitHub Actions are pinned to tags, and release has a workflow-wide write token (open)
+### M7: GitHub Actions are pinned to tags, and release has a workflow-wide write token (accepted by Guillermo, 2026-12-17)
 `actions/checkout@v4`, `setup-go@v5`, `setup-dotnet@v4`, `anchore/scan-action@v6`,
 `codeql-action@v3` and `upload-artifact@v4` are mutable tags. Only trivy-action is pinned to a
 SHA. `release.yml` sets `permissions: contents: write` for every job.
 **Recommendation:** pin every action to a commit SHA (Dependabot keeps them current), and grant
 `contents: write` only to the job that uploads release assets.
 
-### M8: the share string carries both secrets in clear (by design, documented)
+### M8: the share string carries both secrets in clear (accepted by Guillermo, 2026-12-17)
 `cryptomako-vault:1:` and its QR code hold the S3 secret key and the vault password. Mitigations
 are in place: Touch ID or the login password before showing it, masked until Reveal, clipboard
 cleared after 60 s, and the window closes on lock, screen lock or sleep. The encrypted
@@ -152,18 +156,46 @@ cleared after 60 s, and the window closes on lock, screen lock or sleep. The enc
 - **L2 (fixed, #149):** share import accepted `http://` endpoints and endpoints with userinfo. Connections already refused them; import now does too.
 - **L3:** the File Provider always uses path-style S3 and ignores `pathStyle: false`. This is documented, and it fails closed: the vault doesn't connect.
 - **L4:** `VaultSession.metricsVaultID` is a mutable `var` on an `@unchecked Sendable` class. It is set once right after unlock; make it `let` or lock it.
-- **L5:** some logs use `privacy: .public` for `String(describing: error)`, which can carry a file path. The new log-level PR routes logging through one wrapper that redacts these.
+- **L5 (fixed, #152):** some logs use `privacy: .public` for `String(describing: error)`, which can carry a file path. These now go through `LogRedaction.describe(error)`, which scrubs the error message and its underlying errors directly (not `String(describing:)`, whose ASCII quotes could let a quoted file name through).
 - **L6:** `VaultFuseBridge` blocks a macFUSE thread on a semaphore while async work runs. This is safe on macFUSE's own threads, but it would deadlock if ever called from the Swift cooperative pool.
 - **L7:** the CSR and Developer ID certificate are committed under `release/`. Both are public material (no private key), so this is informational.
 
 ## Info
 
 - **I1:** the trivy "jwt-token" hits are signed test vault configs. They are MEDIUM, below the CI gate (HIGH+). Add them to `.trivyignore` with a reason if the noise bothers.
-- **I2:** `linux/cryptomako` is an untracked September build (Go 1.27.1) on the MacBook. grype's Critical and High findings are all in it. Delete it or rebuild it; it is not in git or any release.
+- **I2 (resolved 2026-12-17, binary deleted):** `linux/cryptomako` was an untracked September build (Go 1.27.1) on the MacBook. grype's Critical and High findings are all in it. Delete it or rebuild it; it is not in git or any release.
 - **I3:** `.grafana-sa-token` sits in the repository folder. It is gitignored and was never committed (gitleaks history is clean). Moving it out of the repository folder removes the risk of a future `git add -f`.
 - **I4:** `package-lock.json` is empty (0 packages); osv-scanner exits 128 on it. Remove it, or keep it out of scans.
 - **I5:** the app target (`Sources/CryptoMakoApp`, about 13k lines) is built only by Xcode, so `swift test` coverage doesn't include it. The CLI has no tests.
 - **I6:** `osv-scanner.toml`'s GO-2026-5932 ignore is reported as unused when scanning `Package.resolved`. This is expected: it applies to `linux/go.mod`.
+
+## Decisions (2026-12-17)
+
+Guillermo decided on the open items on 2026-12-17:
+
+- **H3:** upgrade cryptolib-swift to 3.x in **1.3.0**. The async API change touches every content path. Until then, `ContentSizeCheck` (H4) covers the two content failure modes.
+- **M3, M4 and M5:** fix them, done in the follow-up PR:
+  - **M3:** `dir.c9r`, `symlink.c9r`, `name.c9s` and `contents.c9r` reads now go through `getIfPresent` and `headIfPresent`. Only "not found" skips an entry; any other error fails the listing, so Finder keeps its items instead of seeing them deleted.
+  - **M4:** for an edit with base version "0" or empty, the extension first checks whether the object exists. If it is missing, the upload uses `If-None-Match`. If it exists, the edit is a conflict: the server copy stays and ours is saved as a conflict copy. If the check fails, the edit fails and nothing is overwritten.
+  - **M5:** `CredentialStore.save` calls `SecItemUpdate` first and `SecItemAdd` only on `errSecItemNotFound`, then updates again if the add returns `errSecDuplicateItem`. Old classic copies are removed only after the new value is stored. A failed update deletes nothing.
+- **M6, M7 and M8:** accepted as they are, with the mitigations and recommendations above.
+- **I2:** the stale `linux/cryptomako` binary was deleted from the MacBook. It was never tracked.
+- **I3:** `.grafana-sa-token` stays where it is (gitignored, never committed).
+
+## gosec triage (2026-12-17)
+
+gosec found 26 issues in `linux/`: 4 HIGH and 22 MEDIUM. None needs a code change:
+
+| Rule | Count | Where | Verdict |
+|---|---|---|---|
+| G404 weak random (HIGH) | 1 | `internal/s3/client.go` retry backoff | Jitter on a retry delay, not a secret. `math/rand` is correct here |
+| G101 hardcoded credentials (HIGH, low confidence) | 3 | `internal/config` | Names of environment variables (`CRYPTOMAKO_PASSWORD`, `CRYPTOMAKO_SECRET_KEY`, `CRYPTOMAKO_PROXY_PASSWORD`), not values |
+| G401 / G505 SHA-1 | 3 | `internal/vault/cryptor.go` | Cryptomator format 8 requires SHA-1 for dir-id hashing and `.c9s` name shortening. It is not used for integrity |
+| G401 / G501 MD5 | 4 | `internal/vault/conflict.go`, `internal/s3/s3test/server.go` | S3-style ETag comparison and a test server; not used for security |
+| G304 file path from variable | 8 | config, FUSE and temp-file code | Paths come from the user's own config and the FUSE mount; it is a local CLI with no privilege boundary |
+| G301 directory permissions | 7 | config, sync-state and local-vault directories, and the fixture tool | Created 0o755. Secrets come from the environment and are not stored in these directories, and local vault contents are ciphertext. Tightening them to 0o700 is optional hardening (Low) |
+
+CI's gosec step still skips on Go 1.27 export data (gosec v2.29.0), and CodeQL covers Go there.
 
 ## Areas reviewed with no finding
 
