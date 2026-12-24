@@ -11,10 +11,11 @@ public enum BackupStartGate {
         isUnlocked: Bool,
         hasSources: Bool,
         isRunning: Bool,
+        hasPendingGroups: Bool = false,
         isSyncMode: Bool
     ) -> String? {
         let verb = isSyncMode ? "Sync" : "Backup"
-        if isRunning {
+        if isRunning || hasPendingGroups {
             return "A \(verb) is already running. Progress is under Last transfer above; use Cancel to stop it."
         }
         if !isUnlocked {
@@ -24,6 +25,25 @@ public enum BackupStartGate {
             return "Add a folder or SMB share to start a \(verb)."
         }
         return nil
+    }
+
+    /// Why a queued destination group could not start when dequeued by
+    /// `runNextBackupGroup`, or `nil` when the vault has an unlocked active session.
+    public static func groupUnavailableReason(
+        vaultName: String?,
+        isUnlocked: Bool,
+        hasActiveSession: Bool,
+        isSyncMode: Bool
+    ) -> String? {
+        if isUnlocked && hasActiveSession {
+            return nil
+        }
+        let verb = isSyncMode ? "sync" : "backup"
+        let target = vaultName.map { "“\($0)”" } ?? "The destination vault"
+        if !isUnlocked {
+            return "\(target) is locked — unlock it on the Vaults tab to start the \(verb)."
+        }
+        return "\(target) has no active session — lock and unlock it on the Vaults tab, then retry the \(verb)."
     }
 
     /// Prefix for a start that was refused after the click (SMB share not
