@@ -165,7 +165,7 @@ final class VaultController: ObservableObject, Identifiable {
     /// User wants an unlocked session (Unlock or auto-reconnect on launch); cleared by Lock.
     private var userWantsUnlocked = false
     private var connectivityTask: Task<Void, Never>?
-    private var lastReachable: Bool?
+    private var reconnectState = VaultReconnectState()
     private var unlockInFlight = false
     private var capabilityRefreshWatch: Task<Void, Never>?
     /// Wakes the File Provider every RemotePollPolicy.appKeepAlive while unlocked and
@@ -267,10 +267,18 @@ final class VaultController: ObservableObject, Identifiable {
         secretKey = (try? CredentialStore.readSharedOrLocal(account: files.secretKeyAccount)) ?? ""
         password = (try? CredentialStore.readSharedOrLocal(account: files.passwordAccount)) ?? ""
         detail = bundledApp ? "Unlock — Finder mounts automatically." : "Running from swift run. Finder mount needs the signed .app."
-        startConnectivityMonitor()
         if autoUnlock && settings.autoReconnect {
             userWantsUnlocked = true
-            Task { await self.attemptAutoUnlock(reason: "launch") }
+            if settings.isLocal {
+                startConnectivityMonitor()
+                Task { await self.attemptAutoUnlock(reason: "launch") }
+            } else {
+                // Probe reachability first so an offline launch does not park
+                // unlockInFlight/busy on a long S3 request timeout.
+                startConnectivityMonitor(autoUnlockOnInitialReachable: true)
+            }
+        } else {
+            startConnectivityMonitor()
         }
     }
 
@@ -376,6 +384,7 @@ final class VaultController: ObservableObject, Identifiable {
     /// session, drop the session and the secrets kept in memory.
     private func lockSession() {
         userWantsUnlocked = false
+        reconnectState.markLockedByUser()
         resignFields()
         // Tell the File Provider extension first: from here on it refuses to unlock,
         // list, decrypt, or upload this vault (fail closed) and drops any cached
@@ -804,6 +813,14 @@ final class VaultController: ObservableObject, Identifiable {
         defer {
             busy = false
             unlockInFlight = false
+            if case .unlock(let reason) = reconnectState.consumePendingRetryIfReady(
+                autoReconnect: settings.autoReconnect,
+                userWantsUnlocked: userWantsUnlocked,
+                isUnlocked: isUnlocked,
+                isBusy: busy
+            ) {
+                Task { await self.attemptAutoUnlock(reason: reason) }
+            }
         }
         let previousStatus = status
         status = .connecting
@@ -938,6 +955,7 @@ final class VaultController: ObservableObject, Identifiable {
             listingLines = lines
             userWantsUnlocked = true
             status = .unlocked
+            reconnectState.markUnlocked()
             if !settings.isLocal {
                 endpointReachable = true
                 connectivityBanner = ""
@@ -1603,8 +1621,9 @@ final class VaultController: ObservableObject, Identifiable {
         startConnectivityMonitor()
     }
 
-    func startConnectivityMonitor() {
+    func startConnectivityMonitor(autoUnlockOnInitialReachable: Bool = false) {
         connectivityTask?.cancel()
+        reconnectState.initialAutoUnlockPending = autoUnlockOnInitialReachable
         connectivityTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -1629,7 +1648,7 @@ final class VaultController: ObservableObject, Identifiable {
                 endpointReachable = nil
                 connectivityBanner = ""
             }
-            lastReachable = nil
+            reconnectState.resetForLocalMode()
             return
         }
         let endpoint = settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1638,18 +1657,24 @@ final class VaultController: ObservableObject, Identifiable {
             return
         }
         let ok = await S3EndpointProbe.isReachable(endpointURLString: endpoint)
-        let previous = lastReachable
-        lastReachable = ok
+        let previous = reconnectState.lastReachable
         endpointReachable = ok
+        let action = reconnectState.recordProbe(
+            reachable: ok,
+            autoReconnect: settings.autoReconnect,
+            userWantsUnlocked: userWantsUnlocked,
+            isUnlocked: isUnlocked,
+            isBusy: busy
+        )
         if ok {
             if previous == false {
                 connectivityBanner = ""
                 detail = "S3 endpoint reachable again."
-                if settings.autoReconnect, userWantsUnlocked, !isUnlocked, !busy {
-                    await attemptAutoUnlock(reason: "reconnect")
-                }
             } else if connectivityBanner.lowercased().contains("no connectivity") {
                 connectivityBanner = ""
+            }
+            if case .unlock(let reason) = action {
+                await attemptAutoUnlock(reason: reason)
             }
         } else {
             let host = URL(string: endpoint)?.host ?? endpoint

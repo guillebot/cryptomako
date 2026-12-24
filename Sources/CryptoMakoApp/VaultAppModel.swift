@@ -37,7 +37,10 @@ final class VaultAppModel: ObservableObject {
     /// Destination vault name of the current / last backup group (status lines).
     @Published private(set) var lastBackupVaultName: String?
     /// Remaining destination groups of a multi-vault "Backup all".
-    private var pendingBackupGroups: [(vaultID: String, sources: [BackupSource])] = []
+    @Published private var pendingBackupGroups: [(vaultID: String, sources: [BackupSource])] = []
+
+    var hasPendingBackupGroups: Bool { !pendingBackupGroups.isEmpty }
+    var isBackupBusy: Bool { backupSync.isRunning || !pendingBackupGroups.isEmpty }
     private var backupRunToken = 0
 
     /// Main window tabs (Vaults / Backup / Settings). Driven by TabView + ⌘,.
@@ -446,14 +449,15 @@ final class VaultAppModel: ObservableObject {
     }
 
     func startRcloneBackupSync() {
+        let isSyncMode = AppPreferences.load().backupTransferMode == .sync
         guard let vault = syncVolumeVault, vault.isUnlocked, let session = vault.activeSession else {
-            detail = "Unlock \(syncVolumeVault?.name ?? "the vault") first."
+            refuseBackupStart("Unlock \(syncVolumeVault?.name ?? "the vault") first.", isSyncMode: isSyncMode)
             return
         }
         // rclone writes into the one FUSE volume: only sources that back up into that vault.
-        let mine = backupSources.filter { BackupDestinations.effectiveVaultID(for: $0, store: store) == vault.id }
+        let mine = backupSources.filter { BackupDestinations.effectiveVaultID(for: $0, store: currentStore) == vault.id }
         guard !mine.isEmpty else {
-            detail = "No backup folders go to \(vault.name) (the sync volume's vault)."
+            refuseBackupStart("No backup folders go to \(vault.name) (the sync volume's vault).", isSyncMode: isSyncMode)
             return
         }
         let sources: [BackupSource]
@@ -461,13 +465,14 @@ final class VaultAppModel: ObservableObject {
             sources = try prepareBackupSourcesForSync(mine)
             try BackupPathOverlap.throwIfOverlapping(sources)
         } catch {
-            detail = error.localizedDescription
+            refuseBackupStart(error.localizedDescription, isSyncMode: isSyncMode)
             return
         }
         guard RcloneDriver.isAvailable else {
-            detail = "rclone not found — brew install rclone"
+            refuseBackupStart("rclone not found — brew install rclone", isSyncMode: isSyncMode)
             return
         }
+        backupStartError = ""
         if !fuseMount.isMounted {
             fuseMount.mount(session: session)
         }
@@ -482,7 +487,10 @@ final class VaultAppModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             guard await MainActor.run(body: { self?.fuseMount.isMounted ?? false }) else {
-                await MainActor.run { self?.detail = self?.fuseMount.lastError ?? "FUSE mount did not come up" }
+                await MainActor.run {
+                    let msg = self?.fuseMount.lastError ?? "FUSE mount did not come up."
+                    self?.refuseBackupStart(msg, isSyncMode: isSyncMode)
+                }
                 return
             }
             var failures = 0
@@ -742,20 +750,25 @@ final class VaultAppModel: ObservableObject {
             isUnlocked: anyDestinationUnlocked,
             hasSources: !backupSources.isEmpty,
             isRunning: backupSync.isRunning,
+            hasPendingGroups: !pendingBackupGroups.isEmpty,
             isSyncMode: isSyncMode
         )
+    }
+
+    private func refuseBackupStart(_ reason: String, isSyncMode: Bool) {
+        detail = reason
+        backupStartError = BackupStartGate.startFailedMessage(reason, isSyncMode: isSyncMode)
+        Self.backupStartLog.error?.error("backup start refused: \(reason, privacy: .public)")
     }
 
     private func startBackupSync(sourceIDs: Set<String>?) {
         let isSyncMode = AppPreferences.load().backupTransferMode == .sync
         func refuse(_ reason: String) {
-            detail = reason
-            backupStartError = BackupStartGate.startFailedMessage(reason, isSyncMode: isSyncMode)
-            Self.backupStartLog.error?.error("backup start refused: \(reason, privacy: .public)")
+            refuseBackupStart(reason, isSyncMode: isSyncMode)
         }
         if backupSync.isRunning || !pendingBackupGroups.isEmpty {
             refuse(BackupStartGate.disabledReason(
-                isUnlocked: true, hasSources: true, isRunning: true, isSyncMode: isSyncMode
+                isUnlocked: true, hasSources: true, isRunning: true, hasPendingGroups: !pendingBackupGroups.isEmpty, isSyncMode: isSyncMode
             ) ?? "A run is already in progress.")
             return
         }
@@ -821,8 +834,17 @@ final class VaultAppModel: ObservableObject {
             backupVaultID = nil
             return
         }
+        let isSyncMode = AppPreferences.load().backupTransferMode == .sync
         let group = pendingBackupGroups.removeFirst()
-        guard let vault = vault(id: group.vaultID), vault.isUnlocked, let session = vault.activeSession else {
+        let candidate = vault(id: group.vaultID)
+        guard let vault = candidate, vault.isUnlocked, let session = vault.activeSession else {
+            let reason = BackupStartGate.groupUnavailableReason(
+                vaultName: candidate?.name,
+                isUnlocked: candidate?.isUnlocked ?? false,
+                hasActiveSession: candidate?.activeSession != nil,
+                isSyncMode: isSyncMode
+            ) ?? "The destination vault is not ready."
+            refuseBackupStart(reason, isSyncMode: isSyncMode)
             runNextBackupGroup()
             return
         }
@@ -830,7 +852,7 @@ final class VaultAppModel: ObservableObject {
         do {
             sources = try prepareBackupSourcesForSync(group.sources)
         } catch {
-            detail = error.localizedDescription
+            refuseBackupStart(error.localizedDescription, isSyncMode: isSyncMode)
             runNextBackupGroup()
             return
         }
@@ -892,6 +914,16 @@ final class VaultAppModel: ObservableObject {
                     lastSignalAt = Date()
                 }
             }
+            if token == self.backupRunToken {
+                if case .finished = self.backupSync.state {
+                    // Keep pendingBackupGroups intact until we advance after Finder refresh.
+                } else {
+                    // Cancelled or failed: clear queued groups immediately before awaiting
+                    // Finder refresh so a subsequent Backup start is never blocked.
+                    self.pendingBackupGroups = []
+                    self.backupVaultID = nil
+                }
+            }
             await vault.signalFinderRefresh()
             guard token == self.backupRunToken else { return }
             if case .finished(let files, let bytes) = self.backupSync.state {
@@ -900,7 +932,6 @@ final class VaultAppModel: ObservableObject {
                 self.detail = "Finished\(self.vaults.count > 1 ? " (\(vault.name))" : "") — \(files) files, \(TransferSnapshot.formatBytes(bytes))\(removedNote). Source untouched. Refresh Finder (\(vault.name) → Backups/) or tap List root."
                 self.runNextBackupGroup()
             } else {
-                // Cancelled or failed: do not start the remaining vaults.
                 self.pendingBackupGroups = []
                 self.backupVaultID = nil
             }

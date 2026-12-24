@@ -368,6 +368,7 @@ final class BackupSyncEngine: ObservableObject {
                     self.phase = .idle
                 }
             } catch {
+                Self.syncLog.error?.error("backup sync failed: \(LogRedaction.describe(error), privacy: .public)")
                 await MainActor.run {
                     guard self.runToken == token else { return }
                     self.state = .failed(error.localizedDescription)

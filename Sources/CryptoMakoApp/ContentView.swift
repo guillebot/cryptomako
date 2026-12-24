@@ -1480,7 +1480,7 @@ struct BackupView: View {
                                 Button(runVerb) {
                                     model.startBackupSync(sourceID: source.id)
                                 }
-                                .disabled(model.destinationVault(for: source)?.isUnlocked != true || syncEngine.isRunning)
+                                .disabled(syncEngine.isRunning || model.hasPendingBackupGroups)
                                 .help(model.destinationState(for: source).blockedReason ?? startBlockedReason ?? (transferMode == .sync
                                       ? "Sync this folder into \(model.destinationVault(for: source)?.name ?? "the vault") › Backups/\(source.vaultFolderName)/ (puts + delete vault-only files under that folder)"
                                       : "Backup this folder into \(model.destinationVault(for: source)?.name ?? "the vault") › Backups/\(source.vaultFolderName)/ (put/update only; no vault deletes)"))
@@ -1530,8 +1530,7 @@ struct BackupView: View {
                                   ? "Sync every listed folder: put/update then delete vault-only files under each Backups/<folder>/"
                                   : "Backup every listed folder: put/update only (no vault deletes, no source deletes)"))
                         Button("Sync via rclone+FUSE") { model.startRcloneBackupSync() }
-                            .disabled(model.syncVolumeVault?.isUnlocked != true || model.backupSources.isEmpty || syncEngine.isRunning || !RcloneDriver.isAvailable)
-                            .keyboardShortcut(.defaultAction)
+                            .disabled(model.syncVolumeVault?.isUnlocked != true || model.backupSources.isEmpty || syncEngine.isRunning || model.hasPendingBackupGroups || !RcloneDriver.isAvailable)
                             .help("rclone copy into /Volumes/CryptoMakoSync; FUSE flushes each file to MinIO")
                     }
                     BackupStartFeedback(
