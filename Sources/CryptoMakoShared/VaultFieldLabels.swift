@@ -30,9 +30,10 @@ public enum VaultFieldLabels {
         return "Leave empty to use the vault name, “\(shown)”. " + finderSidebarNote(shown)
     }
 
-    /// macOS adds the app name in front of the domain displayName in Finder.
+    /// macOS adds the app name in front of the domain displayName in Finder when two or
+    /// more vaults are mounted; with a single mounted vault, Finder shows just "CryptoMako".
     public static func finderSidebarNote(_ displayName: String) -> String {
-        "Finder shows this vault as “\(VaultFinderName.sidebarName(forDisplayName: displayName))”."
+        "Finder shows “\(VaultFinderName.sidebarName(forDisplayName: displayName))” when 2+ vaults are mounted, or just “CryptoMako” when only 1 vault is mounted (Hide from Spotlight adds “.noindex”)."
     }
 
     public static let missingBucket = "Enter the bucket."

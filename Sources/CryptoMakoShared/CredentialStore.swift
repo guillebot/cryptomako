@@ -27,16 +27,22 @@ public enum CredentialStore {
         }
     }
 
-    /// Keychain calls behind `save` (tests inject a fake).
+    /// Keychain calls behind `save`, `read`, and `delete` (tests inject a fake).
     struct KeychainOps: Sendable {
         var add: @Sendable ([String: Any]) -> OSStatus
         var update: @Sendable ([String: Any], [String: Any]) -> OSStatus
         var delete: @Sendable ([String: Any]) -> OSStatus
+        var copyMatching: @Sendable ([String: Any]) -> (OSStatus, Data?)
 
         static let system = KeychainOps(
             add: { SecItemAdd($0 as CFDictionary, nil) },
             update: { SecItemUpdate($0 as CFDictionary, $1 as CFDictionary) },
-            delete: { SecItemDelete($0 as CFDictionary) }
+            delete: { SecItemDelete($0 as CFDictionary) },
+            copyMatching: { query in
+                var item: CFTypeRef?
+                let status = SecItemCopyMatching(query as CFDictionary, &item)
+                return (status, item as? Data)
+            }
         )
     }
 
@@ -46,7 +52,11 @@ public enum CredentialStore {
 
     /// Updates the item in place and adds it only when it is missing (security review
     /// M5). Nothing is deleted first, so a failed write keeps the previous secret.
-    /// Old classic (ACL) copies are removed only after the new value is stored.
+    ///
+    /// Never calls `deleteClassic` after saving: on macOS, passing a Data Protection
+    /// `kSecAttrAccessGroup` to `SecItemDelete` routes to `secd` even without
+    /// `kSecUseDataProtectionKeychain: true`, which would delete the item just saved.
+    /// Legacy classic items are cleaned up only during one-shot migration in `read`.
     static func save(_ value: String, account: String, useAccessGroup: Bool, ops: KeychainOps) throws {
         let query = baseQuery(account: account, useAccessGroup: useAccessGroup)
         let attributes: [String: Any] = [
@@ -66,26 +76,31 @@ public enum CredentialStore {
         guard status == errSecSuccess else {
             throw StoreError.unhandled(status)
         }
-        deleteClassic(account: account, useAccessGroup: useAccessGroup, ops: ops)
     }
 
     public static func read(account: String, useAccessGroup: Bool = true) throws -> String {
+        try read(account: account, useAccessGroup: useAccessGroup, ops: .system)
+    }
+
+    static func read(account: String, useAccessGroup: Bool, ops: KeychainOps) throws -> String {
         var query = baseQuery(account: account, useAccessGroup: useAccessGroup)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        let (status, data) = ops.copyMatching(query)
         if status == errSecItemNotFound {
-            // One-shot migration from pre-DP classic Keychain items.
-            if let migrated = try? readClassic(account: account, useAccessGroup: useAccessGroup) {
-                try? save(migrated, account: account, useAccessGroup: useAccessGroup)
+            // One-shot migration from pre-DP classic (file-based) Keychain items.
+            // Only remove the classic copy after the Data Protection save succeeds.
+            if let migrated = try? readClassic(account: account, ops: ops) {
+                if (try? save(migrated, account: account, useAccessGroup: useAccessGroup, ops: ops)) != nil {
+                    deleteClassic(account: account, ops: ops)
+                }
                 return migrated
             }
             throw StoreError.notFound
         }
         guard status == errSecSuccess,
-              let data = item as? Data,
+              let data,
               let value = String(data: data, encoding: .utf8)
         else {
             throw StoreError.unhandled(status)
@@ -105,15 +120,27 @@ public enum CredentialStore {
     }
 
     public static func readSharedOrLocal(account: String) throws -> String {
-        if let shared = try? read(account: account, useAccessGroup: true) {
-            return shared
+        do {
+            return try read(account: account, useAccessGroup: true)
+        } catch {
+            do {
+                return try read(account: account, useAccessGroup: false)
+            } catch let localError {
+                if case StoreError.notFound = error {
+                    throw localError
+                }
+                throw error
+            }
         }
-        return try read(account: account, useAccessGroup: false)
     }
 
     public static func delete(account: String, useAccessGroup: Bool = true) {
-        SecItemDelete(baseQuery(account: account, useAccessGroup: useAccessGroup) as CFDictionary)
-        deleteClassic(account: account, useAccessGroup: useAccessGroup)
+        delete(account: account, useAccessGroup: useAccessGroup, ops: .system)
+    }
+
+    static func delete(account: String, useAccessGroup: Bool, ops: KeychainOps) {
+        _ = ops.delete(baseQuery(account: account, useAccessGroup: useAccessGroup))
+        deleteClassic(account: account, ops: ops)
     }
 
     // MARK: - Data-protection queries
@@ -132,67 +159,34 @@ public enum CredentialStore {
         return query
     }
 
-    // MARK: - Classic (ACL) Keychain — migrate away; causes Always Allow spam
+    // MARK: - Classic (file-based) Keychain — one-shot migration only
 
-    private static func classicQuery(account: String, useAccessGroup: Bool) -> [String: Any] {
-        var query: [String: Any] = [
+    /// Explicitly targets the legacy file-based Keychain (`kSecUseDataProtectionKeychain: false`)
+    /// and never passes `kSecAttrAccessGroup`, so it cannot route to `secd` or trigger `-34018`.
+    private static func classicBaseQuery(account: String) -> [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: AppIdentifiers.keychainService,
             kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: false,
         ]
-        if useAccessGroup {
-            // Old builds used the bare group id; try both.
-            query[kSecAttrAccessGroup as String] = "group.net.gschimmel.cryptomako"
-        }
-        return query
     }
 
-    private static func readClassic(account: String, useAccessGroup: Bool) throws -> String {
-        for group in classicAccessGroupVariants(useAccessGroup: useAccessGroup) {
-            var query: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: AppIdentifiers.keychainService,
-                kSecAttrAccount as String: account,
-                kSecReturnData as String: true,
-                kSecMatchLimit as String: kSecMatchLimitOne,
-            ]
-            if let group {
-                query[kSecAttrAccessGroup as String] = group
-            }
-            var item: CFTypeRef?
-            let status = SecItemCopyMatching(query as CFDictionary, &item)
-            if status == errSecSuccess,
-               let data = item as? Data,
-               let value = String(data: data, encoding: .utf8)
-            {
-                deleteClassic(account: account, useAccessGroup: useAccessGroup)
-                return value
-            }
+    private static func readClassic(account: String, ops: KeychainOps) throws -> String {
+        var query = classicBaseQuery(account: account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        let (status, data) = ops.copyMatching(query)
+        if status == errSecSuccess,
+           let data,
+           let value = String(data: data, encoding: .utf8)
+        {
+            return value
         }
         throw StoreError.notFound
     }
 
-    private static func deleteClassic(account: String, useAccessGroup: Bool, ops: KeychainOps = .system) {
-        for group in classicAccessGroupVariants(useAccessGroup: useAccessGroup) {
-            var query: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: AppIdentifiers.keychainService,
-                kSecAttrAccount as String: account,
-            ]
-            if let group {
-                query[kSecAttrAccessGroup as String] = group
-            }
-            _ = ops.delete(query)
-        }
-    }
-
-    private static func classicAccessGroupVariants(useAccessGroup: Bool) -> [String?] {
-        if useAccessGroup {
-            return [
-                AppIdentifiers.keychainAccessGroup,
-                "group.net.gschimmel.cryptomako",
-            ]
-        }
-        return [nil]
+    private static func deleteClassic(account: String, ops: KeychainOps = .system) {
+        _ = ops.delete(classicBaseQuery(account: account))
     }
 }

@@ -50,6 +50,8 @@ actor VaultIndex {
     /// `VaultLockState.token` the cached session was unlocked under.
     private var cachedToken: String?
     private var index: DirectoryIndex?
+    /// Last logged Keychain failure signature so repeated retries do not flood os_log.
+    private var lastCredentialFailure: String?
 
     /// Every content, listing, and write path goes through here. While the app is
     /// locked (or the lock file is missing/unreadable) the extension refuses before
@@ -121,6 +123,7 @@ actor VaultIndex {
         cachedSession = nil
         cachedToken = nil
         index = nil
+        lastCredentialFailure = nil
     }
 
     func children(of dirId: String) async throws -> [VaultNode] {
@@ -145,12 +148,37 @@ actor VaultIndex {
         return rebuilt
     }
 
+    private static func describeKeychainError(_ error: Error) -> String {
+        if let storeError = error as? CredentialStore.StoreError {
+            switch storeError {
+            case .notFound:
+                return "notFound (errSecItemNotFound / \(errSecItemNotFound))"
+            case .unhandled(let status):
+                return "OSStatus \(status)"
+            }
+        }
+        let ns = error as NSError
+        return "\(ns.domain) \(ns.code)"
+    }
+
+    private func logCredentialFailure(kind: String, reason: String) {
+        let signature = "\(kind):\(reason)"
+        guard lastCredentialFailure != signature else { return }
+        lastCredentialFailure = signature
+        log.error?.error("no \(kind, privacy: .public) available (\(reason, privacy: .public))")
+    }
+
     /// Reads the passphrase from the Keychain access group shared with the host app.
     private func vaultPassword(account: String) throws -> String {
-        guard let value = try? CredentialStore.readSharedOrLocal(account: account),
-              !value.isEmpty
-        else {
-            log.error?.error("no vault password available")
+        let value: String
+        do {
+            value = try CredentialStore.readSharedOrLocal(account: account)
+        } catch {
+            logCredentialFailure(kind: "vault password", reason: Self.describeKeychainError(error))
+            throw NSFileProviderError(.notAuthenticated)
+        }
+        guard !value.isEmpty else {
+            logCredentialFailure(kind: "vault password", reason: "empty")
             throw NSFileProviderError(.notAuthenticated)
         }
         return value
@@ -179,9 +207,14 @@ actor VaultIndex {
         do {
             secretKey = try CredentialStore.readSharedOrLocal(account: resolved.files.secretKeyAccount)
         } catch {
-            log.error?.error("no S3 secret key available")
+            logCredentialFailure(kind: "S3 secret key", reason: Self.describeKeychainError(error))
             throw NSFileProviderError(.notAuthenticated)
         }
+        guard !secretKey.isEmpty else {
+            logCredentialFailure(kind: "S3 secret key", reason: "empty")
+            throw NSFileProviderError(.notAuthenticated)
+        }
+        lastCredentialFailure = nil
         let netPrefs = AppPreferences.load()
         let proxyPassword = try? CredentialStore.readSharedOrLocal(
             account: AppIdentifiers.proxyPasswordAccount

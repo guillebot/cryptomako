@@ -91,7 +91,7 @@ final class FinderNameTests: XCTestCase {
         XCTAssertEqual(VaultFieldLabels.endpoint, "Endpoint URL")
         XCTAssertEqual(VaultFieldLabels.region, "Region")
         XCTAssertEqual(VaultFieldLabels.finderName, "Name in Finder (optional)")
-        XCTAssertEqual(VaultFieldLabels.finderNameHelp(vaultName: "Vault"), "Leave empty to use the vault name, “Vault”. Finder shows this vault as “CryptoMako - Vault”.")
+        XCTAssertEqual(VaultFieldLabels.finderNameHelp(vaultName: "Vault"), "Leave empty to use the vault name, “Vault”. Finder shows “CryptoMako - Vault” when 2+ vaults are mounted, or just “CryptoMako” when only 1 vault is mounted (Hide from Spotlight adds “.noindex”).")
         XCTAssertEqual(VaultFieldLabels.missingAccessKeyID, "Enter the access key ID.")
         XCTAssertEqual(VaultFieldLabels.missingSecretAccessKey, "Enter the secret access key.")
     }
