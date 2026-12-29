@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# CryptoMako release packaging: archive → Developer ID export → zip/dmg → notarize → staple
+# CryptoMako release packaging: archive → Developer ID export → notarize app → staple app →
+# final zip/dmg from the stapled app → notarize + staple dmg → stapler validate everything
 #
 # Prerequisites (do these once before running):
 #   1. Install Developer ID Application cert from Apple portal (CSR:
@@ -103,8 +104,10 @@ EXPORT_DIR="$DIST/export"
 EXPORT_PLIST="$DIST/ExportOptions.plist"
 NOTARY_LOG="$DIST/CryptoMako-${VERSION}-notarization.json"
 DMG_NOTARY_LOG="$DIST/CryptoMako-${VERSION}-dmg-notarization.json"
+# Upload-only zip for the app notarization; never published.
+UPLOAD_ZIP="$DIST/CryptoMako-${VERSION}-notary-upload.zip"
 mkdir -p "$DIST"
-rm -rf "$STAGE" "$ZIP" "$DMG" "$ARCHIVE" "$EXPORT_DIR" "$NOTARY_LOG" "$DMG_NOTARY_LOG"
+rm -rf "$STAGE" "$ZIP" "$DMG" "$UPLOAD_ZIP" "$ARCHIVE" "$EXPORT_DIR" "$NOTARY_LOG" "$DMG_NOTARY_LOG"
 mkdir -p "$STAGE"
 
 echo "==> Regenerating Xcode project"
@@ -159,15 +162,28 @@ echo "==> Verifying signature"
 codesign --verify --deep --strict --verbose=2 "$STAGE/CryptoMako.app"
 spctl --assess --type execute -vv "$STAGE/CryptoMako.app" 2>&1 || true
 
-echo "==> Zipping → $ZIP"
-ditto -c -k --keepParent "$STAGE/CryptoMako.app" "$ZIP"
+make_zip() {
+  rm -f "$ZIP"
+  ditto -c -k --keepParent "$STAGE/CryptoMako.app" "$ZIP"
+}
 
-echo "==> Creating DMG → $DMG"
-hdiutil create \
-  -volname "CryptoMako ${VERSION}" \
-  -srcfolder "$STAGE" \
-  -ov -format UDZO \
-  "$DMG"
+make_dmg() {
+  rm -f "$DMG"
+  hdiutil create \
+    -volname "CryptoMako ${VERSION}" \
+    -srcfolder "$STAGE" \
+    -ov -format UDZO \
+    "$DMG"
+}
+
+# The app inside the published zip must carry the stapled ticket: check it from a fresh extract.
+validate_zip_app() {
+  local tmp
+  tmp="$(mktemp -d)"
+  ditto -x -k "$ZIP" "$tmp"
+  xcrun stapler validate "$tmp/CryptoMako.app" || { rm -rf "$tmp"; die "app inside $ZIP has no valid stapled ticket"; }
+  rm -rf "$tmp"
+}
 
 notary_submit() {
   local artifact="$1"
@@ -207,25 +223,35 @@ PY
 }
 
 if [[ "$SKIP_NOTARIZE" -eq 1 ]]; then
-  echo "==> Skipping notarization (--skip-notarize)"
+  echo "==> Skipping notarization (--skip-notarize): zip + dmg are NOT stapled"
+  echo "==> Zipping → $ZIP"
+  make_zip
+  echo "==> Creating DMG → $DMG"
+  make_dmg
 else
-  echo "==> Submitting zip to Apple notary service"
-  notary_submit "$ZIP" "$NOTARY_LOG"
+  # 1) Notarize the app (uploaded as a throwaway zip), 2) staple the app,
+  # 3) build the final zip and dmg from the stapled app, 4) notarize + staple the dmg.
+  echo "==> Zipping app for notarization upload → $UPLOAD_ZIP"
+  rm -f "$UPLOAD_ZIP"
+  ditto -c -k --keepParent "$STAGE/CryptoMako.app" "$UPLOAD_ZIP"
+  echo "==> Submitting app to Apple notary service"
+  notary_submit "$UPLOAD_ZIP" "$NOTARY_LOG"
+  rm -f "$UPLOAD_ZIP"
 
   echo "==> Stapling ticket to app"
   xcrun stapler staple "$STAGE/CryptoMako.app"
-  rm -f "$ZIP"
-  ditto -c -k --keepParent "$STAGE/CryptoMako.app" "$ZIP"
+  xcrun stapler validate "$STAGE/CryptoMako.app"
 
-  echo "==> Recreating DMG from stapled app, notarizing + stapling DMG"
-  rm -f "$DMG"
-  hdiutil create \
-    -volname "CryptoMako ${VERSION}" \
-    -srcfolder "$STAGE" \
-    -ov -format UDZO \
-    "$DMG"
+  echo "==> Zipping stapled app → $ZIP"
+  make_zip
+  echo "==> Validating stapled ticket on the app inside $ZIP"
+  validate_zip_app
+
+  echo "==> Creating DMG from stapled app → $DMG, notarizing + stapling DMG"
+  make_dmg
   notary_submit "$DMG" "$DMG_NOTARY_LOG"
   xcrun stapler staple "$DMG"
+  xcrun stapler validate "$DMG"
 
   echo "==> Post-staple Gatekeeper check"
   spctl --assess --type execute -vv "$STAGE/CryptoMako.app"
@@ -237,5 +263,6 @@ echo "  app:  $STAGE/CryptoMako.app"
 echo "  zip:  $ZIP"
 echo "  dmg:  $DMG"
 [[ -f "$NOTARY_LOG" ]] && echo "  log:  $NOTARY_LOG"
+[[ -f "$DMG_NOTARY_LOG" ]] && echo "  dmg log: $DMG_NOTARY_LOG"
 echo "  version: ${VERSION} (${BUILD})  team: ${TEAM_ID}  bundle: ${BUNDLE_ID}"
 echo "  Next: set version and sha256 in guillebot/homebrew-cryptomako Casks/cryptomako.rb and push that tap."
