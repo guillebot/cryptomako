@@ -1,6 +1,6 @@
 # CryptoMako for macOS
 
-Version 1.2.17 (build 142). Requires macOS 14 (Sonoma) or later.
+Version 1.2.18 (build 143). Requires macOS 14 (Sonoma) or later.
 
 ## Install and update
 

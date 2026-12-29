@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.18
+
+### macOS
+- Unlock prompt (#169): stays open and keeps what you typed when you switch apps, so you can copy the password and secret key from elsewhere.
+
 ## 1.2.17
 
 ### macOS
