@@ -278,6 +278,8 @@ struct VaultCardView: View {
     @ObservedObject var vault: VaultController
     @State private var showPasswordPrompt = false
     @State private var typedPassword = ""
+    @State private var typedSecretKey = ""
+    @State private var promptNeeds = UnlockPrerequisites(isLocal: false, connectionComplete: true, hasPassword: false, hasSecretKey: true)
     @State private var showRename = false
     @State private var showEdit = false
     @State private var showDetails = false
@@ -376,9 +378,21 @@ struct VaultCardView: View {
         .popover(isPresented: $showPasswordPrompt, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Unlock \(vault.name)").appFont(.headline)
-                SecureField("Vault password", text: $typedPassword)
-                    .frame(width: 260)
-                    .onSubmit { submitPassword() }
+                if promptNeeds.needsPassword {
+                    SecureField("Vault password", text: $typedPassword)
+                        .frame(width: 260)
+                        .onSubmit { submitPassword() }
+                }
+                if promptNeeds.needsSecretKey {
+                    Text(UnlockPrerequisites.secretKeyMissingNote)
+                        .appFont(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 260, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    SecureField(VaultFieldLabels.secretAccessKey, text: $typedSecretKey)
+                        .frame(width: 260)
+                        .onSubmit { submitPassword() }
+                }
                 HStack {
                     Button("Edit connection…") {
                         showPasswordPrompt = false
@@ -388,7 +402,7 @@ struct VaultCardView: View {
                     Button("Cancel") { showPasswordPrompt = false }
                     Button("Unlock") { submitPassword() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(typedPassword.isEmpty)
+                        .disabled(!promptNeeds.canSubmit(typedPassword: typedPassword, typedSecretKey: typedSecretKey))
                 }
             }
             .padding(14)
@@ -396,14 +410,34 @@ struct VaultCardView: View {
     }
 
     private func submitPassword() {
-        guard !typedPassword.isEmpty else { return }
-        vault.password = typedPassword
+        guard promptNeeds.canSubmit(typedPassword: typedPassword, typedSecretKey: typedSecretKey) else { return }
+        if !typedPassword.isEmpty { vault.password = typedPassword }
+        if !typedSecretKey.isEmpty { vault.secretKey = typedSecretKey }
         typedPassword = ""
+        typedSecretKey = ""
         showPasswordPrompt = false
         Task {
-            if !(await vault.unlockFromMenu()), !vault.settings.isComplete {
-                showEdit = true
+            if !(await vault.unlockFromMenu()) {
+                handleUnlockShortfall()
             }
+        }
+    }
+
+    /// Open the Unlock popover asking for exactly what is missing.
+    private func presentUnlockPrompt(_ needs: UnlockPrerequisites) {
+        promptNeeds = needs
+        typedPassword = ""
+        typedSecretKey = ""
+        showPasswordPrompt = true
+    }
+
+    /// After a failed Unlock: ask for what is still missing instead of doing nothing.
+    private func handleUnlockShortfall() {
+        let needs = vault.unlockPrerequisites
+        if needs.needsConnectionEdit {
+            showEdit = true
+        } else if needs.canPromptInline {
+            presentUnlockPrompt(needs)
         }
     }
 
@@ -431,14 +465,15 @@ struct VaultCardView: View {
         } else {
             Button("Unlock") {
                 Task {
-                    if vault.hasSavedCredentials {
-                        if !(await vault.unlockFromMenu()) && !vault.hasSavedCredentials {
-                            showPasswordPrompt = true
+                    let needs = vault.unlockPrerequisites
+                    if needs.isReady {
+                        if !(await vault.unlockFromMenu()) {
+                            handleUnlockShortfall()
                         }
-                    } else if !vault.settings.isComplete && !vault.settings.isLocal {
+                    } else if needs.needsConnectionEdit {
                         showEdit = true
                     } else {
-                        showPasswordPrompt = true
+                        presentUnlockPrompt(needs)
                     }
                 }
             }
