@@ -276,10 +276,9 @@ struct VaultTransferLine: View {
 struct VaultCardView: View {
     @EnvironmentObject private var model: VaultAppModel
     @ObservedObject var vault: VaultController
-    @State private var showPasswordPrompt = false
-    @State private var typedPassword = ""
-    @State private var typedSecretKey = ""
-    @State private var promptNeeds = UnlockPrerequisites(isLocal: false, connectionComplete: true, hasPassword: false, hasSecretKey: true)
+    /// Unlock prompt state; kept across app switches (see UnlockPromptDraft).
+    @State private var unlockPrompt = UnlockPromptDraft()
+    @State private var editAfterUnlockPrompt = false
     @State private var showRename = false
     @State private var showEdit = false
     @State private var showDetails = false
@@ -375,60 +374,67 @@ struct VaultCardView: View {
         } message: {
             Text("The vault is renamed in CryptoMako, but Finder refused to rename its location (\(recreateOffer ?? "")). Re-creating the location applies the new name. Files you downloaded will download again when you open them. It only runs when no uploads are in flight.")
         }
-        .popover(isPresented: $showPasswordPrompt, arrowEdge: .bottom) {
+        // A sheet, not a popover: a popover closes as soon as the app loses focus, which
+        // lost the typed password while the user copied the secret key from another app.
+        .sheet(isPresented: $unlockPrompt.isPresented, onDismiss: {
+            if editAfterUnlockPrompt {
+                editAfterUnlockPrompt = false
+                showEdit = true
+            }
+        }) {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Unlock \(vault.name)").appFont(.headline)
-                if promptNeeds.needsPassword {
-                    SecureField("Vault password", text: $typedPassword)
-                        .frame(width: 260)
+                if unlockPrompt.needs.needsPassword {
+                    SecureField("Vault password", text: $unlockPrompt.password)
+                        .frame(width: 300)
                         .onSubmit { submitPassword() }
                 }
-                if promptNeeds.needsSecretKey {
+                if unlockPrompt.needs.needsSecretKey {
                     Text(UnlockPrerequisites.secretKeyMissingNote)
                         .appFont(.caption)
                         .foregroundStyle(.secondary)
-                        .frame(width: 260, alignment: .leading)
+                        .frame(width: 300, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
-                    SecureField(VaultFieldLabels.secretAccessKey, text: $typedSecretKey)
-                        .frame(width: 260)
+                    SecureField(VaultFieldLabels.secretAccessKey, text: $unlockPrompt.secretKey)
+                        .frame(width: 300)
                         .onSubmit { submitPassword() }
                 }
                 HStack {
                     Button("Edit connection…") {
-                        showPasswordPrompt = false
-                        showEdit = true
+                        unlockPrompt.cancel()
+                        editAfterUnlockPrompt = true
                     }
                     Spacer()
-                    Button("Cancel") { showPasswordPrompt = false }
+                    Button("Cancel") { unlockPrompt.cancel() }
+                        .keyboardShortcut(.cancelAction)
                     Button("Unlock") { submitPassword() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(!promptNeeds.canSubmit(typedPassword: typedPassword, typedSecretKey: typedSecretKey))
+                        .disabled(!unlockPrompt.canSubmit)
                 }
             }
-            .padding(14)
+            .padding(20)
         }
     }
 
     private func submitPassword() {
-        guard promptNeeds.canSubmit(typedPassword: typedPassword, typedSecretKey: typedSecretKey) else { return }
-        if !typedPassword.isEmpty { vault.password = typedPassword }
-        if !typedSecretKey.isEmpty { vault.secretKey = typedSecretKey }
-        typedPassword = ""
-        typedSecretKey = ""
-        showPasswordPrompt = false
+        guard let typed = unlockPrompt.submit() else { return }
+        if let password = typed.password { vault.password = password }
+        if let secretKey = typed.secretKey { vault.secretKey = secretKey }
         Task {
-            if !(await vault.unlockFromMenu()) {
-                handleUnlockShortfall()
+            if await vault.unlockFromMenu() {
+                unlockPrompt.attemptFinished(reopenWith: nil)
+            } else {
+                let needs = vault.unlockPrerequisites
+                // Re-opens with the typed values kept when the prompt can still help.
+                unlockPrompt.attemptFinished(reopenWith: needs)
+                if needs.needsConnectionEdit { showEdit = true }
             }
         }
     }
 
-    /// Open the Unlock popover asking for exactly what is missing.
+    /// Open the Unlock sheet asking for exactly what is missing (typed values are kept).
     private func presentUnlockPrompt(_ needs: UnlockPrerequisites) {
-        promptNeeds = needs
-        typedPassword = ""
-        typedSecretKey = ""
-        showPasswordPrompt = true
+        unlockPrompt.present(needs, vaultID: vault.id)
     }
 
     /// After a failed Unlock: ask for what is still missing instead of doing nothing.
