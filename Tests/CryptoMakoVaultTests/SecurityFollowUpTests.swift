@@ -134,13 +134,26 @@ final class SecurityFollowUpTests: XCTestCase {
     // MARK: M5
 
     private final class FakeKeychain: @unchecked Sendable {
+        struct Call {
+            var op: String
+            var dataProtectionFlag: Bool?
+            var accessGroup: String?
+            /// macOS routes any query with kSecUseDataProtectionKeychain=true OR a non-nil
+            /// kSecAttrAccessGroup to secd (the Data Protection Keychain).
+            var routesToDataProtection: Bool {
+                dataProtectionFlag == true || accessGroup != nil
+            }
+        }
+
         let lock = NSLock()
-        var calls: [(op: String, dataProtection: Bool)] = []
+        var calls: [Call] = []
         var updateResults: [OSStatus] = []
         var addResult: OSStatus = errSecSuccess
 
         func record(_ op: String, _ q: [String: Any]) {
-            lock.withLock { calls.append((op, (q[kSecUseDataProtectionKeychain as String] as? Bool) == true)) }
+            let dp = q[kSecUseDataProtectionKeychain as String] as? Bool
+            let ag = q[kSecAttrAccessGroup as String] as? String
+            lock.withLock { calls.append(Call(op: op, dataProtectionFlag: dp, accessGroup: ag)) }
         }
 
         var ops: CredentialStore.KeychainOps {
@@ -150,38 +163,180 @@ final class SecurityFollowUpTests: XCTestCase {
                     self.record("update", q)
                     return self.lock.withLock { self.updateResults.isEmpty ? errSecSuccess : self.updateResults.removeFirst() }
                 },
-                delete: { q in self.record("delete", q); return errSecSuccess }
+                delete: { q in self.record("delete", q); return errSecSuccess },
+                copyMatching: { q in self.record("copyMatching", q); return (errSecItemNotFound, nil) }
+            )
+        }
+    }
+
+    /// In-memory Keychain simulating macOS secd vs file-keychain routing:
+    /// - Queries with kSecUseDataProtectionKeychain=true OR any kSecAttrAccessGroup route to secd.
+    /// - Un-entitled access groups (like bare "group.net.gschimmel.cryptomako") fail with -34018.
+    private final class InMemoryMacOSKeychain: @unchecked Sendable {
+        struct Key: Hashable {
+            var account: String
+            var accessGroup: String
+        }
+        let entitledGroup = AppIdentifiers.keychainAccessGroup
+        let lock = NSLock()
+        var dpItems: [Key: Data] = [:]
+        var classicItems: [String: Data] = [:]
+        var calls: [FakeKeychain.Call] = []
+        var failDPWritesWith: OSStatus?
+
+        private func checkEntitlement(_ q: [String: Any]) -> OSStatus? {
+            if let ag = q[kSecAttrAccessGroup as String] as? String, ag != entitledGroup {
+                return errSecMissingEntitlement
+            }
+            return nil
+        }
+
+        private func isDP(_ q: [String: Any]) -> Bool {
+            (q[kSecUseDataProtectionKeychain as String] as? Bool) == true
+                || q[kSecAttrAccessGroup as String] != nil
+        }
+
+        private func record(_ op: String, _ q: [String: Any]) {
+            let dp = q[kSecUseDataProtectionKeychain as String] as? Bool
+            let ag = q[kSecAttrAccessGroup as String] as? String
+            calls.append(FakeKeychain.Call(op: op, dataProtectionFlag: dp, accessGroup: ag))
+        }
+
+        var ops: CredentialStore.KeychainOps {
+            CredentialStore.KeychainOps(
+                add: { q in
+                    self.lock.withLock {
+                        self.record("add", q)
+                        if let err = self.checkEntitlement(q) { return err }
+                        guard let account = q[kSecAttrAccount as String] as? String,
+                              let data = q[kSecValueData as String] as? Data else { return errSecParam }
+                        if self.isDP(q) {
+                            if let forced = self.failDPWritesWith { return forced }
+                            let key = Key(account: account, accessGroup: (q[kSecAttrAccessGroup as String] as? String) ?? self.entitledGroup)
+                            if self.dpItems[key] != nil { return errSecDuplicateItem }
+                            self.dpItems[key] = data
+                            return errSecSuccess
+                        }
+                        if self.classicItems[account] != nil { return errSecDuplicateItem }
+                        self.classicItems[account] = data
+                        return errSecSuccess
+                    }
+                },
+                update: { q, attrs in
+                    self.lock.withLock {
+                        self.record("update", q)
+                        if let err = self.checkEntitlement(q) { return err }
+                        guard let account = q[kSecAttrAccount as String] as? String,
+                              let data = attrs[kSecValueData as String] as? Data else { return errSecParam }
+                        if self.isDP(q) {
+                            if let forced = self.failDPWritesWith { return forced }
+                            let key = Key(account: account, accessGroup: (q[kSecAttrAccessGroup as String] as? String) ?? self.entitledGroup)
+                            guard self.dpItems[key] != nil else { return errSecItemNotFound }
+                            self.dpItems[key] = data
+                            return errSecSuccess
+                        }
+                        guard self.classicItems[account] != nil else { return errSecItemNotFound }
+                        self.classicItems[account] = data
+                        return errSecSuccess
+                    }
+                },
+                delete: { q in
+                    self.lock.withLock {
+                        self.record("delete", q)
+                        if let err = self.checkEntitlement(q) { return err }
+                        guard let account = q[kSecAttrAccount as String] as? String else { return errSecParam }
+                        if self.isDP(q) {
+                            let key = Key(account: account, accessGroup: (q[kSecAttrAccessGroup as String] as? String) ?? self.entitledGroup)
+                            return self.dpItems.removeValue(forKey: key) != nil ? errSecSuccess : errSecItemNotFound
+                        }
+                        return self.classicItems.removeValue(forKey: account) != nil ? errSecSuccess : errSecItemNotFound
+                    }
+                },
+                copyMatching: { q in
+                    self.lock.withLock {
+                        self.record("copyMatching", q)
+                        if let err = self.checkEntitlement(q) { return (err, nil) }
+                        guard let account = q[kSecAttrAccount as String] as? String else { return (errSecParam, nil) }
+                        if self.isDP(q) {
+                            let key = Key(account: account, accessGroup: (q[kSecAttrAccessGroup as String] as? String) ?? self.entitledGroup)
+                            if let data = self.dpItems[key] { return (errSecSuccess, data) }
+                            return (errSecItemNotFound, nil)
+                        }
+                        if let data = self.classicItems[account] { return (errSecSuccess, data) }
+                        return (errSecItemNotFound, nil)
+                    }
+                }
             )
         }
     }
 
     func testKeychainSaveUpdatesInPlace() throws {
         let k = FakeKeychain()
-        try CredentialStore.save("v2", account: "a", useAccessGroup: false, ops: k.ops)
-        XCTAssertEqual(k.calls.first?.op, "update")
-        XCTAssertFalse(k.calls.contains { $0.op == "add" })
-        XCTAssertFalse(k.calls.contains { $0.op == "delete" && $0.dataProtection }, "the stored item is never deleted")
+        try CredentialStore.save("v2", account: "a", useAccessGroup: true, ops: k.ops)
+        XCTAssertEqual(k.calls.map(\.op), ["update"])
+        XCTAssertFalse(k.calls.contains { $0.op == "delete" }, "save never deletes after update")
     }
 
     func testKeychainSaveAddsOnlyWhenMissing() throws {
         let k = FakeKeychain()
         k.updateResults = [errSecItemNotFound]
-        try CredentialStore.save("v1", account: "a", useAccessGroup: false, ops: k.ops)
-        XCTAssertEqual(Array(k.calls.prefix(2).map(\.op)), ["update", "add"])
-        XCTAssertFalse(k.calls.contains { $0.op == "delete" && $0.dataProtection })
+        try CredentialStore.save("v1", account: "a", useAccessGroup: true, ops: k.ops)
+        XCTAssertEqual(k.calls.map(\.op), ["update", "add"])
+        XCTAssertFalse(k.calls.contains { $0.op == "delete" }, "save never deletes after add")
 
         let race = FakeKeychain()
         race.updateResults = [errSecItemNotFound, errSecSuccess]
         race.addResult = errSecDuplicateItem
-        try CredentialStore.save("v1", account: "a", useAccessGroup: false, ops: race.ops)
-        XCTAssertEqual(Array(race.calls.prefix(3).map(\.op)), ["update", "add", "update"])
+        try CredentialStore.save("v1", account: "a", useAccessGroup: true, ops: race.ops)
+        XCTAssertEqual(race.calls.map(\.op), ["update", "add", "update"])
     }
 
     func testKeychainSaveFailureDeletesNothing() {
         let k = FakeKeychain()
         k.updateResults = [errSecInteractionNotAllowed]
-        XCTAssertThrowsError(try CredentialStore.save("v", account: "a", useAccessGroup: false, ops: k.ops))
+        XCTAssertThrowsError(try CredentialStore.save("v", account: "a", useAccessGroup: true, ops: k.ops))
         XCTAssertEqual(k.calls.map(\.op), ["update"], "no add and no delete after a failed update")
+    }
+
+    /// Regression test for v1.2.15 (PR #154): save() must never delete the Data Protection
+    /// item it just added/updated, and reading it back immediately must succeed.
+    func testKeychainSaveRoundTripsWithAccessGroupUnderMacOSRouting() throws {
+        let kc = InMemoryMacOSKeychain()
+        try CredentialStore.save("first-secret", account: "vault.password", useAccessGroup: true, ops: kc.ops)
+        XCTAssertEqual(try CredentialStore.read(account: "vault.password", useAccessGroup: true, ops: kc.ops), "first-secret")
+
+        try CredentialStore.save("updated-secret", account: "vault.password", useAccessGroup: true, ops: kc.ops)
+        XCTAssertEqual(try CredentialStore.read(account: "vault.password", useAccessGroup: true, ops: kc.ops), "updated-secret")
+
+        XCTAssertFalse(kc.calls.contains { $0.op == "delete" && $0.routesToDataProtection },
+                       "save must never issue a delete that routes to the Data Protection Keychain")
+        XCTAssertFalse(kc.calls.contains { $0.accessGroup == "group.net.gschimmel.cryptomako" },
+                       "must never query the un-entitled bare access group")
+    }
+
+    /// Legacy classic (file-keychain) items migrate to Data Protection on read, and the classic
+    /// copy is deleted only after the DP save succeeds, with kSecUseDataProtectionKeychain=false
+    /// and no kSecAttrAccessGroup.
+    func testKeychainReadMigratesClassicItemAndPreservesItOnSaveFailure() throws {
+        let kc = InMemoryMacOSKeychain()
+        kc.classicItems["vault.password"] = Data("legacy-secret".utf8)
+        kc.failDPWritesWith = errSecInteractionNotAllowed
+
+        // If DP save fails, the classic item must remain intact.
+        XCTAssertEqual(try CredentialStore.read(account: "vault.password", useAccessGroup: true, ops: kc.ops), "legacy-secret")
+        XCTAssertNotNil(kc.classicItems["vault.password"], "classic item must not be deleted when DP save fails")
+
+        // Once DP save succeeds, the item is stored in DP and the classic copy is removed safely.
+        kc.failDPWritesWith = nil
+        kc.calls.removeAll()
+        XCTAssertEqual(try CredentialStore.read(account: "vault.password", useAccessGroup: true, ops: kc.ops), "legacy-secret")
+        XCTAssertNil(kc.classicItems["vault.password"], "classic item removed after DP migration succeeds")
+        XCTAssertEqual(try CredentialStore.read(account: "vault.password", useAccessGroup: true, ops: kc.ops), "legacy-secret")
+
+        let deletes = kc.calls.filter { $0.op == "delete" }
+        XCTAssertEqual(deletes.count, 1)
+        XCTAssertEqual(deletes.first?.dataProtectionFlag, false)
+        XCTAssertNil(deletes.first?.accessGroup)
     }
 
     // MARK: Makefile

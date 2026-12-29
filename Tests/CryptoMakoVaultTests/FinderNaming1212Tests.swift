@@ -35,7 +35,10 @@ final class FinderNaming1212Tests: XCTestCase {
 
     func testSidebarNote() {
         XCTAssertEqual(VaultFinderName.sidebarName(forDisplayName: "kapps1"), "CryptoMako - kapps1")
-        XCTAssertTrue(VaultFieldLabels.finderNameHelp(vaultName: "kapps1").contains("Finder shows this vault as “CryptoMako - kapps1”."))
+        let help = VaultFieldLabels.finderNameHelp(vaultName: "kapps1")
+        XCTAssertTrue(help.contains("“CryptoMako - kapps1”"))
+        XCTAssertTrue(help.contains("“CryptoMako”"))
+        XCTAssertTrue(help.contains(".noindex"))
     }
 
     /// Stored profiles from 1.2.6–1.2.11 with a prefixed custom name load without it.
