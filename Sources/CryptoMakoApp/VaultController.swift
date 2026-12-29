@@ -769,14 +769,24 @@ final class VaultController: ObservableObject, Identifiable {
         return lines
     }
 
-    /// True when the Keychain (or the form) has what Unlock needs.
-    var hasSavedCredentials: Bool {
+    /// What Unlock still needs (from memory, else the Keychain).
+    var unlockPrerequisites: UnlockPrerequisites {
         let pw = password.isEmpty ? ((try? CredentialStore.readSharedOrLocal(account: files.passwordAccount)) ?? "") : password
-        if pw.isEmpty { return false }
-        if settings.isLocal { return true }
-        let sk = secretKey.isEmpty ? ((try? CredentialStore.readSharedOrLocal(account: files.secretKeyAccount)) ?? "") : secretKey
-        return settings.isComplete && !sk.isEmpty
+        var hasSecret = false
+        if !settings.isLocal {
+            let sk = secretKey.isEmpty ? ((try? CredentialStore.readSharedOrLocal(account: files.secretKeyAccount)) ?? "") : secretKey
+            hasSecret = !sk.isEmpty
+        }
+        return UnlockPrerequisites(
+            isLocal: settings.isLocal,
+            connectionComplete: settings.isComplete,
+            hasPassword: !pw.isEmpty,
+            hasSecretKey: hasSecret
+        )
     }
+
+    /// True when the Keychain (or the form) has what Unlock needs.
+    var hasSavedCredentials: Bool { unlockPrerequisites.isReady }
 
     /// Unlock with saved credentials; false when something must be typed first.
     @discardableResult
@@ -796,7 +806,7 @@ final class VaultController: ObservableObject, Identifiable {
             return false
         }
         if !settings.isLocal && secretKey.isEmpty {
-            detail = "Secret key is required for S3 — edit the connection first."
+            detail = UnlockPrerequisites.secretKeyMissingDetail
             return false
         }
         await unlock(listMode: .root)
