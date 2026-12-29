@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.19
+
+### macOS
+- Add SMB share (#171): checks that the server answers on port 445 before mounting and fails fast with a clear message when it doesn't; a wrong share name or rejected sign-in shows an error instead of opening Connect to Server; mounting runs off the main thread with a progress line and a working Cancel; a failed or cancelled add saves nothing. Sync-time remount also fails fast on a wrong share or unreachable server, and the Connect to Server wait is 40 s instead of 75 s.
+- Release packaging (#171): make-release.sh notarizes and staples the app before building the final ZIP and DMG, then runs stapler validate on the app, the app inside the ZIP and the DMG.
+
 ## 1.2.18
 
 ### macOS
