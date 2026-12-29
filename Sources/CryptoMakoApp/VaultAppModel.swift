@@ -687,22 +687,59 @@ final class VaultAppModel: ObservableObject {
 
     /// Mount `smb://…`, optionally let the user pick a subfolder on the mounted volume, store password in Keychain.
     /// - Parameter promptForSubfolder: When true (default), shows Use share root / Choose folder after a successful mount.
+    /// Validates the URL, checks the server is reachable on the SMB port, mounts off the main thread
+    /// (cancel the calling Task to stop at once) and only then saves the source. A failed or
+    /// cancelled add never persists anything, so nothing retries a bad share at launch.
     @discardableResult
-    func addSMBShare(urlString: String, username: String?, password: String, promptForSubfolder: Bool = true) throws -> Bool {
-        let normalized = try SMBSourceURL.normalize(urlString)
+    func addSMBShare(
+        urlString: String,
+        username: String?,
+        password: String,
+        promptForSubfolder: Bool = true,
+        onPhase: @escaping @MainActor @Sendable (SMBAddPhase) -> Void = { _ in }
+    ) async throws -> Bool {
+        let target = try SMBAddTarget.parse(urlString)
+        let normalized = target.normalized
         if backupSources.contains(where: { $0.isSMB && $0.smbURL == normalized }) {
             detail = "That SMB share is already in the list."
             return false
         }
         let user = username?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanUser = (user?.isEmpty == false) ? user : nil
-        let mounted = try SMBBackupMount.mount(
-            smbURLString: normalized,
-            username: cleanUser,
-            password: password,
-            allowSystemUI: true
+        let relay: @Sendable (SMBAddPhase) -> Void = { phase in
+            Task { @MainActor in onPhase(phase) }
+        }
+        return try await SMBAddFlow.run(
+            target: target,
+            onPhase: onPhase,
+            preflight: { t in await SMBBackupMount.preflight(host: t.host, port: t.probePort) },
+            mount: { t in
+                try await SMBBackupMount.mountForAdd(target: t, username: cleanUser, password: password, onPhase: relay)
+            },
+            commit: { mounted in
+                try self.commitSMBShare(
+                    mounted: mounted,
+                    normalized: normalized,
+                    cleanUser: cleanUser,
+                    password: password,
+                    promptForSubfolder: promptForSubfolder
+                )
+            }
         )
+    }
 
+    /// Runs on the main actor only after a successful mount.
+    private func commitSMBShare(
+        mounted: URL,
+        normalized: String,
+        cleanUser: String?,
+        password: String,
+        promptForSubfolder: Bool
+    ) throws -> Bool {
+        if backupSources.contains(where: { $0.isSMB && $0.smbURL == normalized }) {
+            detail = "That SMB share is already in the list."
+            return false
+        }
         var selected = mounted
         if promptForSubfolder {
             let alert = NSAlert()

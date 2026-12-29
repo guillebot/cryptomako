@@ -1346,6 +1346,9 @@ struct BackupView: View {
     @State private var smbPassword = ""
     @State private var smbBusy = false
     @State private var smbFormError = ""
+    @State private var smbPhaseLabel = ""
+    @State private var smbAddTask: Task<Void, Never>?
+    @State private var smbAddToken = UUID()
     @State private var prefs = AppPreferences.load()
     @State private var prefsReady = false
     @State private var confirmRunAll = false
@@ -1667,33 +1670,30 @@ struct BackupView: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if smbBusy {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(smbPhaseLabel.isEmpty ? SMBAddPhase.checkingServer.label : smbPhaseLabel)
+                        .appFont(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             HStack {
                 Button("Cancel") {
-                    smbPassword = ""
-                    showAddSMB = false
+                    if smbBusy {
+                        cancelSMBAdd()
+                    } else {
+                        smbPassword = ""
+                        showAddSMB = false
+                    }
                 }
                 .keyboardShortcut(.cancelAction)
+                .help(smbBusy ? "Stop waiting for this share. Nothing is added." : "Close without adding")
                 Spacer()
                 Button(smbBusy ? "Mounting…" : "Mount & add") {
-                    smbBusy = true
-                    smbFormError = ""
-                    defer { smbBusy = false }
-                    do {
-                        let added = try model.addSMBShare(
-                            urlString: smbURLText,
-                            username: smbUsername,
-                            password: smbPassword,
-                            promptForSubfolder: true
-                        )
-                        smbPassword = ""
-                        if added || model.detail.contains("already in the list") {
-                            showAddSMB = false
-                        } else {
-                            smbFormError = model.detail
-                        }
-                    } catch {
-                        smbFormError = error.localizedDescription
-                    }
+                    startSMBAdd()
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(smbBusy || smbURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1701,6 +1701,61 @@ struct BackupView: View {
         }
         .padding(20)
         .frame(minWidth: 420)
+        .onDisappear {
+            if smbBusy { cancelSMBAdd() }
+        }
+    }
+
+    /// Mount + add off the main thread; the sheet stays responsive and Cancel stops at once.
+    private func startSMBAdd() {
+        let token = UUID()
+        smbAddToken = token
+        smbBusy = true
+        smbFormError = ""
+        smbPhaseLabel = SMBAddPhase.checkingServer.label
+        let url = smbURLText
+        let user = smbUsername
+        let pass = smbPassword
+        smbAddTask = Task { @MainActor in
+            do {
+                let added = try await model.addSMBShare(
+                    urlString: url,
+                    username: user,
+                    password: pass,
+                    promptForSubfolder: true,
+                    onPhase: { phase in
+                        if smbAddToken == token, smbBusy { smbPhaseLabel = phase.label }
+                    }
+                )
+                guard smbAddToken == token, !Task.isCancelled else { return }
+                finishSMBAdd()
+                smbPassword = ""
+                if added || model.detail.contains("already in the list") {
+                    showAddSMB = false
+                } else {
+                    smbFormError = model.detail
+                }
+            } catch {
+                guard smbAddToken == token, !Task.isCancelled else { return }
+                finishSMBAdd()
+                smbFormError = error is CancellationError
+                    ? "Stopped. Nothing was added."
+                    : error.localizedDescription
+            }
+        }
+    }
+
+    private func finishSMBAdd() {
+        smbBusy = false
+        smbPhaseLabel = ""
+        smbAddTask = nil
+    }
+
+    private func cancelSMBAdd() {
+        smbAddTask?.cancel()
+        smbAddToken = UUID()
+        finishSMBAdd()
+        smbFormError = "Stopped. Nothing was added. If a macOS Connect to Server window is still open, close it there."
     }
 
     @ViewBuilder

@@ -3,6 +3,7 @@ import CryptoMakoShared
 import Darwin
 import Foundation
 import NetFS
+import Network
 import OSLog
 
 /// Mount / remount SMB Backup Sync sources via macOS (`NetFS` / `NSWorkspace` / `/Volumes`), never an embedded SMB client.
@@ -15,6 +16,11 @@ enum SMBBackupMount {
         case volumeLost(String)
         case missingCredentials
         case bookmarkFailed
+        /// NetFS returned a non-zero status (kept raw so callers can classify it).
+        case netFS(Int32)
+        case shareNotFound(share: String, host: String)
+        case authFailed(share: String, host: String)
+        case serverUnreachable(host: String, detail: String)
 
         var errorDescription: String? {
             switch self {
@@ -23,7 +29,7 @@ enum SMBBackupMount {
             case .mountFailed(let s):
                 return "Could not mount SMB share: \(s)"
             case .mountTimedOut(let s):
-                return "Timed out waiting for SMB mount: \(s). Complete the system Connect dialog (or mount in Finder), check Local Network privacy for CryptoMako, then retry."
+                return "Timed out waiting for SMB mount: \(s). Complete the system Connect dialog (or mount in Finder), check Local Network privacy for CryptoMako, then retry. Nothing was added."
             case .volumeUnavailable(let s):
                 return "SMB source unavailable: \(s). Mount the share and retry Sync (fail-closed — nothing was treated as an empty tree)."
             case .volumeLost(let s):
@@ -32,6 +38,14 @@ enum SMBBackupMount {
                 return "SMB password not found in Keychain. Remove the source and add it again."
             case .bookmarkFailed:
                 return "Could not create a security-scoped bookmark for the mounted SMB path."
+            case .netFS(let status):
+                return "Could not mount SMB share: \(SMBBackupMount.netFSStatusDescription(status))"
+            case .shareNotFound(let share, let host):
+                return "The share \"\(share)\" was not found on \(host). Check the share name (smb://server/share). Nothing was added."
+            case .authFailed(let share, let host):
+                return "\(host) rejected the sign-in for \"\(share)\". Check the username, the password and that this account can open the share. Nothing was added."
+            case .serverUnreachable(let host, let detail):
+                return "Can't reach \(host) to mount the share (\(detail)). Check the server address and that it is on this network. Nothing was added."
             }
         }
     }
@@ -39,7 +53,9 @@ enum SMBBackupMount {
     private static let log = CMLog(category: "smb-backup")
 
     /// How long to wait for `/Volumes` after opening `smb://` via the system UI.
-    private static let systemConnectPollTimeout: TimeInterval = 75
+    private static let systemConnectPollTimeout: TimeInterval = 40
+    /// Add-share flow: cancellable wait for macOS Connect to Server.
+    static let addSystemConnectTimeoutSeconds = 40
     private static let systemConnectPollInterval: TimeInterval = 0.5
 
     // MARK: - Public API
@@ -122,6 +138,14 @@ enum SMBBackupMount {
         } catch {
             lastError = error
             log.info?.info("NetFS NoUI mount failed: \(error.localizedDescription, privacy: .private(mask: .hash))")
+            if case MountError.netFS(let status) = error {
+                let kind = SMBNetFSStatus.classify(status, passwordProvided: !password.isEmpty)
+                if kind == .shareNotFound || kind == .unreachable,
+                   let target = try? SMBAddTarget.parse(normalized)
+                {
+                    throw clearAddError(kind: kind, status: status, target: target) ?? error
+                }
+            }
         }
 
         if allowSystemUI {
@@ -424,7 +448,173 @@ enum SMBBackupMount {
             return existing
         }
 
-        throw MountError.mountFailed(netFSStatusDescription(status))
+        throw MountError.netFS(status)
+    }
+
+    // MARK: - Add-share flow (async, cancellable, never on the main thread)
+
+    /// Map a classified NetFS failure to a clear error. Nil means "let the caller decide".
+    static func clearAddError(kind: SMBMountFailureKind, status: Int32, target: SMBAddTarget) -> Error? {
+        switch kind {
+        case .shareNotFound:
+            return MountError.shareNotFound(share: target.share, host: target.host)
+        case .authFailed:
+            return MountError.authFailed(share: target.share, host: target.host)
+        case .unreachable:
+            return MountError.serverUnreachable(host: target.host, detail: netFSStatusDescription(status))
+        case .cancelled:
+            return CancellationError()
+        case .notSupported, .other:
+            return MountError.netFS(status)
+        case .needsSystemConnectUI:
+            return nil
+        }
+    }
+
+    /// Quick TCP reachability check of the SMB port (Network.framework, short timeout).
+    static func preflight(
+        host: String,
+        port: Int,
+        timeout: TimeInterval = SMBPreflight.defaultTimeout
+    ) async -> SMBPreflightOutcome {
+        guard (1...65535).contains(port), let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
+            return .inconclusive
+        }
+        let probe = PreflightProbe(host: host, port: nwPort)
+        return await withTaskCancellationHandler {
+            await probe.run(timeout: timeout)
+        } onCancel: {
+            probe.finish(.inconclusive)
+        }
+    }
+
+    /// One-shot TCP connect used by preflight. Resumes exactly once.
+    private final class PreflightProbe: @unchecked Sendable {
+        private let connection: NWConnection
+        private let queue = DispatchQueue(label: "net.gschimmel.cryptomako.smb-preflight")
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<SMBPreflightOutcome, Never>?
+        private var done = false
+
+        init(host: String, port: NWEndpoint.Port) {
+            connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+        }
+
+        func run(timeout: TimeInterval) async -> SMBPreflightOutcome {
+            await withCheckedContinuation { (cont: CheckedContinuation<SMBPreflightOutcome, Never>) in
+                lock.lock()
+                if done {
+                    lock.unlock()
+                    cont.resume(returning: .inconclusive)
+                    return
+                }
+                continuation = cont
+                lock.unlock()
+                connection.stateUpdateHandler = { [weak self] state in
+                    guard let self else { return }
+                    switch state {
+                    case .ready:
+                        self.finish(.reachable)
+                    case .waiting(let error), .failed(let error):
+                        self.finish(self.classify(error))
+                    default:
+                        break
+                    }
+                }
+                connection.start(queue: queue)
+                queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    self?.finish(SMBPreflight.classify(posixErrno: nil, timedOut: true))
+                }
+            }
+        }
+
+        private func classify(_ error: NWError) -> SMBPreflightOutcome {
+            var lnDenied = false
+            if #available(macOS 14.0, *) {
+                lnDenied = connection.currentPath?.unsatisfiedReason == .localNetworkDenied
+            }
+            switch error {
+            case .posix(let code):
+                return SMBPreflight.classify(posixErrno: code.rawValue, localNetworkDenied: lnDenied)
+            case .dns(let dnsError):
+                // -65570 = kDNSServiceErr_PolicyDenied (Local Network privacy), not a bad name.
+                if dnsError == -65570 { return .inconclusive }
+                return SMBPreflight.classify(posixErrno: nil, dnsFailed: true, localNetworkDenied: lnDenied)
+            default:
+                return .inconclusive
+            }
+        }
+
+        func finish(_ outcome: SMBPreflightOutcome) {
+            lock.lock()
+            if done {
+                lock.unlock()
+                return
+            }
+            done = true
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+            cont?.resume(returning: outcome)
+        }
+    }
+
+    /// Mount for "Add SMB share": NetFS (no UI) off the main thread, then — only when credentials are
+    /// needed — macOS Connect to Server with a short, cancellable wait. Cancelling returns at once;
+    /// an uninterruptible NetFS call keeps running in the background and its late result is ignored.
+    static func mountForAdd(
+        target: SMBAddTarget,
+        username: String?,
+        password: String,
+        onPhase: @escaping @Sendable (SMBAddPhase) -> Void
+    ) async throws -> URL {
+        let normalized = target.normalized
+        if let existing = try await SMBCancellable.run({ findExistingMount(forSMBURL: normalized) }) {
+            log.info?.info("SMB already mounted \(normalized, privacy: .private(mask: .hash))")
+            return existing
+        }
+        let user = (username?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+
+        do {
+            return try await SMBCancellable.run {
+                try netFSMountReturningURL(
+                    normalized: normalized,
+                    username: user,
+                    password: password,
+                    uiOption: kNAUIOptionNoUI
+                )
+            }
+        } catch MountError.netFS(let status) {
+            let kind = SMBNetFSStatus.classify(status, passwordProvided: !password.isEmpty)
+            log.info?.info("NetFS NoUI add-mount failed status=\(status) kind=\(String(describing: kind), privacy: .public)")
+            if let clear = clearAddError(kind: kind, status: status, target: target) {
+                throw clear
+            }
+        }
+
+        // Auth needed: let macOS Connect to Server ask, but keep the wait short and cancellable.
+        try Task.checkCancellation()
+        let seconds = addSystemConnectTimeoutSeconds
+        onPhase(.waitingForSystemConnect(seconds: seconds))
+        let openURL = connectURL(normalized: normalized, username: user)
+        log.info?.info("Opening system SMB connect UI for \(openURL.absoluteString, privacy: .private(mask: .hash))")
+        let opened = await MainActor.run { NSWorkspace.shared.open(openURL) }
+        guard opened else {
+            throw MountError.mountFailed(
+                "Could not open \(openURL.absoluteString). Check Local Network privacy for CryptoMako, or use Finder → Go → Connect to Server."
+            )
+        }
+        do {
+            return try await SMBMountPoller.waitForMount(
+                timeout: .seconds(seconds),
+                interval: .milliseconds(500),
+                check: { try? await SMBCancellable.run { findExistingMount(forSMBURL: normalized) } }
+            )
+        } catch is SMBMountPoller.TimedOut {
+            throw MountError.mountTimedOut(normalized)
+        }
     }
 
 
@@ -461,7 +651,7 @@ enum SMBBackupMount {
         SMBSourceURL.connectURL(normalized: normalized, username: username)
     }
 
-    private static func netFSStatusDescription(_ status: Int32) -> String {
+    static func netFSStatusDescription(_ status: Int32) -> String {
         // Common NetFS / errno-ish codes.
         switch status {
         case Int32(EPERM):
