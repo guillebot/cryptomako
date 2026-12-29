@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.2.16
+
+### macOS
+- **Keychain hotfix:** fixed the v1.2.15 regression where CredentialStore.save()
+  deleted the secret it had just saved, causing empty or unopenable Finder
+  vaults, an unexpected password prompt and high fileproviderd CPU. Added
+  regression tests. (#165)
+- **VaultIndex error logging:** logs Keychain credential errors only when the
+  failure state changes. (#165)
+- **Finder sidebar naming note:** explains how Finder names a single vault versus
+  two or more mounts, and why the .noindex suffix appears. (#165)
+- **Backup status:** added the cross-platform backup status contract and the
+  macOS status.json and runs.jsonl writer. (#164)
+
 ## 1.2.15
 
 ### macOS
