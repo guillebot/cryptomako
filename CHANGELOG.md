@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.17
+
+### macOS
+- Unlock fix (#167): the Unlock prompt now also asks for the S3 secret access key when it is missing (for example after the 1.2.15 Keychain bug deleted it), and after a failed unlock it asks for whatever is still missing instead of silently closing.
+
 ## 1.2.16
 
 ### macOS
